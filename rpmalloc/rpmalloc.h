@@ -236,6 +236,15 @@ typedef struct rpmalloc_config_t {
 	///  huge pages stay resident, and page fault latency for fewer page faults and TLB misses.
 	int disable_thp;
 #endif
+	//! Map the address range of spans and huge blocks reserve-only, without access, and commit their pages as they
+	//  are used by changing their protection. On Linux, where mapped memory is otherwise committed at map time, this
+	//  keeps the never used part of spans out of the commit charge under strict overcommit accounting
+	//  (vm.overcommit_memory = 2), at the cost of a system call per commit. Decommitted pages release their memory and
+	//  stay accessible, as Linux keeps the commit charge of pages that were written until their span is unmapped, so
+	//  the charge follows the peak use of each span rather than its current use. Ignored with disable_decommit,
+	//  huge pages or a custom memory interface, and on other platforms, where mappings are already reserve-only
+	//  while decommit is enabled. After initialization the config value reflects if the mode is in use.
+	int reserve_only;
 } rpmalloc_config_t;
 
 //! Initialize allocator. Returns 0 once the allocator is initialized. The heap of the calling thread is created on
@@ -419,6 +428,28 @@ typedef struct heap_t rpmalloc_heap_t;
 //  functions are thread safe.
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire(void);
+
+//! Configuration of a first class heap, see rpmalloc_heap_acquire_ex
+typedef struct rpmalloc_heap_config_t {
+	//! Memory interface mapping the spans and huge blocks of the heap, null for the global interface. The memory_map
+	//  and memory_unmap functions must be set, without memory_commit and memory_decommit the memory is used as
+	//  mapped and never decommitted. The interface must stay valid while any block of the heap is allocated
+	const rpmalloc_interface_t* memory_interface;
+	//! Name of the mappings of the heap for systems supporting it, null for the global page name. Applied to
+	//  mappings of the default memory interface only, the string must stay valid while the heap has memory mapped
+	const char* page_name;
+} rpmalloc_heap_config_t;
+
+//! Acquire a first class heap with its own memory interface and page name, so a heap can be backed by memory the
+//  program provides while the other heaps use the global interface, and heaps can be told apart in the process
+//  memory maps. A heap with a memory interface or page name is never handed to a thread as its heap, its pages are
+//  never adopted by other heaps, and its huge blocks bypass the huge block cache. A released heap holding no live
+//  block unmaps its memory through its interface on release, one still holding blocks is kept until finalize. The
+//  memory interface must stay valid until every block of the heap is freed and its spans are unmapped, on release
+//  or at finalize. A null config, or one without interface and page name, acquires a heap as
+//  rpmalloc_heap_acquire does. Returns null if the heap cannot be created
+RPMALLOC_EXPORT rpmalloc_heap_t*
+rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config);
 
 //! Release a heap (does NOT free the memory allocated by the heap, use rpmalloc_heap_free_all before destroying the
 //! heap).
