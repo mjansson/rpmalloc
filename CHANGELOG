@@ -143,6 +143,12 @@ racy update from the freeing thread. Huge block counters are atomic, as huge blo
 directly by any thread. With statistics enabled, cross-thread frees are about 40 % faster; with
 statistics disabled the code is unchanged.
 
+Aligned reallocation with an alignment up to 256 bytes to a huge size takes the huge block paths of
+unaligned reallocation, shrinking, growing in place within the mapping and growing through mremap
+instead of always allocating, copying and freeing. Aligned reallocation accepts every alignment
+below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments above 64KiB
+with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
+
 
 2.0.1
 
