@@ -1434,6 +1434,133 @@ test_first_class_heap_reuse(void) {
 	return 0;
 }
 
+static void
+heap_block_share_free_thread(void* arg) {
+	void** blocks = arg;
+	for (unsigned int i = 0; i < 64; ++i)
+		rpfree(blocks[i]);
+	thread_exit(0);
+}
+
+static int
+test_heap_block_share(void) {
+	// Without statistics two heaps are carved from each 4KiB heap block. Heaps sharing a block must stay apart: blocks
+	// written through one, frees from other threads into it and its free all and release leave the other untouched
+	rpmalloc_initialize(0);
+	enum { HEAPS = 6, BLOCKS = 64 };
+	static const size_t sizes[4] = {16, 1000, 20000, 200000};
+	rpmalloc_heap_t* heap[HEAPS];
+	static void* block[HEAPS][BLOCKS];
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		heap[iheap] = rpmalloc_heap_acquire();
+		if (!heap[iheap])
+			return test_fail("Failed to acquire heap");
+	}
+	unsigned int ia = HEAPS, ib = HEAPS;
+	for (unsigned int i = 0; (i < HEAPS) && (ia == HEAPS); ++i) {
+		for (unsigned int j = i + 1; j < HEAPS; ++j) {
+			if (((uintptr_t)heap[i] >> 12) == ((uintptr_t)heap[j] >> 12)) {
+				ia = i;
+				ib = j;
+				break;
+			}
+		}
+	}
+#if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
+	if (ia == HEAPS)
+		return test_fail("No two heaps share a heap block");
+	uintptr_t distance = (uintptr_t)heap[ia] > (uintptr_t)heap[ib] ? (uintptr_t)heap[ia] - (uintptr_t)heap[ib] :
+	                                                                 (uintptr_t)heap[ib] - (uintptr_t)heap[ia];
+	if (distance != 2048)
+		return test_fail("Heaps sharing a heap block are not 2KiB apart");
+#endif
+	if (ia == HEAPS) {
+		// Heaps with statistics take a block each, the remaining checks still hold for two heaps
+		ia = 0;
+		ib = 1;
+	}
+
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		for (unsigned int i = 0; i < BLOCKS; ++i) {
+			size_t size = sizes[i % 4];
+			block[iheap][i] = rpmalloc_heap_alloc(heap[iheap], size);
+			if (!block[iheap][i])
+				return test_fail("Failed to allocate from heap");
+			memset(block[iheap][i], (int)(0x10 + iheap), size);
+		}
+	}
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		for (unsigned int j = 0; j < BLOCKS; ++j) {
+			if (((uintptr_t)block[ia][i] >> 16) == ((uintptr_t)block[ib][j] >> 16))
+				return test_fail("Heaps sharing a heap block allocated from the same page");
+		}
+	}
+
+	// Another thread frees every block of the first heap into its thread free lists
+	thread_arg targ;
+	targ.fn = heap_block_share_free_thread;
+	targ.arg = block[ia];
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Free thread failed");
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		const unsigned char* ptr = block[ib][i];
+		for (size_t ibyte = 0; ibyte < sizes[i % 4]; ++ibyte) {
+			if (ptr[ibyte] != (unsigned char)(0x10 + ib))
+				return test_fail("Block of a heap sharing a heap block overwritten by cross-thread frees");
+		}
+	}
+	// The first heap reuses its blocks, the second keeps allocating new ones
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		size_t size = sizes[i % 4];
+		block[ia][i] = rpmalloc_heap_alloc(heap[ia], size);
+		void* extra = rpmalloc_heap_alloc(heap[ib], size);
+		if (!block[ia][i] || !extra)
+			return test_fail("Failed to allocate from heap");
+		memset(block[ia][i], 0x5a, size);
+		memset(extra, 0xa5, size);
+	}
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		const unsigned char* ptr = block[ib][i];
+		for (size_t ibyte = 0; ibyte < sizes[i % 4]; ++ibyte) {
+			if (ptr[ibyte] != (unsigned char)(0x10 + ib))
+				return test_fail("Block of a heap sharing a heap block overwritten by the other heap");
+		}
+	}
+
+	// Free all and release the first heap, a heap acquired after it takes its place
+	rpmalloc_heap_free_all(heap[ia]);
+	rpmalloc_heap_release(heap[ia]);
+	heap[ia] = rpmalloc_heap_acquire();
+	if (!heap[ia])
+		return test_fail("Failed to acquire heap");
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		size_t size = sizes[i % 4];
+		void* ptr = rpmalloc_heap_alloc(heap[ia], size);
+		if (!ptr)
+			return test_fail("Failed to allocate from heap");
+		memset(ptr, 0x77, size);
+	}
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		if (iheap == ia)
+			continue;
+		for (unsigned int i = 0; i < BLOCKS; ++i) {
+			const unsigned char* ptr = block[iheap][i];
+			for (size_t ibyte = 0; ibyte < sizes[i % 4]; ++ibyte) {
+				if (ptr[ibyte] != (unsigned char)(0x10 + iheap))
+					return test_fail("Block of a heap overwritten after the release of a heap sharing its heap block");
+			}
+		}
+	}
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		rpmalloc_heap_free_all(heap[iheap]);
+		rpmalloc_heap_release(heap[iheap]);
+	}
+
+	rpmalloc_finalize();
+	printf("Heap block share tests passed\n");
+	return 0;
+}
+
 static int
 test_heapless_free(void) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
@@ -6054,6 +6181,8 @@ test_run(int argc, char** argv) {
 	if (test_first_class_heaps())
 		return -1;
 	if (test_first_class_heap_reuse())
+		return -1;
+	if (test_heap_block_share())
 		return -1;
 	if (test_heapless_free())
 		return -1;

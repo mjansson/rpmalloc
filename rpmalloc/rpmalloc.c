@@ -792,15 +792,56 @@ struct heap_t {
 	// The first HEAP_ALIGNMENT bytes hold the fields other threads access: owner_thread is read and
 	// thread_free is written by every cross-thread free into a full page. Keeping them apart from the
 	// owner's hot allocation state avoids invalidating the owner's local free lists on every remote
-	// free and the remote CAS line being pulled away by owner writes.
-	//! Owning thread ID
-	uintptr_t owner_thread;
-	//! Multithreaded free list
-	atomic_uintptr_t thread_free[4];
-	//! Pages other threads freed every used block of, linked through the page pending next pointer
-	atomic_uintptr_t page_pending;
-	//! Padding to the end of the remotely accessed line
-	char remote_pad[HEAP_ALIGNMENT - (sizeof(uintptr_t) + (5 * sizeof(atomic_uintptr_t)))];
+	// free and the remote CAS line being pulled away by owner writes. The first cache line holds what a
+	// cross-thread free reads and writes, with the heap block mapping fields that never change. The
+	// second holds the fields the owner writes when its thread goes idle or wakes, the ones reaping
+	// threads write and the queue links written under the heap lock, so the heap fits in 2KiB
+	union {
+		struct {
+			//! Owning thread ID
+			uintptr_t owner_thread;
+			//! Multithreaded free list
+			atomic_uintptr_t thread_free[4];
+			//! Pages other threads freed every used block of, linked through the page pending next pointer
+			atomic_uintptr_t page_pending;
+			//! Set while the heap is in the queue of released heaps with its pages handed to the orphan lists,
+			//  written under the heap lock. Read by the threads freeing into its full pages, kept on the line of
+			//  the thread free lists they write so such a free touches one line of the heap
+			atomic_uint orphaned;
+			//! Memory map region offset, set when the heap block is mapped
+			uint32_t offset;
+			//! Memory map size, set when the heap block is mapped
+			size_t mapped_size;
+			// The second line holds the fields the owner writes when its thread goes idle or wakes, the ones
+			// reaping threads write, and the queue links written under the heap lock
+			//! Next heap in queue
+			heap_t* next;
+			//! Previous heap in queue
+			heap_t* prev;
+			//! Time (monotonic ms) the heap was released, while in the queue of released heaps
+			uint64_t release_ms;
+			//! Time (monotonic ms) of the first time the thread of the heap began waiting for work since the heap
+			//  was last used, a thread woken without work to do keeps it
+			uint64_t idle_ms;
+			//! Time (monotonic ms) of the last reap of the heap, or of the last check finding nothing to reap
+			uint64_t reap_ms;
+			//! Idle state of a thread heap, HEAP_STATE_ACTIVE while its thread uses it, HEAP_STATE_IDLE while its
+			//  thread waits for work, and HEAP_STATE_REAPING while another thread reaps it
+			atomic_uint idle_state;
+			//! Activity count at the last reap of the heap
+			uint32_t reaped_activity;
+			//! Activity count when idle_ms was taken
+			uint32_t idle_activity;
+			//! Set when the heap was released without being trimmed, the thread adopting it trims it first
+			uint32_t release_trim;
+			//! Set while the orphan pass hands the pages of the released heap to the orphan lists under the heap
+			//  lock, the pages it frees are then not decommitted, the pass hands them on and decommits them after
+			//  the lock
+			uint32_t orphaning;
+		};
+		//! Padding to the end of the remotely accessed line
+		char remote_line[HEAP_ALIGNMENT];
+	};
 	//! Heap local free list for small size classes
 	block_t* local_free[SIZE_CLASS_COUNT];
 	//! Available non-full pages for each size class
@@ -811,62 +852,31 @@ struct heap_t {
 	page_t* page_free_tail[4];
 	//! Free but still committed page count for each page tyoe
 	uint32_t page_free_commit_count[4];
-	//! Time (monotonic ms) the decommit window of each page type started, zero while the free committed page count
-	//  is at most the retain count
-	uint64_t page_free_overflow_ms[4];
+	//! Time (monotonic ms, low 32 bits) the decommit window of each page type started, zero while the free committed
+	//  page count is at most the retain count. Only compared as a difference to the current time
+	uint32_t page_free_overflow_ms[4];
 	//! Lowest free committed page count of each page type since its decommit window started
 	uint32_t page_free_low[4];
 	//! Last decommit epoch the heap freed pages in, counted in the heaps active in that epoch
 	uint32_t page_free_epoch;
 	//! Size decommitted from free pages of other page types beyond what committed pages needed, in small
-	//  page units, used by the next commits before decommitting more
-	uint32_t page_commit_credit;
-	//! Available partially initialized spans for each page type
-	span_t* span_partial[4];
-	//! Spans in full use for each page type
-	span_t* span_used[5];
-	//! Next heap in queue
-	heap_t* next;
-	//! Previous heap in queue
-	heap_t* prev;
-	//! Heap ID
-	uint32_t id;
-	//! Finalization state flag
-	uint32_t finalize;
-	//! Set when the heap was released without being trimmed, the thread adopting it trims it first
-	uint32_t release_trim;
-	//! Set while the heap is in the queue of released heaps with its pages handed to the orphan lists, written
-	//  under the heap lock
-	atomic_uint orphaned;
-	//! Set while the orphan pass hands the pages of the released heap to the orphan lists under the heap lock, the
-	//  pages it frees are then not decommitted, the pass hands them on and decommits them after the lock
-	uint32_t orphaning;
-	//! Time (monotonic ms) the heap was released, while in the queue of released heaps
-	uint64_t release_ms;
-	//! Idle state of a thread heap, HEAP_STATE_ACTIVE while its thread uses it, HEAP_STATE_IDLE while its thread
-	//  waits for work, and HEAP_STATE_REAPING while another thread reaps it. The idle fields are ordered to take 32
-	//  bytes without padding
-	atomic_uint idle_state;
-	//! Count of the refills and page retirements of the heap, which a reap compares with the count at the last
-	//  reap to tell a heap used since
-	uint32_t activity;
-	//! Activity count at the last reap of the heap
-	uint32_t reaped_activity;
-	//! Activity count when idle_ms was taken
-	uint32_t idle_activity;
-	//! Time (monotonic ms) of the first time the thread of the heap began waiting for work since the heap was last
-	//  used, a thread woken without work to do keeps it
-	uint64_t idle_ms;
-	//! Time (monotonic ms) of the last reap of the heap, or of the last check finding nothing to reap
-	uint64_t reap_ms;
+	//  page units, used by the next commits before decommitting more. Below the units of a large page
+	uint16_t page_commit_credit;
 	//! Set for a first class heap, written before the heap has any page and cleared when a thread takes the
 	//  released heap over. Copied to the pages initialized for a size class, other threads never hold blocks of
 	//  such a page in their free chain, since rpmalloc_heap_free_all unmaps the pages regardless
-	uint32_t first_class;
-	//! Memory map region offset
-	uint32_t offset;
-	//! Memory map size
-	size_t mapped_size;
+	uint16_t first_class;
+	//! Heap ID
+	uint32_t id;
+	//! Count of the refills and page retirements of the heap, which a reap compares with the count at the last
+	//  reap to tell a heap used since
+	uint32_t activity;
+	//! Available partially initialized spans for each page type
+	span_t* span_partial[4];
+	//! Spans of pages in full use, of every page type
+	span_t* span_full;
+	//! Huge block spans of a first class heap, see span_huge_track
+	span_t* span_huge;
 #if RPMALLOC_HEAP_STATISTICS
 	struct rpmalloc_heap_statistics_t stats;
 #endif
@@ -901,6 +911,10 @@ _Static_assert(((SMALL_PAGE_SIZE >> SPAN_SLOT_SHIFT) == 1) &&
                    ((LARGE_PAGE_SIZE >> SPAN_SLOT_SHIFT) == (1 << (2 + (2 * PAGE_LARGE)))),
                "Slot count per page does not match page_set_key");
 _Static_assert(sizeof(heap_t) <= 4096, "Invalid heap size");
+#if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
+// Two heaps are carved from a heap block of a 4KiB page
+_Static_assert(sizeof(heap_t) <= 2048, "Heap does not fit in 2KiB");
+#endif
 _Static_assert(offsetof(heap_t, local_free) == HEAP_ALIGNMENT, "Remotely accessed heap fields must fill one line");
 
 ////////////
@@ -1241,7 +1255,7 @@ heap_page_free_overflow_other(heap_t* heap, uint32_t page_type);
 //! Check if the decommit window of free pages of another page type than the given one is running
 static inline int
 heap_page_free_overflow_other_pending(heap_t* heap, uint32_t page_type) {
-	uint64_t pending = 0;
+	uint32_t pending = 0;
 	for (uint32_t itype = 0; itype < 4; ++itype)
 		pending |= (itype != page_type) ? heap->page_free_overflow_ms[itype] : 0;
 	return (pending != 0);
@@ -2603,8 +2617,8 @@ span_allocate_page(span_t* span) {
 		rpmalloc_assert(span == heap->span_partial[span->page_type], "Span partial tracking out of sync");
 		heap->span_partial[span->page_type] = 0;
 
-		span->next = heap->span_used[span->page_type];
-		heap->span_used[span->page_type] = span;
+		span->next = heap->span_full;
+		heap->span_full = span;
 	}
 
 	return page;
@@ -3082,12 +3096,12 @@ static void
 span_huge_track(span_t* span) {
 	heap_t* heap = span->heap;
 	page_t* page = span_get_huge_page(span);
-	span_t* head = heap->span_used[PAGE_HUGE];
+	span_t* head = heap->span_huge;
 	span->next = head;
 	page->prev = 0;
 	if (head)
 		span_get_huge_page(head)->prev = page;
-	heap->span_used[PAGE_HUGE] = span;
+	heap->span_huge = span;
 	page->is_tracked = 1;
 }
 
@@ -3101,7 +3115,7 @@ span_huge_untrack(span_t* span) {
 	if (prev)
 		page_get_span(prev)->next = next;
 	else
-		heap->span_used[PAGE_HUGE] = next;
+		heap->span_huge = next;
 	if (next)
 		span_get_huge_page(next)->prev = prev;
 	page->is_tracked = 0;
@@ -3455,10 +3469,10 @@ heap_allocate(int first_class) {
 //! Check if the heap holds a span, the huge block spans of a released first class heap are no longer tracked
 static int
 heap_has_spans(heap_t* heap) {
-	uintptr_t spans = 0;
+	uintptr_t spans = (uintptr_t)heap->span_full | (uintptr_t)heap->span_huge;
 	for (uint32_t itype = 0; itype < 4; ++itype)
-		spans |= (uintptr_t)heap->span_partial[itype] | (uintptr_t)heap->span_used[itype];
-	return (spans | (uintptr_t)heap->span_used[PAGE_HUGE]) != 0;
+		spans |= (uintptr_t)heap->span_partial[itype];
+	return (spans != 0);
 }
 
 static inline void
@@ -3621,6 +3635,13 @@ heap_page_decommit_delay(heap_t* heap, uint64_t now) {
 	return atomic_load_explicit(&global_page_decommit_delay, memory_order_relaxed);
 }
 
+//! Start time of a decommit window, the low 32 bits of the monotonic time and never zero, which marks no window
+static inline uint32_t
+heap_window_ms(uint64_t now) {
+	uint32_t window_ms = (uint32_t)now;
+	return window_ms ? window_ms : 1;
+}
+
 //! End the decommit window of a page type. The free pages the heap held committed through the whole window, the
 //  low water mark of the free committed page count, were not reused and are decommitted down to the retain count,
 //  the oldest first. The pages the heap reused during the window stay committed. A new window starts while the heap
@@ -3632,7 +3653,7 @@ heap_page_free_window_end(heap_t* heap, uint32_t page_type, uint64_t now) {
 	if (low > retain)
 		heap_page_free_decommit(heap, page_type, heap->page_free_commit_count[page_type] - (low - retain));
 	uint32_t count = heap->page_free_commit_count[page_type];
-	heap->page_free_overflow_ms[page_type] = (count > retain) ? (now ? now : 1) : 0;
+	heap->page_free_overflow_ms[page_type] = (count > retain) ? heap_window_ms(now) : 0;
 	heap->page_free_low[page_type] = count;
 }
 
@@ -3651,12 +3672,12 @@ heap_page_free_overflow(heap_t* heap, uint32_t page_type) {
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect(now);
 #endif
-	uint64_t since = heap->page_free_overflow_ms[page_type];
+	uint32_t since = heap->page_free_overflow_ms[page_type];
 	uint32_t delay = heap_page_decommit_delay(heap, now);
 	if (!since) {
-		heap->page_free_overflow_ms[page_type] = now ? now : 1;
+		heap->page_free_overflow_ms[page_type] = heap_window_ms(now);
 		heap->page_free_low[page_type] = heap->page_free_commit_count[page_type];
-	} else if ((now - since) >= delay) {
+	} else if ((uint32_t)((uint32_t)now - since) >= delay) {
 		heap_page_free_window_end(heap, page_type, now);
 		return;
 	}
@@ -3675,8 +3696,8 @@ heap_page_free_overflow_other(heap_t* heap, uint32_t page_type) {
 	uint64_t now = monotonic_time_ms();
 	uint32_t delay = heap_page_decommit_delay(heap, now);
 	for (uint32_t itype = 0; itype < 4; ++itype) {
-		uint64_t since = heap->page_free_overflow_ms[itype];
-		if ((itype == page_type) || !since || ((now - since) < delay))
+		uint32_t since = heap->page_free_overflow_ms[itype];
+		if ((itype == page_type) || !since || ((uint32_t)((uint32_t)now - since) < delay))
 			continue;
 		heap_page_free_window_end(heap, itype, now);
 	}
@@ -3693,7 +3714,7 @@ static NOINLINE void
 heap_page_commit_trim(heap_t* heap, uint32_t page_type) {
 	uint32_t needed = global_page_units[page_type];
 	if (heap->page_commit_credit >= needed) {
-		heap->page_commit_credit -= needed;
+		heap->page_commit_credit = (uint16_t)(heap->page_commit_credit - needed);
 		return;
 	}
 	needed -= heap->page_commit_credit;
@@ -3706,7 +3727,7 @@ heap_page_commit_trim(heap_t* heap, uint32_t page_type) {
 				break;
 			uint32_t units = global_page_units[itype];
 			if (units >= needed) {
-				heap->page_commit_credit = units - needed;
+				heap->page_commit_credit = (uint16_t)(units - needed);
 				return;
 			}
 			needed -= units;
@@ -4952,23 +4973,26 @@ heap_free_all(heap_t* heap) {
 	}
 	atomic_store_explicit(&heap->page_pending, 0, memory_order_release);
 	heap->page_commit_credit = 0;
-	for (int itype = 0; itype < 5; ++itype) {
-		span_t* span = heap->span_used[itype];
-		while (span) {
-			span_t* span_next = span->next;
-			if (itype == PAGE_HUGE) {
+	span_t* span = heap->span_full;
+	while (span) {
+		span_t* span_next = span->next;
+		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+		span = span_next;
+	}
+	heap->span_full = 0;
+	span = heap->span_huge;
+	while (span) {
+		span_t* span_next = span->next;
 #if ENABLE_STATISTICS
-				statistics_sub_saturating(&global_statistics.huge_alloc, span_huge_committed(span));
+		statistics_sub_saturating(&global_statistics.huge_alloc, span_huge_committed(span));
 #endif
 #if HUGE_CACHE_SLOT_COUNT
-				huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
+		huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
 #endif
-			}
-			global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
-			span = span_next;
-		}
-		heap->span_used[itype] = 0;
+		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+		span = span_next;
 	}
+	heap->span_huge = 0;
 	memset(heap->local_free, 0, sizeof(heap->local_free));
 	memset(heap->page_available, 0, sizeof(heap->page_available));
 
@@ -5698,9 +5722,9 @@ statistics_pending_deferred_blocks(void) {
 				}
 				if (heap->span_partial[itype])
 					deferred += span_deferred_block_count(heap->span_partial[itype]);
-				for (span_t* span = heap->span_used[itype]; span; span = span->next)
-					deferred += span_deferred_block_count(span);
 			}
+			for (span_t* span = heap->span_full; span; span = span->next)
+				deferred += span_deferred_block_count(span);
 		}
 	}
 	return deferred;
@@ -5937,24 +5961,22 @@ heap_collect_size_class(heap_t* heap, uint32_t size_class) {
 //  holds. Walks every initialized page of the heap, done once when the heap is released
 static int
 heap_has_live_blocks(heap_t* heap) {
-	if (heap->span_used[PAGE_HUGE])
+	if (heap->span_huge)
 		return 1;
 	heap_collect_thread_free(heap);
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
 		heap_collect_size_class(heap, iclass);
-	for (uint32_t itype = 0; itype < 4; ++itype) {
-		span_t* list[2] = {heap->span_partial[itype], heap->span_used[itype]};
-		for (uint32_t ilist = 0; ilist < 2; ++ilist) {
-			for (span_t* span = list[ilist]; span; span = span->next) {
-				for (uint32_t ipage = span_first_page(span); ipage < span->page_initialized; ++ipage) {
-					page_t* page = span_get_page(span, ipage);
-					unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_acquire);
-					uint32_t deferred = (uint32_t)((token >> 32ULL) & THREAD_FREE_COUNT_MASK);
-					if (page->block_used > deferred)
-						return 1;
-				}
+	for (uint32_t ilist = 0; ilist < 5; ++ilist) {
+		span_t* list = (ilist < 4) ? heap->span_partial[ilist] : heap->span_full;
+		for (span_t* span = list; span; span = span->next) {
+			for (uint32_t ipage = span_first_page(span); ipage < span->page_initialized; ++ipage) {
+				page_t* page = span_get_page(span, ipage);
+				unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_acquire);
+				uint32_t deferred = (uint32_t)((token >> 32ULL) & THREAD_FREE_COUNT_MASK);
+				if (page->block_used > deferred)
+					return 1;
 			}
 		}
 	}
@@ -6158,8 +6180,8 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 		size_t current = 0;
 		if ((itype < 4) && heap->span_partial[itype])
 			++current;
-		for (span_t* span = heap->span_used[itype]; span; span = span->next)
-			++current;
+		for (span_t* span = (itype < 4) ? heap->span_full : heap->span_huge; span; span = span->next)
+			current += (span->page_type == itype) ? 1 : 0;
 		stats->span_use[itype].current = current;
 		stats->span_use[itype].map_calls = (size_t)heap->span_map_calls[itype];
 	}
@@ -6270,9 +6292,9 @@ rpmalloc_heap_acquire(void) {
 //  no longer releases them
 static void
 heap_untrack_huge_spans(heap_t* heap) {
-	for (span_t* span = heap->span_used[PAGE_HUGE]; span; span = span->next)
+	for (span_t* span = heap->span_huge; span; span = span->next)
 		span_get_huge_page(span)->is_tracked = 0;
-	heap->span_used[PAGE_HUGE] = 0;
+	heap->span_huge = 0;
 }
 
 void
