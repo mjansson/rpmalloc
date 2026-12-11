@@ -102,6 +102,10 @@ asserts enabled check it.
 
 Fixed a leak on macOS of the heap of every thread exiting without calling rpmalloc_thread_finalize.
 
+rpmalloc_heap_acquire returns null when the memory for a new heap cannot be mapped, instead of
+crashing, and a thread whose heap cannot be mapped gets null from the allocation that needed the
+heap and keeps no heap until a later allocation maps one.
+
 
 2.0.1
 

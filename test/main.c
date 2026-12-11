@@ -2915,6 +2915,127 @@ test_keep_decommit(void* address, size_t size) {
 }
 #endif
 
+#if !defined(_WIN32) && RPMALLOC_FIRST_CLASS_HEAPS
+// Memory interface failing its maps while test_map_fail_next is set, counting the failed maps
+static int test_map_fail_next;
+static size_t test_map_fail_count;
+
+static void*
+test_map_fail_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	if (test_map_fail_next) {
+		++test_map_fail_count;
+		return 0;
+	}
+	return test_keep_map(size, alignment, offset, mapped_size);
+}
+
+static void
+test_map_fail_unmap(void* address, size_t offset, size_t mapped_size) {
+	munmap(pointer_offset(address, -(ptrdiff_t)offset), mapped_size);
+}
+
+static int
+test_map_fail_commit(void* address, size_t size) {
+	(void)address;
+	(void)size;
+	return 0;
+}
+
+static int
+test_map_fail_decommit(void* address, size_t size) {
+	return madvise(address, size, MADV_DONTNEED);
+}
+
+static void* test_map_fail_thread_block;
+static int test_map_fail_thread_initialized;
+
+static void
+test_map_fail_thread(void* argp) {
+	(void)sizeof(argp);
+	// The heap block of the thread heap cannot be mapped, the allocation fails and the thread keeps no heap
+	test_map_fail_thread_block = rpmalloc(16);
+	test_map_fail_thread_initialized = rpmalloc_is_thread_initialized();
+	if (!test_map_fail_thread_block) {
+		// Once maps succeed again the thread gets its heap
+		test_map_fail_next = 0;
+		test_map_fail_thread_block = rpmalloc(16);
+		rpfree(test_map_fail_thread_block);
+		test_map_fail_thread_block = 0;
+		test_map_fail_thread_initialized |= (rpmalloc_is_thread_initialized() ? 0 : 2);
+	}
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+#endif
+
+static int
+test_heap_map_fail(void) {
+#if !defined(_WIN32) && RPMALLOC_FIRST_CLASS_HEAPS
+	// A heap whose heap block cannot be mapped is not created: rpmalloc_heap_acquire returns null and the allocation of
+	// a thread without a heap fails, instead of using a null heap. Skipped when the interface is not in use (the
+	// allocator was initialized by another allocation, as with the standard library override)
+	rpmalloc_interface_t iface = {0};
+	iface.memory_map = test_map_fail_map;
+	iface.memory_unmap = test_map_fail_unmap;
+	iface.memory_commit = test_map_fail_commit;
+	iface.memory_decommit = test_map_fail_decommit;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	test_keep_maps = 0;
+	test_map_fail_next = 0;
+	test_map_fail_count = 0;
+	rpmalloc_initialize_config(&iface, &config);
+	if (!test_keep_maps) {
+		rpmalloc_finalize();
+		printf("Heap map fail test skipped\n");
+		return 0;
+	}
+	enum { HEAPS = 64 };
+	rpmalloc_heap_t* heap[HEAPS];
+	unsigned int count = 0;
+	test_map_fail_next = 1;
+	// The heaps carved from mapped heap blocks are taken before a heap block is mapped
+	while (count < HEAPS) {
+		heap[count] = rpmalloc_heap_acquire();
+		if (!heap[count])
+			break;
+		++count;
+	}
+	if (count == HEAPS)
+		return test_fail("Heap acquired without mapping a heap block");
+	if (!test_map_fail_count)
+		return test_fail("Heap acquire failed without a failed map");
+
+	// No heap is left to reuse, a new thread needs a heap block
+	thread_arg targ;
+	targ.fn = test_map_fail_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	thread_join(thread);
+	test_map_fail_next = 0;
+	if (test_map_fail_thread_block)
+		return test_fail("Thread allocated without a heap block");
+	if (test_map_fail_thread_initialized != 0)
+		return test_fail("Thread without a heap block initialized, or not initialized once maps succeeded");
+
+	rpmalloc_heap_t* last = rpmalloc_heap_acquire();
+	if (!last)
+		return test_fail("Heap acquire failed once maps succeeded");
+	void* block = rpmalloc_heap_alloc(last, 128);
+	if (!block)
+		return test_fail("Allocation failed");
+	rpmalloc_heap_free_all(last);
+	rpmalloc_heap_release(last);
+	for (unsigned int iheap = 0; iheap < count; ++iheap)
+		rpmalloc_heap_release(heap[iheap]);
+	rpmalloc_finalize();
+#endif
+	printf("Heap map fail tests passed\n");
+	return 0;
+}
+
 static int
 test_custom_decommit_zero(void) {
 #if !defined(_WIN32)
@@ -5747,6 +5868,8 @@ test_run(int argc, char** argv) {
 	if (test_page_decommit())
 		return -1;
 	if (test_custom_decommit_zero())
+		return -1;
+	if (test_heap_map_fail())
 		return -1;
 	if (test_huge_cache())
 		return -1;
