@@ -163,6 +163,11 @@ Added rpmalloc_heap_reset to free every block of a first class heap while keepin
 pages mapped and committed, so a heap used as a scratch heap allocates its next working set without
 mapping memory or page faults. Huge blocks of the heap are freed to the huge block cache.
 
+Added rpmalloc_thread_trim and rpmalloc_heap_trim to release the memory of every free page of a heap
+and of the cached huge block mappings at a moment the program chooses, whatever the decommit
+configuration. With disable_decommit set the pages stay committed and only their physical memory is
+released.
+
 
 2.0.1
 

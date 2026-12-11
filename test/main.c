@@ -1451,6 +1451,126 @@ test_reset_faults(void) {
 }
 #endif
 
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+static size_t
+test_resident_size(void) {
+	char statm[128] = {0};
+	int fd = open("/proc/self/statm", O_RDONLY);
+	if (fd < 0)
+		return 0;
+	ssize_t got = read(fd, statm, sizeof(statm) - 1);
+	close(fd);
+	if (got <= 0)
+		return 0;
+	char* end = 0;
+	strtoull(statm, &end, 10);
+	return (size_t)strtoull(end, 0, 10) * (size_t)sysconf(_SC_PAGESIZE);
+}
+
+static int
+test_trim_pass(rpmalloc_heap_t* heap, const char* name) {
+	enum { BLOCK_COUNT = 4096 };
+	static unsigned char* block[BLOCK_COUNT];
+	const size_t mib = 1024 * 1024;
+	size_t total = 0;
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		// 16 B to 256 KiB, every page type
+		size_t size = (size_t)16 << (iblock % 15);
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, size) : rpmalloc(size);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], 0x5a, size);
+		total += size;
+	}
+	void* huge = heap ? rpmalloc_heap_alloc(heap, 32 * mib) : rpmalloc(32 * mib);
+	if (!huge)
+		return test_fail("Allocation failed");
+	memset(huge, 0x5a, 32 * mib);
+	total += 32 * mib;
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
+	if (heap)
+		rpmalloc_heap_free(heap, huge);
+	else
+		rpfree(huge);
+	size_t resident = test_resident_size();
+	if (heap)
+		rpmalloc_heap_trim(heap);
+	else
+		rpmalloc_thread_trim();
+	size_t trimmed = test_resident_size();
+	// Most of the freed memory is released, the heap keeps its metadata and the pages other tests left resident
+	if ((resident < trimmed) || ((resident - trimmed) < (total / 2))) {
+		printf("%s: resident %zu KiB, after trim %zu KiB, freed %zu KiB\n", name, resident / 1024, trimmed / 1024,
+		       total / 1024);
+		return test_fail("Trim did not release the memory of free pages");
+	}
+	// The trimmed pages are reused
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		size_t size = (size_t)16 << (iblock % 15);
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, size) : rpmalloc(size);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], iblock & 0xFF, size);
+	}
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		size_t size = (size_t)16 << (iblock % 15);
+		for (size_t ofs = 0; ofs < size; ofs += 509) {
+			if (block[iblock][ofs] != (unsigned char)(iblock & 0xFF))
+				return test_fail("Blocks allocated from trimmed pages overlap");
+		}
+	}
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
+	return 0;
+}
+#endif
+
+static int
+test_trim(void) {
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// A trim releases the memory of the free pages of a heap and of the cached huge block mappings, with decommit
+	// disabled as with decommit enabled, where the free pages within the retain count and decommit window are kept
+	for (int disable_decommit = 1; disable_decommit >= 0; --disable_decommit) {
+		rpmalloc_config_t config = {0};
+		config.disable_decommit = disable_decommit;
+		config.unmap_on_finalize = 1;
+		if (rpmalloc_initialize_config(0, &config) != 0)
+			return test_fail("Initialize failed");
+		if (rpmalloc_config()->enable_huge_pages) {
+			rpmalloc_finalize();
+			printf("Trim test skipped\n");
+			break;
+		}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		if (!heap)
+			return test_fail("Heap acquire failed");
+		if (test_trim_pass(heap, "first class heap"))
+			return -1;
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+#endif
+		if (test_trim_pass(0, "thread heap"))
+			return -1;
+		rpmalloc_finalize();
+	}
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Trim tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_heap_reset(void) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
@@ -6972,6 +7092,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_statistics())
 		return -1;
 	if (test_heap_reset())
+		return -1;
+	if (test_trim())
 		return -1;
 	if (test_heap_block_share())
 		return -1;

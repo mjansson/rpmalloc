@@ -266,6 +266,15 @@ rpmalloc_thread_collect(void);
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect_unused(void);
 
+//! Release the memory of every free page of the calling thread heap and of the cached huge block mappings, whatever
+//  the decommit configuration, after collecting the blocks other threads freed and the pages left without used
+//  blocks. With disable_decommit set the pages stay committed and only their physical memory is released (default
+//  memory interface without huge pages only). The huge block cache is shared by all threads, the cached mappings of
+//  every thread are released. For a program giving memory back at a moment it chooses, as between phases of work or
+//  after a temporary peak, its next allocations fault the pages in again
+RPMALLOC_EXPORT void
+rpmalloc_thread_trim(void);
+
 //! Leave the calling thread heap idle while the thread waits for work, as a worker of a thread pool does when it
 //  finds no work, so rpmalloc_reap_idle_heaps called by another thread can collect the memory the heap holds without
 //  using it. The thread takes the same heap back with rpmalloc_thread_idle_end once it has work, or with its first
@@ -457,6 +466,11 @@ rpmalloc_heap_free_all(rpmalloc_heap_t* heap);
 //  a larger working set left behind do not stay committed. Use rpmalloc_heap_free_all to unmap the memory of the heap
 RPMALLOC_EXPORT void
 rpmalloc_heap_reset(rpmalloc_heap_t* heap);
+
+//! Release the memory of every free page of the heap and of the cached huge block mappings of all threads, as
+//  rpmalloc_thread_trim does for the calling thread heap
+RPMALLOC_EXPORT void
+rpmalloc_heap_trim(rpmalloc_heap_t* heap);
 
 struct rpmalloc_heap_statistics_t {
 	// Number of bytes allocated
