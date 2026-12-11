@@ -459,7 +459,10 @@ struct rpmalloc_heap_statistics_t {
 	size_t mapped_size;
 };
 
-//! Get heap statistics (if enabled in build)
+//! Get heap statistics (if enabled in build). A block of a thread heap freed by another thread stays counted until
+//  the owner thread collects it, on its next refill or collect call; blocks of a first class heap and huge blocks are
+//  uncounted when freed. The counters are updated by the owner without synchronization, call this from the owner
+//  thread or while the heap is not in use
 RPMALLOC_EXPORT struct rpmalloc_heap_statistics_t
 rpmalloc_heap_statistics(rpmalloc_heap_t* heap);
 
