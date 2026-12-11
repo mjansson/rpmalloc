@@ -226,7 +226,14 @@ typedef struct rpmalloc_config_t {
 RPMALLOC_EXPORT int
 rpmalloc_initialize(rpmalloc_interface_t* memory_interface);
 
-//! Initialize allocator
+//! Returned by rpmalloc_initialize_config when the allocator was already initialized, the memory interface and
+//  configuration passed were not applied
+#define RPMALLOC_ALREADY_INITIALIZED 1
+
+//! Initialize allocator with the given memory interface and configuration, either can be null to use the defaults.
+//  Returns 0 if the allocator was initialized with them, RPMALLOC_ALREADY_INITIALIZED if it was already initialized
+//  (by an earlier call or an allocation, also on another thread) and they were not applied, and -1 if initialization
+//  failed (huge pages requested but not available). The configuration in effect is copied back to config if not null
 RPMALLOC_EXPORT int
 rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config);
 

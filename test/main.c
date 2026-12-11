@@ -1860,13 +1860,51 @@ test_huge_pages_alloc(void) {
 }
 
 static int
+test_initialize_already(void) {
+	// rpmalloc_initialize_config tells a configuration it applied from one it did not, because the allocator was
+	// already initialized, and copies back the configuration in effect either way
+	rpmalloc_initialize(0);
+	rpmalloc_config_t config = {0};
+	config.disable_decommit = !rpmalloc_config()->disable_decommit;
+	int result = rpmalloc_initialize_config(0, &config);
+	if (result != RPMALLOC_ALREADY_INITIALIZED)
+		return test_fail("Initialize of an initialized allocator did not report it");
+	if (config.disable_decommit != rpmalloc_config()->disable_decommit)
+		return test_fail("Initialize did not copy back the configuration in effect");
+	if (rpmalloc_initialize(0) != 0)
+		return test_fail("Initialize without a configuration of an initialized allocator did not return zero");
+	rpmalloc_finalize();
+#if !RPMALLOC_TEST_OVERRIDE
+	// Applied once the allocator is finalized
+	memset(&config, 0, sizeof(config));
+	config.disable_decommit = 1;
+	result = rpmalloc_initialize_config(0, &config);
+	if (result != 0)
+		return test_fail("Initialize of a finalized allocator did not apply the configuration");
+	if (!config.disable_decommit || !rpmalloc_config()->disable_decommit)
+		return test_fail("Initialize did not apply the configuration");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#endif
+	printf("Initialize already initialized tests passed\n");
+	return 0;
+}
+
+static int
 test_huge_pages(void) {
 	rpmalloc_config_t config = {0};
 	config.enable_huge_pages = 1;
 
 	// Explicit huge pages now fail initialization when no huge pages are available on the
 	// system, rather than silently falling back to normal pages behind a huge page size.
-	if (rpmalloc_initialize_config(0, &config) != 0) {
+	int init_result = rpmalloc_initialize_config(0, &config);
+	if (init_result == RPMALLOC_ALREADY_INITIALIZED) {
+		printf("Huge pages test skipped (allocator already initialized)\n");
+		return 0;
+	}
+	if (init_result != 0) {
 		printf("Huge pages test skipped (huge pages not supported)\n");
 		return 0;
 	}
@@ -6302,6 +6340,8 @@ test_run(int argc, char** argv) {
 	if (test_thread_exit_heap())
 		return -1;
 	if (test_large_pages())
+		return -1;
+	if (test_initialize_already())
 		return -1;
 	if (test_huge_pages())
 		return -1;
