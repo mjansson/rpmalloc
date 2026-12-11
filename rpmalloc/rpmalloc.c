@@ -769,6 +769,8 @@ struct page_t {
 			//! Flag set if the huge block of the page is no longer counted by the statistics of its heap, as
 			//  the heap was released while the block lived. Heap statistics builds only
 			uint32_t huge_stats_detached : 1;
+			//! Flag set if the memory interface that decommitted the page memory may keep its content
+			uint32_t decommit_keeps : 1;
 		};
 		//! Padding of the owner fields to a cache line
 		char owner_line[64];
@@ -861,6 +863,12 @@ struct span_t {
 	uint32_t huge_thp : 1;
 	//! Set if a huge block mapping is advised against transparent huge pages by the huge page mode of its heap
 	uint32_t huge_nohuge : 1;
+	//! Set if the span is mapped for a heap with its own memory interface or page name, see memory_interface
+	uint32_t configured : 1;
+	//! Set if a huge block mapping is reserve-only, its committed and reserved parts are separate mappings
+	uint32_t reserved : 1;
+	//! Memory interface the span is mapped with, if configured, else the global interface
+	const rpmalloc_interface_t* memory_interface;
 };
 
 // Control structure for a heap, either a thread heap or a first class heap if enabled
@@ -1068,6 +1076,34 @@ static heap_t* global_heap_queue_first_class_empty;
 #define global_heap_orphan_linked global_heap_list.orphan_linked
 #define global_heap_pristine global_heap_list.pristine
 #define global_heap_used global_heap_list.used
+#if RPMALLOC_FIRST_CLASS_HEAPS
+//! Flag in heap_t::first_class of a first class heap with its own memory interface or page name
+#define HEAP_CONFIGURED 2
+//! Memory interface and page name of a heap acquired with rpmalloc_heap_acquire_ex
+typedef struct heap_config_entry_t heap_config_entry_t;
+struct heap_config_entry_t {
+	heap_t* heap;
+	const rpmalloc_interface_t* memory_interface;
+	const char* page_name;
+	heap_config_entry_t* next;
+};
+//! Configurations of the heaps acquired with rpmalloc_heap_acquire_ex, changed and walked under the heap lock
+static heap_config_entry_t* global_heap_config;
+//! Block of configuration entries mapped with the global memory interface. The entries are not allocated from a heap,
+//  where rpmalloc_heap_free_all of a heap set as the thread heap could free them
+typedef struct heap_config_block_t heap_config_block_t;
+struct heap_config_block_t {
+	heap_config_block_t* next;
+	size_t offset;
+	size_t mapped_size;
+};
+//! Free configuration entries and the blocks they are carved from, under the heap lock. Unmapped at finalize
+static heap_config_entry_t* global_heap_config_free;
+static heap_config_block_t* global_heap_config_block;
+//! Released heaps with their own memory interface or page name still holding memory, never reused, see
+//  rpmalloc_heap_acquire_ex. Unmapped at finalize
+static heap_t* global_heap_configured;
+#endif
 //! Set while a thread is mapping and carving a new shared heap block, so concurrent thread
 //  starts wait for the carved heaps to reach a pool instead of each mapping their own block.
 //  A user memory interface callback must not allocate through rpmalloc on the creating thread:
@@ -1180,6 +1216,11 @@ static uint32_t global_thp_nohuge_mask;
 static int os_thp_capable;
 //! Set if the system backs every mapping not advised otherwise by transparent huge pages (mode "always")
 static int os_thp_always;
+//! Set if spans and huge blocks of the OS interface are mapped reserve-only and committed by changing their
+//  protection, see rpmalloc_config_t::reserve_only
+static int os_reserve_only;
+//! Set once spans were mapped reserve-only, commits change the protection of the OS interface mappings
+static int os_reserve_protect;
 
 //! Index of the first page of a small page span past its first huge page, the span is advised to be backed by huge
 //  pages when the heap initializes it. A heap that uses less than a huge page of small pages keeps them in small
@@ -1261,7 +1302,8 @@ thp_advise_huge(void* address, size_t size, int advice) {
 static NOINLINE void
 thp_advise_small_span(span_t* span) {
 #if defined(MADV_HUGEPAGE)
-	if (global_memory_interface->memory_map == os_mmap)
+	const rpmalloc_interface_t* memory_interface = span->configured ? span->memory_interface : global_memory_interface;
+	if (memory_interface->memory_map == os_mmap)
 		(void)madvise(span, SPAN_SIZE, MADV_HUGEPAGE);
 #else
 	(void)sizeof(span);
@@ -1647,9 +1689,8 @@ get_huge_aligned_size(size_t size, int thp) {
 //////
 
 static void
-os_set_page_name(void* address, size_t size) {
+os_set_page_name_to(void* address, size_t size, const char* name) {
 #if defined(__linux__) || defined(__ANDROID__)
-	const char* name = os_huge_pages ? global_config.huge_page_name : global_config.page_name;
 	if ((address == MAP_FAILED) || !name)
 		return;
 	// If the kernel does not support CONFIG_ANON_VMA_NAME or if the call fails
@@ -1661,11 +1702,17 @@ os_set_page_name(void* address, size_t size) {
 #endif
 }
 
+static void
+os_set_page_name(void* address, size_t size) {
+	os_set_page_name_to(address, size, os_huge_pages ? global_config.huge_page_name : global_config.page_name);
+}
+
 //! Map memory, calling the map fail callback when the map fails if report_fail is set. A map whose caller recovers
 //  from its failure, as the speculative target of a huge block remap, does not report it, the callback is for maps
 //  whose failure fails the allocation
 static void*
-os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail) {
+os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail, int reserve) {
+	(void)sizeof(reserve);
 	size_t map_size = size + alignment;
 #if PLATFORM_WINDOWS
 	// Ok to MEM_COMMIT - according to MSDN, "actual physical pages are not allocated unless/until the virtual addresses
@@ -1723,8 +1770,9 @@ os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_siz
 			huge_flags |= (int)(os_huge_page_shift << MAP_HUGE_SHIFT);
 #endif
 	}
-	void* ptr =
-	    mmap(0, map_size, PROT_READ | PROT_WRITE | PROT_MAX(PROT_READ | PROT_WRITE), huge_flags | flags, -1, 0);
+	// A reserve-only mapping has no access until its pages are committed, see os_mcommit
+	int prot = reserve ? PROT_NONE : (PROT_READ | PROT_WRITE);
+	void* ptr = mmap(0, map_size, prot | PROT_MAX(PROT_READ | PROT_WRITE), huge_flags | flags, -1, 0);
 #if defined(MADV_HUGEPAGE)
 	// In some configurations, huge pages allocations might fail thus
 	// we fallback to normal allocations and promote the region as transparent huge page
@@ -1756,7 +1804,7 @@ os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_siz
 			return 0;
 		if (global_memory_interface->map_fail_callback) {
 			if (global_memory_interface->map_fail_callback(map_size))
-				return os_mmap_report(size, alignment, offset, mapped_size, report_fail);
+				return os_mmap_report(size, alignment, offset, mapped_size, report_fail, reserve);
 		} else {
 			rpmalloc_assert(ptr != 0, "Failed to map more virtual memory");
 		}
@@ -1802,7 +1850,7 @@ os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_siz
 
 static void*
 os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
-	return os_mmap_report(size, alignment, offset, mapped_size, 1);
+	return os_mmap_report(size, alignment, offset, mapped_size, 1, 0);
 }
 
 //! Whether newly mapped regions are reserve-only (pages committed on demand). Mirrors the
@@ -1829,11 +1877,15 @@ os_mcommit(void* address, size_t size) {
 		return 1;
 	}
 #else
-	/*
-	if (mprotect(address, size, PROT_READ | PROT_WRITE)) {
-		rpmalloc_assert(0, "Failed to commit virtual memory block");
+#if defined(__linux__)
+	// Reserve-only mappings have no access until committed, the commit charge is taken here and can fail under strict
+	// overcommit accounting
+	if (os_reserve_protect && mprotect(address, size, PROT_READ | PROT_WRITE)) {
+		if (global_memory_interface->map_fail_callback && global_memory_interface->map_fail_callback(size))
+			return os_mcommit(address, size);
+		return 1;
 	}
-	*/
+#endif
 #if defined(MADV_FREE_REUSE)
 	// Pages decommitted with MADV_FREE_REUSABLE must be marked for reuse to be accounted to the process
 	// again. Failures are ignored, the pages are accessible either way
@@ -1914,6 +1966,9 @@ os_mdecommit(void* address, size_t size) {
 		rpmalloc_assert(0, "Failed to decommit virtual memory block");
 		return 1;
 	}
+	// The pages of a reserve-only mapping keep their access. Taking it away would not return the commit charge of
+	// pages that were written, Linux keeps it until the range is unmapped, and every decommitted page between
+	// committed ones would split the mapping, up to the vm.max_map_count limit where commits start to fail
 #endif
 #if ENABLE_STATISTICS
 	size_t page_count = size / global_config.page_size;
@@ -1986,6 +2041,46 @@ memory_interface_map(size_t size, size_t alignment, size_t* offset, size_t* mapp
 	void* ptr = global_memory_interface->memory_map(size, alignment, offset, mapped_size);
 	rpmalloc_assert(!ptr || (*mapped_size >= (*offset + size)), "Memory map did not report the mapped size");
 	return ptr;
+}
+
+//! Check if a span or huge block mapped with the given interface is mapped reserve-only
+static inline int
+span_map_reserved(const rpmalloc_interface_t* memory_interface, int commit_on_demand) {
+	return os_reserve_only && commit_on_demand && (memory_interface->memory_map == os_mmap);
+}
+
+//! Map the address range of a span or huge block with the given interface, reserve-only for the OS interface in
+//  reserve-only mode when the span commits on demand
+static void*
+span_map(const rpmalloc_interface_t* memory_interface, size_t size, size_t* offset, size_t* mapped_size,
+         int commit_on_demand) {
+	if (span_map_reserved(memory_interface, commit_on_demand))
+		return os_mmap_report(size, SPAN_SIZE, offset, mapped_size, 1, 1);
+	void* ptr = memory_interface->memory_map(size, SPAN_SIZE, offset, mapped_size);
+	rpmalloc_assert(!ptr || (*mapped_size >= (*offset + size)), "Memory map did not report the mapped size");
+	return ptr;
+}
+
+//! Memory interface of a span, the global interface unless the span is mapped for a configured heap
+static inline const rpmalloc_interface_t*
+span_memory_interface(const span_t* span) {
+	return span->configured ? span->memory_interface : global_memory_interface;
+}
+
+//! Check if the memory interface commits and decommits, without which a span is used as mapped
+static inline int
+memory_interface_commit_on_demand(const rpmalloc_interface_t* memory_interface) {
+	return os_commit_on_demand() && memory_interface->memory_commit && memory_interface->memory_decommit;
+}
+
+//! Set up the memory interface and page name of a fresh span mapping
+static void
+span_set_memory_interface(span_t* span, size_t size, const rpmalloc_interface_t* memory_interface,
+                          const char* page_name) {
+	span->configured = (memory_interface != global_memory_interface) || (page_name != 0);
+	span->memory_interface = memory_interface;
+	if (page_name && (memory_interface->memory_map == os_mmap))
+		os_set_page_name_to(span, size, page_name);
 }
 
 ////////////
@@ -2115,8 +2210,8 @@ page_commit_extend(page_t* page, size_t end) {
 	// The page is in the available list and can have no used block. Counted as used across the commit, so a collect
 	// from the commit, as by the map fail callback of the default commit, does not retire it under the allocation
 	++page->block_used;
-	int failed = global_memory_interface->memory_commit(pointer_offset(page->block_start, commit_size),
-	                                                    commit_end - commit_size);
+	int failed = span_memory_interface(page_get_span(page))
+	                 ->memory_commit(pointer_offset(page->block_start, commit_size), commit_end - commit_size);
 	--page->block_used;
 	if (failed)
 		return 1;
@@ -2202,7 +2297,7 @@ page_can_decommit(page_t* page) {
 
 //! Mark a page whose committed memory was decommitted
 static inline void
-page_set_decommitted(page_t* page) {
+page_set_decommitted(page_t* page, const rpmalloc_interface_t* memory_interface) {
 #if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
 	// The orphan heap is no thread's heap, the threads decommitting its pages would race on its counters
 	if (page->heap && (page->heap != &global_heap_orphan))
@@ -2210,6 +2305,8 @@ page_set_decommitted(page_t* page) {
 #endif
 	page->commit_size = 0;
 	page->is_decommitted = 1;
+	// Decided when decommitting, as the memory interface of the span is at hand, rather than when the page is reused
+	page->decommit_keeps = (memory_interface->memory_decommit != os_mdecommit);
 }
 
 static inline void
@@ -2218,9 +2315,10 @@ page_decommit_memory_pages(page_t* page) {
 		return;
 	// Only the committed part of the page memory is decommitted, the rest was never committed
 	size_t commit_size = page->commit_size;
-	if (commit_size && (global_memory_interface->memory_decommit(page->block_start, commit_size) != 0))
+	const rpmalloc_interface_t* memory_interface = span_memory_interface(page_get_span(page));
+	if (commit_size && (memory_interface->memory_decommit(page->block_start, commit_size) != 0))
 		return;
-	page_set_decommitted(page);
+	page_set_decommitted(page, memory_interface);
 }
 
 //! Make a decommitted page usable again. Its memory is committed in parts as its blocks are initialized
@@ -2233,7 +2331,7 @@ page_commit_memory_pages(page_t* page) {
 #if OS_DECOMMIT_ZEROES
 	// All of the page memory was decommitted, so the OS zero fills it when recommitted - take advantage in
 	// zalloc/calloc calls. A custom memory interface may keep the content of decommitted pages
-	if (global_memory_interface->memory_decommit == os_mdecommit)
+	if (!page->decommit_keeps)
 		page->is_zero = 1;
 #endif
 #endif
@@ -2815,18 +2913,24 @@ span_is_thread_heap(span_t* span) {
 }
 
 #if ENABLE_DECOMMIT
-//! Commit the span metadata up to the given offset, for spans committing on demand
-static int
-span_commit_metadata(span_t* span, size_t metadata_end) {
-	if (metadata_end <= span->metadata_commit)
-		return 0;
+//! Commit the span metadata from the committed part up to the given offset, out of line from the page paths
+static NOINLINE int
+span_commit_metadata_extend(span_t* span, size_t metadata_end) {
 	size_t commit_end = (metadata_end + (SPAN_METADATA_COMMIT_CHUNK - 1)) & ~(size_t)(SPAN_METADATA_COMMIT_CHUNK - 1);
 	size_t commit_size = commit_end - span->metadata_commit;
-	if (global_memory_interface->memory_commit(pointer_offset(span, span->metadata_commit), commit_size) != 0)
+	if (span_memory_interface(span)->memory_commit(pointer_offset(span, span->metadata_commit), commit_size) != 0)
 		return 1;
 	_rpmalloc_heap_stat_add(span->heap, committed_size, commit_size);
 	span->metadata_commit = (uint32_t)commit_end;
 	return 0;
+}
+
+//! Commit the span metadata up to the given offset, for spans committing on demand
+static inline int
+span_commit_metadata(span_t* span, size_t metadata_end) {
+	if (metadata_end <= span->metadata_commit)
+		return 0;
+	return span_commit_metadata_extend(span, metadata_end);
 }
 #endif
 
@@ -3430,6 +3534,11 @@ span_deallocate_huge(span_t* span) {
 	// only hold live blocks for rpmalloc_heap_free_all to release
 	if (span_get_huge_page(span)->is_tracked)
 		span_huge_untrack(span);
+	// The huge blocks of a heap with its own memory interface or page name bypass the huge block cache
+	if (UNEXPECTED(span->configured)) {
+		span->memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+		return;
+	}
 #if HUGE_CACHE_SLOT_COUNT
 	if (huge_cache_push(span))
 		return;
@@ -3623,6 +3732,76 @@ heap_used_link(heap_t* heap) {
 		global_heap_used->prev = heap;
 	global_heap_used = heap;
 }
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+//! Take a free configuration entry, mapping a block of them if none is free
+static heap_config_entry_t*
+heap_config_entry_allocate(void) {
+	heap_lock_acquire();
+	heap_config_entry_t* entry = global_heap_config_free;
+	if (entry)
+		global_heap_config_free = entry->next;
+	heap_lock_release();
+	if (entry)
+		return entry;
+	size_t block_size = global_config.page_size;
+	size_t offset = 0;
+	size_t mapped_size = 0;
+	heap_config_block_t* block = memory_interface_map(block_size, 0, &offset, &mapped_size);
+#if ENABLE_DECOMMIT
+	if (block && os_commit_on_demand() && (global_memory_interface->memory_commit(block, block_size) != 0)) {
+		global_memory_interface->memory_unmap(block, offset, mapped_size);
+		block = 0;
+	}
+#endif
+	if (!block)
+		return 0;
+	block->offset = offset;
+	block->mapped_size = mapped_size;
+	size_t header_size = sizeof(heap_config_entry_t) *
+	                     ((sizeof(heap_config_block_t) + sizeof(heap_config_entry_t) - 1) / sizeof(heap_config_entry_t));
+	size_t count = (block_size - header_size) / sizeof(heap_config_entry_t);
+	heap_config_entry_t* first = (heap_config_entry_t*)pointer_offset(block, header_size);
+	for (size_t ientry = 1; ientry < count; ++ientry)
+		first[ientry].next = (ientry + 1 < count) ? (first + ientry + 1) : 0;
+	heap_lock_acquire();
+	block->next = global_heap_config_block;
+	global_heap_config_block = block;
+	if (count > 1) {
+		first[count - 1].next = global_heap_config_free;
+		global_heap_config_free = first + 1;
+	}
+	heap_lock_release();
+	return first;
+}
+#endif
+
+//! Get the memory interface mapping the spans of a heap and the name of their mappings, null for the global name.
+//  Only a heap acquired with a configuration looks up its entry, when it maps a span or huge block
+static const rpmalloc_interface_t*
+heap_memory_interface(heap_t* heap, const char** page_name) {
+	*page_name = 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED)) {
+		const rpmalloc_interface_t* memory_interface = global_memory_interface;
+		heap_lock_acquire();
+		for (heap_config_entry_t* entry = global_heap_config; entry; entry = entry->next) {
+			if (entry->heap == heap) {
+				if (entry->memory_interface)
+					memory_interface = entry->memory_interface;
+				*page_name = entry->page_name;
+				break;
+			}
+		}
+		heap_lock_release();
+		return memory_interface;
+	}
+#else
+	(void)sizeof(heap);
+#endif
+	return global_memory_interface;
+}
+
 
 static inline heap_t*
 heap_initialize(void* block) {
@@ -3828,7 +4007,34 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 	heap->release_ms = now;
 	// A first class heap is never orphaned, the orphan pass would walk it on every release without counting it
 	// towards its batch. Released first class heaps are kept apart, and a heap of either kind runs the pass
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED)) {
+		// A released heap maps no span, the spans it holds carry their memory interface
+		heap_config_entry_t** link = &global_heap_config;
+		while (*link && ((*link)->heap != heap))
+			link = &(*link)->next;
+		heap_config_entry_t* config_entry = *link;
+		if (config_entry) {
+			*link = config_entry->next;
+			config_entry->next = global_heap_config_free;
+			global_heap_config_free = config_entry;
+		}
+	}
+#endif
 	if (heap->first_class) {
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED)) {
+			if (heap_has_spans(heap)) {
+				// Spans of another memory interface must not be handed to a thread heap, the heap is retired
+				heap->next = global_heap_configured;
+				global_heap_configured = heap;
+			} else {
+				heap->first_class = 1;
+				heap->next = global_heap_queue_first_class_empty;
+				global_heap_queue_first_class_empty = heap;
+			}
+		} else
+#endif
 		if (!empty) {
 			heap->next = global_heap_queue_first_class;
 			global_heap_queue_first_class = heap;
@@ -3836,7 +4042,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 			heap->next = global_heap_queue_first_class_empty;
 			global_heap_queue_first_class_empty = heap;
 		}
-		heap_queued_update(2U, 1);
+		heap_queued_update(2U, global_heap_queue_first_class || global_heap_queue_first_class_empty);
 	} else {
 		// The heap below is linked up to this one by the orphan pass, not here
 		heap->next = global_heap_queue;
@@ -3931,10 +4137,11 @@ heap_page_free_decommit_batch(heap_t* heap, uint32_t page_type, page_t** batch, 
 			++ilast;
 		page_t* last = batch[ilast];
 		size_t size = (size_t)pointer_diff(pointer_offset(last->block_start, last->commit_size), first->block_start);
-		if (size && (global_memory_interface->memory_decommit(first->block_start, size) != 0))
+		const rpmalloc_interface_t* memory_interface = span_memory_interface(page_get_span(first));
+		if (size && (memory_interface->memory_decommit(first->block_start, size) != 0))
 			return ifirst;
 		for (uint32_t ipage = ifirst; ipage <= ilast; ++ipage) {
-			page_set_decommitted(batch[ipage]);
+			page_set_decommitted(batch[ipage], memory_interface);
 			heap_page_free_commit_dec(heap, page_type);
 		}
 		ifirst = ilast + 1;
@@ -4522,6 +4729,9 @@ heap_release_free_pages(heap_t* heap) {
 //  right away. With the queue empty a thread is likely to adopt it shortly, so the trim is left to
 //  the adopter rather than delaying the release while threads wait for a heap
 static void
+heap_free_all(heap_t* heap);
+
+static void
 heap_release_trim(heap_t* heap) {
 	uint64_t now = monotonic_time_ms();
 #if HUGE_CACHE_SLOT_COUNT
@@ -4533,11 +4743,22 @@ heap_release_trim(heap_t* heap) {
 		heap_collect_pending_pages(heap);
 	// A first class heap without live blocks is handed to the next first class request, as one holding no span
 	int empty = heap->first_class ? !heap_has_live_blocks(heap) : 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// A heap with its own memory interface holding no live block unmaps its spans through it now, to be handed to
+	// the next first class request as holding no span, instead of being retired with its free pages
+	if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED) && empty)
+		heap_free_all(heap);
+#endif
 	// A released thread heap is adopted by the next thread before any first class heap, it is trimmed now only when
 	// another released thread heap is ahead of it. Read from a hint without the heap lock, the release takes the lock
 	// once: a heap released meanwhile only changes whether this one is trimmed now or by the thread adopting it
 	unsigned int queued_mask = heap->first_class ? 3U : 1U;
 	int queued = (atomic_load_explicit(&global_heap_queued, memory_order_relaxed) & queued_mask) != 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// A heap with its own memory interface is never adopted, nothing would trim it later
+	if (heap->first_class & HEAP_CONFIGURED)
+		queued = 1;
+#endif
 	if (queued)
 		heap_release_free_pages(heap);
 	else
@@ -4583,24 +4804,21 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	return 0;
 }
 
-//! Find or allocate a span for the given page type with the given size class
-static inline span_t*
-heap_get_span(heap_t* heap, page_type_t page_type) {
-	// Fast path, available span for given page type
-	if (EXPECTED(heap->span_partial[page_type] != 0))
-		return heap->span_partial[page_type];
-
-	// Fallback path, map more memory
+//! Map a new span for the given page type, kept out of line from the page paths as it maps memory
+static NOINLINE span_t*
+heap_map_span(heap_t* heap, page_type_t page_type) {
 	size_t offset = 0;
 	size_t mapped_size = 0;
-	span_t* span = memory_interface_map(SPAN_SIZE, SPAN_SIZE, &offset, &mapped_size);
+	const char* page_name = 0;
+	const rpmalloc_interface_t* memory_interface = heap_memory_interface(heap, &page_name);
+	int commit_on_demand = memory_interface_commit_on_demand(memory_interface);
+	span_t* span = span_map(memory_interface, SPAN_SIZE, &offset, &mapped_size, commit_on_demand);
 #if RPMALLOC_HEAP_STATISTICS
 	heap->stats.mapped_size += mapped_size;
 #endif
 	if (EXPECTED(span != 0)) {
 		rpmalloc_assert(!((uintptr_t)span & (SPAN_SIZE - 1)),
 		                "memory_map returned a block not aligned to the span size");
-		thp_advise(span, SPAN_SIZE, page_type);
 		_rpmalloc_stat_inc_span_map(heap, page_type);
 		uint32_t page_count = 0;
 		uint32_t page_size = 0;
@@ -4620,15 +4838,18 @@ heap_get_span(heap_t* heap, page_type_t page_type) {
 		// Commit the span header, the slot table and the first page structures for reserve-only spans
 		// (fully committed spans commit nothing here); record the commit model on the span only after its
 		// header is committed
-		int commit_on_demand = os_commit_on_demand();
 #if ENABLE_DECOMMIT
 		if (commit_on_demand) {
-			if (global_memory_interface->memory_commit(span, SPAN_METADATA_COMMIT_INITIAL) != 0) {
-				global_memory_interface->memory_unmap(span, offset, mapped_size);
+			if (memory_interface->memory_commit(span, SPAN_METADATA_COMMIT_INITIAL) != 0) {
+				memory_interface->memory_unmap(span, offset, mapped_size);
 				return 0;
 			}
 		}
 #endif
+		// Advised after the commit, the advice writes the header to fault it in as a huge page
+		if (memory_interface->memory_map == os_mmap)
+			thp_advise(span, SPAN_SIZE, page_type);
+		span_set_memory_interface(span, SPAN_SIZE, memory_interface, page_name);
 		span->commit_on_demand = (uint32_t)commit_on_demand;
 		uint32_t commit_shift = 0;
 		while (((size_t)1 << commit_shift) < global_config.page_size)
@@ -4655,6 +4876,16 @@ heap_get_span(heap_t* heap, page_type_t page_type) {
 	}
 
 	return span;
+}
+
+//! Find or allocate a span for the given page type with the given size class
+static inline span_t*
+heap_get_span(heap_t* heap, page_type_t page_type) {
+	// Fast path, available span for given page type
+	if (EXPECTED(heap->span_partial[page_type] != 0))
+		return heap->span_partial[page_type];
+	// Fallback path, map more memory
+	return heap_map_span(heap, page_type);
 }
 
 static page_t*
@@ -4939,10 +5170,16 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 	size_t clear_size = zero_size;
 	span_t* span = 0;
 	int from_cache = 0;
+	// The huge blocks of a heap with its own memory interface or page name bypass the huge block cache
+	const char* page_name = 0;
+	const rpmalloc_interface_t* memory_interface = heap_memory_interface(heap, &page_name);
+	int configured = (memory_interface != global_memory_interface) || (page_name != 0);
+	(void)sizeof(configured);
 #if HUGE_CACHE_SLOT_COUNT
 	// Reuse a recently freed huge mapping if one fits (the cached span keeps its own offset, mapped size and
 	// commit model), committing or decommitting its tail to the committed size the cache gave it
-	span = huge_cache_pop(alloc_size, &commit_size, cache_only, advice);
+	if (!configured)
+		span = huge_cache_pop(alloc_size, &commit_size, cache_only, advice);
 	if (span) {
 		from_cache = 1;
 #if OS_DECOMMIT_ZEROES
@@ -4984,28 +5221,36 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 			return 0;
 		size_t offset = 0;
 		size_t mapped_size = 0;
-		int commit_on_demand = os_commit_on_demand();
-		size_t reserve_size = commit_on_demand ? os_huge_reserve_size(alloc_size, thp) : alloc_size;
-		span = memory_interface_map(reserve_size, SPAN_SIZE, &offset, &mapped_size);
+		int commit_on_demand = memory_interface_commit_on_demand(memory_interface);
+		// The address range reserved for in place growth is only taken from the OS interface, a custom interface of a
+		// configured heap maps the size requested
+		size_t reserve_size = (commit_on_demand && (memory_interface->memory_map == os_mmap))
+		                          ? os_huge_reserve_size(alloc_size, thp)
+		                          : alloc_size;
+		span = span_map(memory_interface, reserve_size, &offset, &mapped_size, commit_on_demand);
 #if ENABLE_DECOMMIT
-		if (span && commit_on_demand && (global_memory_interface->memory_commit(span, alloc_size) != 0)) {
-			global_memory_interface->memory_unmap(span, offset, mapped_size);
+		if (span && commit_on_demand && (memory_interface->memory_commit(span, alloc_size) != 0)) {
+			memory_interface->memory_unmap(span, offset, mapped_size);
 			span = 0;
 		}
 #endif
 		if (!span) {
 #if HUGE_CACHE_SLOT_COUNT
-			huge_cache_live_sub(alloc_size, alloc_size);
+			if (!configured)
+				huge_cache_live_sub(alloc_size, alloc_size);
 #endif
 			return 0;
 		}
 		rpmalloc_assert(!((uintptr_t)span & (SPAN_SIZE - 1)),
 		                "memory_map returned a block not aligned to the span size");
 		_rpmalloc_stat_inc_span_map(heap, PAGE_HUGE);
-		thp_advise_huge(span, reserve_size, advice);
+		if (memory_interface->memory_map == os_mmap)
+			thp_advise_huge(span, reserve_size, advice);
+		span_set_memory_interface(span, mapped_size - offset, memory_interface, page_name);
 		// Huge blocks never use the per-page commit path, the flag records whether the mapping is reserve-only
 		// so the cache can commit and decommit its tail
 		span->commit_on_demand = (uint32_t)commit_on_demand;
+		span->reserved = (uint32_t)span_map_reserved(memory_interface, commit_on_demand);
 		span->huge_thp = (uint32_t)thp;
 		span->huge_nohuge = ((advice & HUGE_ADVICE_NOHUGE) != 0);
 		span->page_size = (uint32_t)global_config.page_size;
@@ -5042,7 +5287,7 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 	// VirtualAlloc both guarantee it), clearing it again would fault in and commit every page.
 	// Reused cached mappings and custom memory interfaces give no such guarantee, but the pages a
 	// reused mapping commits beyond its previously committed pages are zero where decommit zeroes.
-	if (clear_size && (from_cache || (global_memory_interface->memory_map != os_mmap)))
+	if (clear_size && (from_cache || (memory_interface->memory_map != os_mmap)))
 		memset(ptr, 0, clear_size);
 	return ptr;
 }
@@ -5173,7 +5418,8 @@ span_huge_grow(span_t* span, size_t size) {
 	if (alloc_size > old_committed) {
 #if ENABLE_DECOMMIT
 		void* tail = pointer_offset(span, old_committed);
-		if (span->commit_on_demand && (global_memory_interface->memory_commit(tail, alloc_size - old_committed) != 0))
+		if (span->commit_on_demand &&
+		    (span_memory_interface(span)->memory_commit(tail, alloc_size - old_committed) != 0))
 			return 0;
 #endif
 		committed = alloc_size;
@@ -5181,7 +5427,8 @@ span_huge_grow(span_t* span, size_t size) {
 	}
 	span->page_request = (uint32_t)(alloc_size / span->page_size);
 #if HUGE_CACHE_SLOT_COUNT
-	huge_cache_live_add(committed - old_committed, alloc_size - old_request);
+	if (!span->configured)
+		huge_cache_live_add(committed - old_committed, alloc_size - old_request);
 #else
 	(void)sizeof(committed);
 	(void)sizeof(old_request);
@@ -5211,7 +5458,7 @@ span_huge_shrink(span_t* span, size_t size) {
 	size_t slack_limit = alloc_size * 2;
 	if (span->commit_on_demand && (old_committed > slack_limit)) {
 		void* tail = pointer_offset(span, slack_limit);
-		if (global_memory_interface->memory_decommit(tail, old_committed - slack_limit) == 0) {
+		if (span_memory_interface(span)->memory_decommit(tail, old_committed - slack_limit) == 0) {
 			committed = slack_limit;
 			span->page_count = (uint32_t)(slack_limit / span->page_size);
 		}
@@ -5219,7 +5466,8 @@ span_huge_shrink(span_t* span, size_t size) {
 #endif
 	span->page_request = (uint32_t)(alloc_size / span->page_size);
 #if HUGE_CACHE_SLOT_COUNT
-	huge_cache_live_sub(old_committed - committed, old_request - alloc_size);
+	if (!span->configured)
+		huge_cache_live_sub(old_committed - committed, old_request - alloc_size);
 #else
 	(void)sizeof(committed);
 	(void)sizeof(old_request);
@@ -5248,8 +5496,10 @@ span_huge_shrink(span_t* span, size_t size) {
 static void*
 span_huge_remap(span_t* span, size_t size) {
 	// Only plain mappings from the default OS interface can be moved: huge page (hugetlb) mappings have
-	// stricter remap rules
-	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset)
+	// stricter remap rules. Spans of a configured heap are not moved, nor reserve-only mappings, whose committed and
+	// reserved parts are separate mappings mremap cannot move as one
+	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset || span->configured ||
+	    span->reserved)
 		return 0;
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, (int)span->huge_thp);
 	size_t old_mapped_size = span->mapped_size;
@@ -5260,7 +5510,7 @@ span_huge_remap(span_t* span, size_t size) {
 	size_t reserve_size = os_commit_on_demand() ? os_huge_reserve_size(alloc_size, (int)span->huge_thp) : alloc_size;
 	// The caller falls back to allocate, copy and free when the target cannot be mapped, the fallback map reports a
 	// failure that fails the reallocation
-	void* target = os_mmap_report(reserve_size, SPAN_SIZE, &offset, &mapped_size, 0);
+	void* target = os_mmap_report(reserve_size, SPAN_SIZE, &offset, &mapped_size, 0, 0);
 	if (!target)
 		return 0;
 	void* moved = mremap(span, old_mapped_size, mapped_size, MREMAP_MAYMOVE | MREMAP_FIXED, target);
@@ -5588,7 +5838,7 @@ heap_free_all(heap_t* heap) {
 		span_t* span = heap->span_partial[itype];
 		while (span) {
 			span_t* span_next = span->next;
-			global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+			span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 			span = span_next;
 		}
 		heap->span_partial[itype] = 0;
@@ -5603,7 +5853,7 @@ heap_free_all(heap_t* heap) {
 	span_t* span = heap->span_full;
 	while (span) {
 		span_t* span_next = span->next;
-		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 		span = span_next;
 	}
 	heap->span_full = 0;
@@ -5621,9 +5871,10 @@ heap_free_all(heap_t* heap) {
 #endif
 		_rpmalloc_heap_stat_huge_sub(heap, allocated_size, (size_t)span->page_size * (size_t)span->page_request);
 #if HUGE_CACHE_SLOT_COUNT
-		huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
+		if (!span->configured)
+			huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
 #endif
-		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 		span = span_next;
 	}
 	heap->span_huge = 0;
@@ -6206,6 +6457,17 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 		global_config.disable_decommit = 1;
 #endif
 
+	os_reserve_only = 0;
+#if defined(__linux__) && ENABLE_DECOMMIT
+	if (global_config.reserve_only && !global_config.disable_decommit && !os_huge_pages &&
+	    (global_memory_interface->memory_map == os_mmap))
+		os_reserve_only = 1;
+#endif
+	// Spans mapped reserve-only are kept across a finalize unless unmapped, commits change the protection from then on
+	if (os_reserve_only)
+		os_reserve_protect = 1;
+	global_config.reserve_only = os_reserve_only;
+
 	os_huge_reserve = 0;
 #if ARCH_64BIT && ENABLE_DECOMMIT
 	if (!global_config.disable_decommit && !os_huge_pages && (global_memory_interface->memory_map == os_mmap)) {
@@ -6316,14 +6578,21 @@ rpmalloc_config(void) {
 }
 
 #if ENABLE_LEAK_DETECTION
+//! Number of heap lists walked by the leak detection
+#define HEAP_LIST_COUNT (5 + RPMALLOC_FIRST_CLASS_HEAPS)
+
 //! Number of size class blocks still allocated across every heap. A non-zero value once all threads
 //! have finalized means the application has not freed all its allocations (leak or double free).
 static long long
 statistics_outstanding_blocks(void) {
-	heap_t* lists[5] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
-	                    global_heap_queue_first_class_empty, global_heap_pristine};
+	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
+	                                  global_heap_queue_first_class_empty, global_heap_pristine
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	                                  , global_heap_configured
+#endif
+	};
 	long long outstanding = 0;
-	for (int ilist = 0; ilist < 5; ++ilist) {
+	for (int ilist = 0; ilist < HEAP_LIST_COUNT; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
 				outstanding += heap->size_use[iclass].alloc_current;
@@ -6355,10 +6624,14 @@ span_deferred_block_count(span_t* span) {
 //! subtracting them from the outstanding count yields the blocks the application has truly leaked.
 static long long
 statistics_pending_deferred_blocks(void) {
-	heap_t* lists[5] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
-	                    global_heap_queue_first_class_empty, global_heap_pristine};
+	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
+	                                  global_heap_queue_first_class_empty, global_heap_pristine
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	                                  , global_heap_configured
+#endif
+	};
 	long long deferred = 0;
-	for (int ilist = 0; ilist < 5; ++ilist) {
+	for (int ilist = 0; ilist < HEAP_LIST_COUNT; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			// Page types small through large carry the per heap full page deferred list and the per
 			// page deferred lists of every span. Huge blocks are never deferred per block.
@@ -6424,7 +6697,22 @@ rpmalloc_finalize(void) {
 			}
 			heap = heap_next;
 		}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		heap_t* queues[4] = {global_heap_queue, global_heap_queue_first_class, global_heap_queue_first_class_empty,
+		                     global_heap_configured};
+		global_heap_configured = 0;
+		global_heap_config = 0;
+		global_heap_config_free = 0;
+		heap_config_block_t* config_block = global_heap_config_block;
+		global_heap_config_block = 0;
+		while (config_block) {
+			heap_config_block_t* block_next = config_block->next;
+			global_memory_interface->memory_unmap(config_block, config_block->offset, config_block->mapped_size);
+			config_block = block_next;
+		}
+#else
 		heap_t* queues[3] = {global_heap_queue, global_heap_queue_first_class, global_heap_queue_first_class_empty};
+#endif
 		global_heap_queue = 0;
 		global_heap_queue_first_class = 0;
 		global_heap_queue_first_class_empty = 0;
@@ -6432,7 +6720,7 @@ rpmalloc_finalize(void) {
 		global_heap_orphan_linked = 0;
 		atomic_store_explicit(&global_heap_queued, 0, memory_order_relaxed);
 		global_heap_release_ms = 0;
-		for (int iqueue = 0; iqueue < 3; ++iqueue) {
+		for (int iqueue = 0; iqueue < (int)(sizeof(queues) / sizeof(queues[0])); ++iqueue) {
 			heap = queues[iqueue];
 			while (heap) {
 				heap_t* heap_next = heap->next;
@@ -6656,7 +6944,7 @@ page_trim_memory(page_t* page) {
 			return;
 	}
 	size_t commit_size = page->commit_size;
-	if (!commit_size || (global_memory_interface->memory_map != os_mmap) || os_huge_pages ||
+	if (!commit_size || (span_memory_interface(page_get_span(page))->memory_map != os_mmap) || os_huge_pages ||
 	    (page_get_size(page) < global_config.page_size))
 		return;
 	if (os_mpurge(page->block_start, commit_size) != 0)
@@ -6784,6 +7072,8 @@ static void
 heap_collect(heap_t* heap, uint64_t now) {
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect(now);
+#else
+	(void)sizeof(now);
 #endif
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
@@ -7071,6 +7361,34 @@ rpmalloc_heap_acquire(void) {
 		return 0;
 	heap->owner_thread = 0;
 	heap->first_class = 1;
+	return heap;
+}
+
+rpmalloc_heap_t*
+rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config) {
+	if (!config || (!config->memory_interface && !config->page_name))
+		return rpmalloc_heap_acquire();
+	if (config->memory_interface && (!config->memory_interface->memory_map || !config->memory_interface->memory_unmap)) {
+		errno = EINVAL;
+		return 0;
+	}
+	// The heap is acquired first, as the acquire can initialize rpmalloc
+	heap_t* heap = rpmalloc_heap_acquire();
+	if (UNEXPECTED(heap == 0))
+		return 0;
+	heap_config_entry_t* entry = heap_config_entry_allocate();
+	if (UNEXPECTED(entry == 0)) {
+		rpmalloc_heap_release(heap);
+		return 0;
+	}
+	entry->heap = heap;
+	entry->memory_interface = config->memory_interface;
+	entry->page_name = config->page_name;
+	heap->first_class = 1 | HEAP_CONFIGURED;
+	heap_lock_acquire();
+	entry->next = global_heap_config;
+	global_heap_config = entry;
+	heap_lock_release();
 	return heap;
 }
 
