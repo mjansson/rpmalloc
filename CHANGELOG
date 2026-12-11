@@ -110,6 +110,10 @@ The map fail callback is no longer called when the speculative target mapping of
 reallocation with mremap fails, the reallocation then falls back to allocate and copy, whose map is
 reported if it fails.
 
+Released first class heaps are kept apart from the queue of released thread heaps, so the orphan
+pass of a heap release no longer walks every released first class heap. A release and a thread exit
+took time linear in the number of first class heaps released before.
+
 
 2.0.1
 
