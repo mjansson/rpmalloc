@@ -918,6 +918,9 @@ static heap_t* global_heap_default = &global_heap_fallback;
 static heap_t* global_heap_queue;
 //! Heap of the queue of released heaps the next orphan pass starts at, the queue below it is not yet orphaned
 static heap_t* global_heap_orphan_cursor;
+//! Released first class heaps, which are never orphaned and are kept off the queue of released heaps the orphan pass
+//  walks. Handed to thread heap requests once the queue of released thread heaps is empty
+static heap_t* global_heap_queue_first_class;
 //! Pristine, never-used heaps carved from a shared block but not yet handed out. Safe for any
 //  request including first-class, which needs a heap with no prior allocations
 static heap_t* global_heap_pristine;
@@ -1212,7 +1215,13 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page);
 //! Orphan delay of test builds, the tests shorten it to orphan the heaps of exiting threads right away
 atomic_uint rpmalloc_test_orphan_delay_ms = HEAP_ORPHAN_DELAY_MS;
 #define heap_orphan_delay_ms() atomic_load_explicit(&rpmalloc_test_orphan_delay_ms, memory_order_relaxed)
+//! Number of released heaps the orphan passes of test builds walked, the tests check that a pass is bounded
+atomic_uint rpmalloc_test_orphan_pass_walked;
+#define test_orphan_pass_walked() atomic_fetch_add_explicit(&rpmalloc_test_orphan_pass_walked, 1, memory_order_relaxed)
 #else
+#define test_orphan_pass_walked() \
+	do {                          \
+	} while (0)
 #define heap_orphan_delay_ms() HEAP_ORPHAN_DELAY_MS
 #endif
 
@@ -3307,12 +3316,18 @@ heap_allocate_new(int first_class) {
 	heap_lock_acquire();
 	uint32_t spin = 0;
 	while (1) {
-		if (!first_class && global_heap_queue) {
-			heap_t* heap = global_heap_queue;
-			global_heap_queue = heap->next;
-			if (global_heap_orphan_cursor == heap)
-				global_heap_orphan_cursor = 0;
-			atomic_store_explicit(&heap->orphaned, 0, memory_order_relaxed);
+		if (!first_class && (global_heap_queue || global_heap_queue_first_class)) {
+			heap_t* heap;
+			if (global_heap_queue) {
+				heap = global_heap_queue;
+				global_heap_queue = heap->next;
+				if (global_heap_orphan_cursor == heap)
+					global_heap_orphan_cursor = 0;
+				atomic_store_explicit(&heap->orphaned, 0, memory_order_relaxed);
+			} else {
+				heap = global_heap_queue_first_class;
+				global_heap_queue_first_class = heap->next;
+			}
 			heap_lock_release();
 			if (heap->release_trim) {
 				heap->release_trim = 0;
@@ -3437,18 +3452,31 @@ heap_release(heap_t* heap) {
 		global_heap_used = heap->next;
 	uint64_t now = monotonic_time_ms();
 	heap->release_ms = now;
-	heap->next = global_heap_queue;
-	global_heap_queue = heap;
+	// A first class heap is never orphaned, the orphan pass would walk it on every release without counting it
+	// towards its batch. Released first class heaps are kept apart, and a heap of either kind runs the pass
+	heap_t* queued;
+	if (heap->first_class) {
+		heap->next = global_heap_queue_first_class;
+		global_heap_queue_first_class = heap;
+		queued = global_heap_queue;
+	} else {
+		heap->next = global_heap_queue;
+		global_heap_queue = heap;
+		queued = heap->next;
+	}
 	// A heap left in the queue for the orphan delay is unlikely to be adopted soon, as when a thread pool retires
 	// idle workers and starts fewer, its pages go to the orphan lists for the running threads to reuse. The queue
 	// is a stack changing only at its top, the heaps below are released earlier the deeper they are, and the pass
 	// continues where the previous one stopped
 	uint32_t orphan_count = 0;
 	page_t* orphan_free = 0;
-	heap_t* queued = global_heap_orphan_cursor ? global_heap_orphan_cursor : heap->next;
+	if (global_heap_orphan_cursor)
+		queued = global_heap_orphan_cursor;
 	while (queued && (orphan_count < HEAP_ORPHAN_BATCH)) {
+		test_orphan_pass_walked();
 		if ((now - queued->release_ms) >= heap_orphan_delay_ms()) {
-			if (!queued->first_class && !atomic_load_explicit(&queued->orphaned, memory_order_relaxed)) {
+			rpmalloc_assert(!queued->first_class, "First class heap in the queue of released thread heaps");
+			if (!atomic_load_explicit(&queued->orphaned, memory_order_relaxed)) {
 				queued->orphaning = 1;
 				if (atomic_load_explicit(&queued->page_pending, memory_order_relaxed))
 					heap_collect_pending_pages(queued);
@@ -4014,7 +4042,7 @@ heap_release_trim(heap_t* heap) {
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
 	heap_lock_acquire();
-	int queued = (global_heap_queue != 0);
+	int queued = (global_heap_queue != 0) || (global_heap_queue_first_class != 0);
 	heap_lock_release();
 	if (queued)
 		heap_release_free_pages(heap);
@@ -5584,9 +5612,9 @@ rpmalloc_config(void) {
 //! have finalized means the application has not freed all its allocations (leak or double free).
 static long long
 statistics_outstanding_blocks(void) {
-	heap_t* lists[3] = {global_heap_used, global_heap_queue, global_heap_pristine};
+	heap_t* lists[4] = {global_heap_used, global_heap_queue, global_heap_queue_first_class, global_heap_pristine};
 	long long outstanding = 0;
-	for (int ilist = 0; ilist < 3; ++ilist) {
+	for (int ilist = 0; ilist < 4; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
 				outstanding += heap->size_use[iclass].alloc_current;
@@ -5618,9 +5646,9 @@ span_deferred_block_count(span_t* span) {
 //! subtracting them from the outstanding count yields the blocks the application has truly leaked.
 static long long
 statistics_pending_deferred_blocks(void) {
-	heap_t* lists[3] = {global_heap_used, global_heap_queue, global_heap_pristine};
+	heap_t* lists[4] = {global_heap_used, global_heap_queue, global_heap_queue_first_class, global_heap_pristine};
 	long long deferred = 0;
-	for (int ilist = 0; ilist < 3; ++ilist) {
+	for (int ilist = 0; ilist < 4; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			// Page types small through large carry the per heap full page deferred list and the per
 			// page deferred lists of every span. Huge blocks are never deferred per block.
@@ -5686,17 +5714,21 @@ rpmalloc_finalize(void) {
 			}
 			heap = heap_next;
 		}
-		heap = global_heap_queue;
+		heap_t* queues[2] = {global_heap_queue, global_heap_queue_first_class};
 		global_heap_queue = 0;
+		global_heap_queue_first_class = 0;
 		global_heap_orphan_cursor = 0;
-		while (heap) {
-			heap_t* heap_next = heap->next;
-			heap_free_all(heap);
-			if (heap->mapped_size) {
-				heap->next = owners;
-				owners = heap;
+		for (int iqueue = 0; iqueue < 2; ++iqueue) {
+			heap = queues[iqueue];
+			while (heap) {
+				heap_t* heap_next = heap->next;
+				heap_free_all(heap);
+				if (heap->mapped_size) {
+					heap->next = owners;
+					owners = heap;
+				}
+				heap = heap_next;
 			}
-			heap = heap_next;
 		}
 		heap = global_heap_used;
 		global_heap_used = 0;
