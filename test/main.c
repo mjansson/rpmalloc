@@ -1571,6 +1571,124 @@ test_trim(void) {
 	return 0;
 }
 
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+//! Read the VmFlags of the mapping holding the address from /proc/self/smaps, returns zero if not found
+static int
+test_vm_flags(void* address, char* flags, size_t capacity) {
+	FILE* file = fopen("/proc/self/smaps", "r");
+	if (!file)
+		return 0;
+	char line[512];
+	int in_range = 0;
+	int found = 0;
+	while (fgets(line, sizeof(line), file)) {
+		unsigned long long start = 0;
+		unsigned long long end = 0;
+		if (sscanf(line, "%llx-%llx ", &start, &end) == 2) {
+			in_range = ((uintptr_t)address >= start) && ((uintptr_t)address < end);
+			continue;
+		}
+		if (in_range && !strncmp(line, "VmFlags:", 8)) {
+			strncpy(flags, line + 8, capacity - 1);
+			flags[capacity - 1] = 0;
+			found = 1;
+			break;
+		}
+	}
+	fclose(file);
+	return found;
+}
+
+static int
+test_has_vm_flag(const char* flags, const char* flag) {
+	char needle[8];
+	snprintf(needle, sizeof(needle), " %s", flag);
+	return strstr(flags, needle) != 0;
+}
+#endif
+
+static int
+test_heap_huge_pages(void) {
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+	// The huge page mode of a heap advises its huge block mappings at map time, and a cached mapping is only reused
+	// for a heap with the same mode. Skipped without transparent huge page support in mode "madvise"
+	char thp_state[128] = {0};
+	int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY);
+	if (fd >= 0) {
+		ssize_t got = read(fd, thp_state, sizeof(thp_state) - 1);
+		(void)got;
+		close(fd);
+	}
+	if (!strstr(thp_state, "[madvise]")) {
+		printf("Heap huge pages test skipped\n");
+		return 0;
+	}
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	if (rpmalloc_config()->enable_huge_pages || rpmalloc_config()->enable_thp) {
+		rpmalloc_finalize();
+		printf("Heap huge pages test skipped\n");
+		return 0;
+	}
+	const size_t mib = 1024 * 1024;
+	char flags[256];
+	rpmalloc_heap_t* huge_heap = rpmalloc_heap_acquire();
+	rpmalloc_heap_t* default_heap = rpmalloc_heap_acquire();
+	rpmalloc_heap_t* small_heap = rpmalloc_heap_acquire();
+	if (!huge_heap || !default_heap || !small_heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_heap_set_huge_pages(huge_heap, RPMALLOC_HUGE_PAGES_ON);
+	rpmalloc_heap_set_huge_pages(small_heap, RPMALLOC_HUGE_PAGES_OFF);
+
+	void* block = rpmalloc_heap_alloc(huge_heap, 16 * mib);
+	if (!block)
+		return test_fail("Allocation failed");
+	if (!test_vm_flags(block, flags, sizeof(flags)))
+		return test_fail("Mapping of huge block not found");
+	if (!test_has_vm_flag(flags, "hg"))
+		return test_fail("Huge block of a heap with huge pages on not advised");
+	void* plain = rpmalloc_heap_alloc(default_heap, 16 * mib);
+	if (!plain || !test_vm_flags(plain, flags, sizeof(flags)))
+		return test_fail("Allocation failed");
+	if (test_has_vm_flag(flags, "hg") || test_has_vm_flag(flags, "nh"))
+		return test_fail("Huge block of a heap with the default mode advised");
+	rpmalloc_heap_free(default_heap, plain);
+
+#if !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+	// The cached mapping advised for huge pages is not reused by a heap with huge pages off, and is by one with them on
+	rpmalloc_heap_free(huge_heap, block);
+	void* other = rpmalloc_heap_alloc(small_heap, 16 * mib);
+	if (!other)
+		return test_fail("Allocation failed");
+	if (other == block)
+		return test_fail("Cached huge page mapping reused by a heap with huge pages off");
+	if (!test_vm_flags(other, flags, sizeof(flags)) || test_has_vm_flag(flags, "hg"))
+		return test_fail("Huge block of a heap with huge pages off advised");
+	void* again = rpmalloc_heap_alloc(huge_heap, 16 * mib);
+	if (again != block)
+		return test_fail("Cached huge page mapping not reused by a heap with huge pages on");
+	// Nor is a cached mapping without huge pages reused by a heap with them on
+	rpmalloc_heap_free(small_heap, other);
+	void* back = rpmalloc_heap_alloc(huge_heap, 16 * mib);
+	if (!back)
+		return test_fail("Allocation failed");
+	if ((back == other) || (back == plain))
+		return test_fail("Cached mapping without huge pages reused by a heap with huge pages on");
+	if (!test_vm_flags(back, flags, sizeof(flags)) || !test_has_vm_flag(flags, "hg"))
+		return test_fail("Huge block of a heap with huge pages on not advised");
+#endif
+	rpmalloc_heap_free_all(huge_heap);
+	rpmalloc_heap_free_all(default_heap);
+	rpmalloc_heap_free_all(small_heap);
+	rpmalloc_heap_release(huge_heap);
+	rpmalloc_heap_release(default_heap);
+	rpmalloc_heap_release(small_heap);
+	rpmalloc_finalize();
+	printf("Heap huge pages tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_heap_reset(void) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
@@ -7216,6 +7334,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_statistics())
 		return -1;
 	if (test_heap_reset())
+		return -1;
+	if (test_heap_huge_pages())
 		return -1;
 	if (test_trim())
 		return -1;
