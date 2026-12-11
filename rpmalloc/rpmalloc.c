@@ -427,6 +427,68 @@ typedef struct heap_size_use_t {
 
 #endif
 
+#if RPMALLOC_HEAP_STATISTICS
+//! First class heap statistics. The counters of the blocks in pages are updated only by the thread owning the heap:
+//  a block freed by another thread is subtracted when the owner takes it from the thread free lists, as the size
+//  class counters are. Huge blocks are freed and reallocated by any thread and have counters of their own, updated
+//  atomically on those paths, which make system calls anyway. The sums are taken when the statistics are read, the
+//  counters are unsigned and wrap, so a huge counter going below zero still sums right
+typedef struct heap_statistics_t {
+	size_t allocated_size;
+	size_t committed_size;
+	size_t mapped_size;
+	atomic_size_t huge_allocated_size;
+	atomic_size_t huge_committed_size;
+	atomic_size_t huge_mapped_size;
+} heap_statistics_t;
+
+//! Count the given number of blocks of the given size allocated (or freed, negative) on the heap, by its owner
+#define _rpmalloc_heap_stat_blocks(heap, block_size, count) \
+	((heap)->stats.allocated_size += (size_t)((ptrdiff_t)(count) * (ptrdiff_t)(block_size)))
+//! Add to a counter of the pages of the heap, by its owner
+#define _rpmalloc_heap_stat_add(heap, counter, size) ((heap)->stats.counter += (size_t)(size))
+#define _rpmalloc_heap_stat_sub(heap, counter, size) ((heap)->stats.counter -= (size_t)(size))
+//! Add to a huge block counter of the heap, by any thread
+#define _rpmalloc_heap_stat_huge_add(heap, counter, size) \
+	atomic_fetch_add_explicit(&(heap)->stats.huge_##counter, (size_t)(size), memory_order_relaxed)
+#define _rpmalloc_heap_stat_huge_sub(heap, counter, size) \
+	atomic_fetch_sub_explicit(&(heap)->stats.huge_##counter, (size_t)(size), memory_order_relaxed)
+//! Add to a huge block counter of the heap of a huge block span, unless the block was detached from the statistics of
+//  its heap when the heap was released
+#define _rpmalloc_span_stat_huge_add(span, counter, size)                \
+	do {                                                               \
+		if (!span_get_huge_page(span)->huge_stats_detached)            \
+			_rpmalloc_heap_stat_huge_add((span)->heap, counter, size); \
+	} while (0)
+#define _rpmalloc_span_stat_huge_sub(span, counter, size)                \
+	do {                                                               \
+		if (!span_get_huge_page(span)->huge_stats_detached)            \
+			_rpmalloc_heap_stat_huge_sub((span)->heap, counter, size); \
+	} while (0)
+#else
+#define _rpmalloc_heap_stat_blocks(heap, block_size, count) \
+	do {                                                   \
+	} while (0)
+#define _rpmalloc_heap_stat_add(heap, counter, size) \
+	do {                                            \
+	} while (0)
+#define _rpmalloc_heap_stat_sub(heap, counter, size) \
+	do {                                            \
+	} while (0)
+#define _rpmalloc_heap_stat_huge_add(heap, counter, size) \
+	do {                                                 \
+	} while (0)
+#define _rpmalloc_heap_stat_huge_sub(heap, counter, size) \
+	do {                                                 \
+	} while (0)
+#define _rpmalloc_span_stat_huge_add(span, counter, size) \
+	do {                                                 \
+	} while (0)
+#define _rpmalloc_span_stat_huge_sub(span, counter, size) \
+	do {                                                 \
+	} while (0)
+#endif
+
 ////////////
 ///
 /// Low level abstractions
@@ -699,6 +761,9 @@ struct page_t {
 			uint32_t remote_fed : 1;
 			//! Flag set if the page is the header of a huge block span in the huge span list of its heap
 			uint32_t is_tracked : 1;
+			//! Flag set if the huge block of the page is no longer counted by the statistics of its heap, as
+			//  the heap was released while the block lived. Heap statistics builds only
+			uint32_t huge_stats_detached : 1;
 		};
 		//! Padding of the owner fields to a cache line
 		char owner_line[64];
@@ -880,7 +945,7 @@ struct heap_t {
 	//! Huge block spans of a first class heap, see span_huge_track
 	span_t* span_huge;
 #if RPMALLOC_HEAP_STATISTICS
-	struct rpmalloc_heap_statistics_t stats;
+	heap_statistics_t stats;
 #endif
 #if ENABLE_STATISTICS
 	//! Per size class allocation counters (current span_use count is computed live on demand)
@@ -927,6 +992,8 @@ _Static_assert(offsetof(heap_t, local_free) == HEAP_ALIGNMENT, "Remotely accesse
 
 //! Fallback heap
 static RPMALLOC_CACHE_ALIGNED heap_t global_heap_fallback;
+//! Heap owning the orphan pages, which no thread owns (see the orphan lists)
+static RPMALLOC_CACHE_ALIGNED heap_t global_heap_orphan;
 //! Default heap
 static heap_t* global_heap_default = &global_heap_fallback;
 //! The lists of heaps, changed under the heap lock. They fill one cache line apart from the lock, so a heap lock
@@ -1904,9 +1971,7 @@ page_commit_extend(page_t* page, size_t end) {
 	--page->block_used;
 	if (failed)
 		return 1;
-#if RPMALLOC_HEAP_STATISTICS
-	page->heap->stats.committed_size += commit_end - commit_size;
-#endif
+	_rpmalloc_heap_stat_add(page->heap, committed_size, commit_end - commit_size);
 	page->commit_size = (uint32_t)commit_end;
 	return 0;
 }
@@ -1995,8 +2060,9 @@ page_decommit_memory_pages(page_t* page) {
 	if (commit_size && (global_memory_interface->memory_decommit(page->block_start, commit_size) != 0))
 		return;
 #if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
-	if (page->heap)
-		page->heap->stats.committed_size -= commit_size;
+	// The orphan heap is no thread's heap, the threads decommitting its pages would race on its counters
+	if (page->heap && (page->heap != &global_heap_orphan))
+		_rpmalloc_heap_stat_sub(page->heap, committed_size, commit_size);
 #endif
 	page->commit_size = 0;
 	page->is_decommitted = 1;
@@ -2139,6 +2205,7 @@ page_put_local_free_block(page_t* page, block_t* block) {
 	block->next = page->local_free;
 	page->local_free = block;
 	_rpmalloc_stat_add_free(page->heap, page->size_class, 1);
+	_rpmalloc_heap_stat_blocks(page->heap, page->block_size, -1);
 	if (UNEXPECTED(--page->block_used == 0)) {
 		page_available_to_free(page);
 	} else if (UNEXPECTED(page->is_full != 0)) {
@@ -2155,6 +2222,7 @@ page_put_thread_free_run(page_t* page, block_t* first, block_t* last, uint32_t c
 	page->local_free = first;
 	page->remote_fed = 1;
 	_rpmalloc_stat_add_free(page->heap, page->size_class, count);
+	_rpmalloc_heap_stat_blocks(page->heap, page->block_size, -(int32_t)count);
 	rpmalloc_assert(count <= page->block_used, "Page block use counter out of sync");
 	page->block_used -= count;
 	if (page->is_full)
@@ -2181,6 +2249,7 @@ page_adopt_thread_free_block_list(page_t* page) {
 		rpmalloc_assert(thread_free_count <= page->block_used, "Page thread free list count internal failure");
 		page->block_used -= thread_free_count;
 		_rpmalloc_stat_add_free(page->heap, page->size_class, thread_free_count);
+		_rpmalloc_heap_stat_blocks(page->heap, page->block_size, -(int32_t)thread_free_count);
 	}
 }
 
@@ -2203,9 +2272,6 @@ page_put_thread_free_block(page_t* page, block_t* block);
 
 static NOINLINE void
 page_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uint32_t count);
-
-//! Heap owning the orphan pages, which no thread owns (see the orphan lists)
-static RPMALLOC_CACHE_ALIGNED heap_t global_heap_orphan;
 
 //! Push a block freed into a full page to the heap level thread free list, otherwise the heap would
 //  not pick up the block until a thread local free happens. A page another thread orphaned since the full flag was
@@ -2603,9 +2669,7 @@ span_commit_metadata(span_t* span, size_t metadata_end) {
 	size_t commit_size = commit_end - span->metadata_commit;
 	if (global_memory_interface->memory_commit(pointer_offset(span, span->metadata_commit), commit_size) != 0)
 		return 1;
-#if RPMALLOC_HEAP_STATISTICS
-	span->heap->stats.committed_size += commit_size;
-#endif
+	_rpmalloc_heap_stat_add(span->heap, committed_size, commit_size);
 	span->metadata_commit = (uint32_t)commit_end;
 	return 0;
 }
@@ -3166,12 +3230,13 @@ span_deallocate_huge(span_t* span) {
 #endif
 #if RPMALLOC_HEAP_STATISTICS
 	if (span->heap) {
-		span->heap->stats.mapped_size -= span->mapped_size;
+		_rpmalloc_span_stat_huge_sub(span, mapped_size, span->mapped_size);
 #if ENABLE_DECOMMIT
-		span->heap->stats.committed_size -= span_huge_committed(span);
+		_rpmalloc_span_stat_huge_sub(span, committed_size, span_huge_committed(span));
 #else
-		span->heap->stats.committed_size -= span->mapped_size;
+		_rpmalloc_span_stat_huge_sub(span, committed_size, span->mapped_size);
 #endif
+		_rpmalloc_span_stat_huge_sub(span, allocated_size, (size_t)span->page_size * (size_t)span->page_request);
 	}
 #endif
 	// Leave the heap span list before the mapping is cached for any heap to reuse or is unmapped, the list must
@@ -3278,24 +3343,13 @@ block_deallocate_heap(block_t* block, heap_t* owned_heap) {
 	if (!owned_heap)
 		owned_heap = get_thread_heap();
 
-#if RPMALLOC_HEAP_STATISTICS
-	heap_t* heap = page->heap;
-	if (heap) {
-		if (page->page_type <= PAGE_LARGE) {
-			heap->stats.allocated_size -= page->block_size;
-		} else {
-			span_t* span = block_get_span(block);
-			heap->stats.allocated_size -= ((size_t)span->page_size * (size_t)span->page_request);
-		}
-	}
-#endif
-
 	// Optimized path for a free by the heap owner with non-huge block in page that is not full and has
 	// no aligned blocks, all of which the key encodes by matching the owned heap
 	if (EXPECTED(key == page_key(owned_heap))) {
 		block->next = page->local_free;
 		page->local_free = block;
 		_rpmalloc_stat_add_free(page->heap, page->size_class, 1);
+		_rpmalloc_heap_stat_blocks(owned_heap, page->block_size, -1);
 		if (UNEXPECTED(--page->block_used == 0))
 			page_available_to_free(page);
 	} else {
@@ -3540,6 +3594,11 @@ heap_has_spans(heap_t* heap) {
 	uintptr_t spans = (uintptr_t)heap->span_full | (uintptr_t)heap->span_huge;
 	for (uint32_t itype = 0; itype < 4; ++itype)
 		spans |= (uintptr_t)heap->span_partial[itype];
+#if RPMALLOC_HEAP_STATISTICS
+	// Huge blocks no longer tracked, allocated while the heap was the heap of a thread, are counted by the heap
+	// until they are freed, the heap is not handed to a first class request as holding nothing meanwhile
+	spans |= (uintptr_t)atomic_load_explicit(&heap->stats.huge_mapped_size, memory_order_relaxed);
+#endif
 	return (spans != 0);
 }
 
@@ -4028,6 +4087,7 @@ heap_orphan_pages(heap_t* heap) {
 				heap->stats.committed_size -= page->commit_size;
 #endif
 				_rpmalloc_stat_add_used(heap, iclass, -(int32_t)page->block_used);
+				_rpmalloc_heap_stat_blocks(heap, page->block_size, -(int32_t)page->block_used);
 #if ENABLE_STATISTICS
 				orphan_used += page->block_used;
 #endif
@@ -4091,6 +4151,7 @@ page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link,
 			heap->stats.committed_size -= page->commit_size;
 #endif
 			_rpmalloc_stat_add_used(heap, page->size_class, -(int32_t)page->block_used);
+			_rpmalloc_heap_stat_blocks(heap, page->block_size, -(int32_t)page->block_used);
 			page_orphan_lock_acquire();
 			_rpmalloc_stat_add_used(&global_heap_orphan, page->size_class, page->block_used);
 			page->next = (page_t*)atomic_load_explicit(&global_page_orphan[page->size_class], memory_order_relaxed);
@@ -4115,6 +4176,7 @@ heap_take_orphan_page(heap_t* heap, uint32_t size_class) {
 	if (!page)
 		return 0;
 	_rpmalloc_stat_add_used(heap, size_class, page->block_used);
+	_rpmalloc_heap_stat_blocks(heap, page->block_size, page->block_used);
 	page->heap = heap;
 	page->is_full = 0;
 #if RPMALLOC_FIRST_CLASS_HEAPS
@@ -4520,6 +4582,7 @@ heap_collect_pending_pages(heap_t* heap) {
 				page->remote_fed = 1;
 				page->block_used = 0;
 				_rpmalloc_stat_add_free(heap, page->size_class, count);
+				_rpmalloc_heap_stat_blocks(heap, page->block_size, -(int32_t)count);
 			}
 			page_available_to_free(page);
 		}
@@ -4538,6 +4601,7 @@ heap_allocate_block_small_to_large(heap_t* heap, uint32_t size_class, size_t zer
 			// Count on the page owner, which may differ from heap when an uninitialized thread is routed
 			// to its real heap, so the allocation and its later free are accounted on the same heap
 			_rpmalloc_stat_inc_alloc(page->heap, size_class);
+			_rpmalloc_heap_stat_blocks(page->heap, page->block_size, 1);
 			return block;
 		}
 #if ENABLE_DECOMMIT
@@ -4663,15 +4727,13 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 	page->page_type = PAGE_HUGE;
 	page->block_start = pointer_offset(span, HUGE_HEADER_SIZE);
 	span_set_huge_slots(span);
-#if RPMALLOC_HEAP_STATISTICS
-	heap->stats.mapped_size += span->mapped_size;
+	_rpmalloc_heap_stat_huge_add(heap, mapped_size, span->mapped_size);
 #if ENABLE_DECOMMIT
-	heap->stats.committed_size += commit_size;
+	_rpmalloc_heap_stat_huge_add(heap, committed_size, commit_size);
 #else
-	heap->stats.committed_size += span->mapped_size;
+	_rpmalloc_heap_stat_huge_add(heap, committed_size, span->mapped_size);
 #endif
-	heap->stats.allocated_size += alloc_size;
-#endif
+	_rpmalloc_heap_stat_huge_add(heap, allocated_size, alloc_size);
 #if ENABLE_STATISTICS
 	statistics_add_huge_alloc(commit_size);
 #endif
@@ -4692,15 +4754,12 @@ static RPMALLOC_ALLOCATOR NOINLINE ENTRY_ALIGNED void*
 heap_allocate_block_generic(heap_t* heap, size_t size, size_t zero_size) {
 	uint32_t size_class = get_size_class(size);
 	if (EXPECTED(size_class < SIZE_CLASS_COUNT)) {
-#if RPMALLOC_HEAP_STATISTICS
-		heap->stats.allocated_size += global_size_class[size_class].block_size;
-#endif
-
 		block_t* block = heap_pop_local_free(heap, size_class);
 		if (EXPECTED(block != 0)) {
 			// Fast track with small block available in heap level local free list; a hit means this
 			// heap owns the block
 			_rpmalloc_stat_inc_alloc(heap, size_class);
+			_rpmalloc_heap_stat_blocks(heap, global_size_class[size_class].block_size, 1);
 			if (zero_size)
 				memset(block, 0, zero_size);
 			return block;
@@ -4724,15 +4783,10 @@ heap_allocate_block(heap_t* heap, size_t size, size_t zero_size) {
 			// Fast track with small block available in heap level local free list
 			if (zero_size)
 				memset(block, 0, zero_size);
-#if RPMALLOC_HEAP_STATISTICS
-			heap->stats.allocated_size += global_size_class[size_class].block_size;
-#endif
 			_rpmalloc_stat_inc_alloc(heap, size_class);
+			_rpmalloc_heap_stat_blocks(heap, global_size_class[size_class].block_size, 1);
 			return block;
 		}
-#if RPMALLOC_HEAP_STATISTICS
-		heap->stats.allocated_size += global_size_class[size_class].block_size;
-#endif
 		// The size class is already known - refill directly, skipping the
 		// generic path size class recomputation and dead local free list pop
 		// (small_to_large counts the allocation on the owning heap)
@@ -4823,12 +4877,10 @@ span_huge_grow(span_t* span, size_t size) {
 #if ENABLE_STATISTICS
 	statistics_add_huge_alloc(committed - old_committed);
 #endif
-#if RPMALLOC_HEAP_STATISTICS
 #if ENABLE_DECOMMIT
-	span->heap->stats.committed_size += committed - old_committed;
+	_rpmalloc_span_stat_huge_add(span, committed_size, committed - old_committed);
 #endif
-	span->heap->stats.allocated_size += alloc_size - old_request;
-#endif
+	_rpmalloc_span_stat_huge_add(span, allocated_size, alloc_size - old_request);
 	return pointer_offset(span, HUGE_HEADER_SIZE);
 }
 
@@ -4863,12 +4915,10 @@ span_huge_shrink(span_t* span, size_t size) {
 #if ENABLE_STATISTICS
 	statistics_sub_saturating(&global_statistics.huge_alloc, old_committed - committed);
 #endif
-#if RPMALLOC_HEAP_STATISTICS
 #if ENABLE_DECOMMIT
-	span->heap->stats.committed_size -= old_committed - committed;
+	_rpmalloc_span_stat_huge_sub(span, committed_size, old_committed - committed);
 #endif
-	span->heap->stats.allocated_size -= old_request - alloc_size;
-#endif
+	_rpmalloc_span_stat_huge_sub(span, allocated_size, old_request - alloc_size);
 	return pointer_offset(span, HUGE_HEADER_SIZE);
 }
 
@@ -4936,9 +4986,9 @@ span_huge_remap(span_t* span, size_t size) {
 	statistics_add_huge_alloc(new_committed);
 #endif
 #if RPMALLOC_HEAP_STATISTICS
-	span->heap->stats.mapped_size += mapped_size - old_mapped_size;
-	span->heap->stats.committed_size += new_committed - old_committed;
-	span->heap->stats.allocated_size += new_committed - old_request;
+	_rpmalloc_span_stat_huge_add(span, mapped_size, mapped_size - old_mapped_size);
+	_rpmalloc_span_stat_huge_add(span, committed_size, new_committed - old_committed);
+	_rpmalloc_span_stat_huge_add(span, allocated_size, new_committed - old_request);
 #else
 	(void)sizeof(old_committed);
 	(void)sizeof(new_committed);
@@ -5083,6 +5133,13 @@ heap_free_all(heap_t* heap) {
 #if ENABLE_STATISTICS
 		statistics_sub_saturating(&global_statistics.huge_alloc, span_huge_committed(span));
 #endif
+		_rpmalloc_heap_stat_huge_sub(heap, mapped_size, span->mapped_size);
+#if ENABLE_DECOMMIT
+		_rpmalloc_heap_stat_huge_sub(heap, committed_size, span_huge_committed(span));
+#else
+		_rpmalloc_heap_stat_huge_sub(heap, committed_size, span->mapped_size);
+#endif
+		_rpmalloc_heap_stat_huge_sub(heap, allocated_size, (size_t)span->page_size * (size_t)span->page_request);
 #if HUGE_CACHE_SLOT_COUNT
 		huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
 #endif
@@ -5092,6 +5149,13 @@ heap_free_all(heap_t* heap) {
 	heap->span_huge = 0;
 	memset(heap->local_free, 0, sizeof(heap->local_free));
 	memset(heap->page_available, 0, sizeof(heap->page_available));
+#if RPMALLOC_HEAP_STATISTICS
+	// Every page of the heap is unmapped. The huge blocks it tracked were subtracted as they were unmapped, the ones
+	// it no longer tracks, as a heap that was the heap of a thread, are still live and subtracted when freed
+	heap->stats.allocated_size = 0;
+	heap->stats.committed_size = 0;
+	heap->stats.mapped_size = 0;
+#endif
 
 #if ENABLE_STATISTICS
 	// Every block in this heap has been released, so reverse the per size class allocation counters
@@ -6043,6 +6107,7 @@ heap_collect_size_class(heap_t* heap, uint32_t size_class) {
 				rpmalloc_assert(count <= page->block_used, "Page thread free list count internal failure");
 				page->block_used -= count;
 				_rpmalloc_stat_add_free(heap, page->size_class, count);
+				_rpmalloc_heap_stat_blocks(heap, page->block_size, -(int32_t)count);
 			}
 		}
 		if (!page->block_used) {
@@ -6067,6 +6132,12 @@ static int
 heap_has_live_blocks(heap_t* heap) {
 	if (heap->span_huge)
 		return 1;
+#if RPMALLOC_HEAP_STATISTICS
+	// Huge blocks no longer tracked, allocated while the heap was the heap of a thread, are counted by the heap
+	// until they are freed, the heap is not handed to a first class request as holding nothing meanwhile
+	if (atomic_load_explicit(&heap->stats.huge_mapped_size, memory_order_relaxed))
+		return 1;
+#endif
 	heap_collect_thread_free(heap);
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
@@ -6393,18 +6464,35 @@ rpmalloc_heap_acquire(void) {
 
 //! Stop tracking the huge blocks of a first class heap that is released or becomes the heap of a thread. Any thread
 //  can then free them, so the frees must not update the span list, and as for a thread heap rpmalloc_heap_free_all
-//  no longer releases them
+//  no longer releases them. A released heap also stops counting them in its statistics, which nothing reads once it
+//  is released, so it is handed to the next first class request as holding no block
 static void
-heap_untrack_huge_spans(heap_t* heap) {
-	for (span_t* span = heap->span_huge; span; span = span->next)
-		span_get_huge_page(span)->is_tracked = 0;
+heap_untrack_huge_spans(heap_t* heap, int release) {
+	for (span_t* span = heap->span_huge; span; span = span->next) {
+		page_t* page = span_get_huge_page(span);
+		page->is_tracked = 0;
+#if RPMALLOC_HEAP_STATISTICS
+		if (release) {
+			_rpmalloc_span_stat_huge_sub(span, mapped_size, span->mapped_size);
+#if ENABLE_DECOMMIT
+			_rpmalloc_span_stat_huge_sub(span, committed_size, span_huge_committed(span));
+#else
+			_rpmalloc_span_stat_huge_sub(span, committed_size, span->mapped_size);
+#endif
+			_rpmalloc_span_stat_huge_sub(span, allocated_size, (size_t)span->page_size * (size_t)span->page_request);
+			page->huge_stats_detached = 1;
+		}
+#else
+		(void)sizeof(release);
+#endif
+	}
 	heap->span_huge = 0;
 }
 
 void
 rpmalloc_heap_release(rpmalloc_heap_t* heap) {
 	if (heap) {
-		heap_untrack_huge_spans(heap);
+		heap_untrack_huge_spans(heap, 1);
 		heap_release_trim(heap);
 	}
 }
@@ -6515,7 +6603,14 @@ struct rpmalloc_heap_statistics_t
 rpmalloc_heap_statistics(rpmalloc_heap_t* heap) {
 #if RPMALLOC_HEAP_STATISTICS
 	if (heap) {
-		return heap->stats;
+		struct rpmalloc_heap_statistics_t stats;
+		stats.allocated_size = heap->stats.allocated_size +
+		                       atomic_load_explicit(&heap->stats.huge_allocated_size, memory_order_relaxed);
+		stats.committed_size = heap->stats.committed_size +
+		                       atomic_load_explicit(&heap->stats.huge_committed_size, memory_order_relaxed);
+		stats.mapped_size =
+		    heap->stats.mapped_size + atomic_load_explicit(&heap->stats.huge_mapped_size, memory_order_relaxed);
+		return stats;
 	}
 #endif
 	(void)sizeof(heap);
@@ -6532,7 +6627,7 @@ rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap) {
 		// The new heap can be null, which leaves the thread without flush points
 		thread_free_chain_release();
 		if (heap)
-			heap_untrack_huge_spans(heap);
+			heap_untrack_huge_spans(heap, 0);
 		set_thread_heap(heap);
 		if (prev_heap)
 			heap_release(prev_heap, monotonic_time_ms(), prev_heap->first_class && !heap_has_spans(prev_heap));
