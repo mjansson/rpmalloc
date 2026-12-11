@@ -1410,8 +1410,11 @@ os_set_page_name(void* address, size_t size) {
 #endif
 }
 
+//! Map memory, calling the map fail callback when the map fails if report_fail is set. A map whose caller recovers
+//  from its failure, as the speculative target of a huge block remap, does not report it, the callback is for maps
+//  whose failure fails the allocation
 static void*
-os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail) {
 	size_t map_size = size + alignment;
 #if PLATFORM_WINDOWS
 	// Ok to MEM_COMMIT - according to MSDN, "actual physical pages are not allocated unless/until the virtual addresses
@@ -1498,9 +1501,11 @@ os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
 		ptr = 0;
 #endif
 	if (!ptr) {
+		if (!report_fail)
+			return 0;
 		if (global_memory_interface->map_fail_callback) {
 			if (global_memory_interface->map_fail_callback(map_size))
-				return os_mmap(size, alignment, offset, mapped_size);
+				return os_mmap_report(size, alignment, offset, mapped_size, report_fail);
 		} else {
 			rpmalloc_assert(ptr != 0, "Failed to map more virtual memory");
 		}
@@ -1542,6 +1547,11 @@ os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
 	}
 #endif
 	return ptr;
+}
+
+static void*
+os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	return os_mmap_report(size, alignment, offset, mapped_size, 1);
 }
 
 //! Whether newly mapped regions are reserve-only (pages committed on demand). Mirrors the
@@ -4705,7 +4715,9 @@ span_huge_remap(span_t* span, size_t size) {
 	size_t offset = 0;
 	size_t mapped_size = 0;
 	size_t reserve_size = os_commit_on_demand() ? os_huge_reserve_size(alloc_size) : alloc_size;
-	void* target = os_mmap(reserve_size, SPAN_SIZE, &offset, &mapped_size);
+	// The caller falls back to allocate, copy and free when the target cannot be mapped, the fallback map reports a
+	// failure that fails the reallocation
+	void* target = os_mmap_report(reserve_size, SPAN_SIZE, &offset, &mapped_size, 0);
 	if (!target)
 		return 0;
 	void* moved = mremap(span, old_mapped_size, mapped_size, MREMAP_MAYMOVE | MREMAP_FIXED, target);
