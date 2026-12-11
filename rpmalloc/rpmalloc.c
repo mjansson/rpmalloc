@@ -918,9 +918,13 @@ static heap_t* global_heap_default = &global_heap_fallback;
 static heap_t* global_heap_queue;
 //! Heap of the queue of released heaps the next orphan pass starts at, the queue below it is not yet orphaned
 static heap_t* global_heap_orphan_cursor;
-//! Released first class heaps, which are never orphaned and are kept off the queue of released heaps the orphan pass
-//  walks. Handed to thread heap requests once the queue of released thread heaps is empty
+//! Released first class heaps holding spans, which are never orphaned and are kept off the queue of released heaps
+//  the orphan pass walks. Handed to thread heap requests once the queue of released thread heaps is empty
 static heap_t* global_heap_queue_first_class;
+//! Released first class heaps holding no live block, as after rpmalloc_heap_free_all or once every block is freed. A
+//  first class heap takes no page of another heap, so such a heap holds no block and is handed to first class heap
+//  requests as a pristine heap is, before a pristine one, keeping its free pages
+static heap_t* global_heap_queue_first_class_empty;
 //! Pristine, never-used heaps carved from a shared block but not yet handed out. Safe for any
 //  request including first-class, which needs a heap with no prior allocations
 static heap_t* global_heap_pristine;
@@ -1186,6 +1190,9 @@ heap_collect_pending_pages(heap_t* heap);
 
 static NOINLINE void
 heap_collect_thread_free(heap_t* heap);
+
+static int
+heap_has_live_blocks(heap_t* heap);
 
 static void
 heap_orphan_pages(heap_t* heap);
@@ -3306,8 +3313,9 @@ heap_initialize(void* block) {
 // maps and carves a block while concurrent thread starts wait for the carved heaps to be published,
 // so a startup burst maps a single block instead of one block per thread. Ordinary requests reuse a
 // released heap first, then a pristine carved one. First-class requests need a heap with no prior
-// allocations, so they take only pristine heaps (a carved extra, or a freshly mapped master), never
-// a released one, but still wait so they do not map concurrently with another creation.
+// allocations, so they take a released first class heap holding no live block, then a pristine heap (a
+// carved extra, or a freshly mapped master), never a released heap holding blocks, but still wait
+// so they do not map concurrently with another creation.
 static heap_t*
 heap_allocate_new(int first_class) {
 	if (!global_config.page_size)
@@ -3336,6 +3344,14 @@ heap_allocate_new(int first_class) {
 			// A released first class heap becomes a thread heap, the first class heap functions must not be
 			// called on it once released, so cross-thread frees into its pages can be chained, into the pages
 			// it already has once they are initialized again for a size class
+			heap->first_class = 0;
+			return heap;
+		}
+		if (global_heap_queue_first_class_empty) {
+			heap_t* heap = global_heap_queue_first_class_empty;
+			global_heap_queue_first_class_empty = heap->next;
+			heap_lock_release();
+			heap->release_trim = 0;
 			heap->first_class = 0;
 			return heap;
 		}
@@ -3436,8 +3452,17 @@ heap_allocate(int first_class) {
 	return heap;
 }
 
+//! Check if the heap holds a span, the huge block spans of a released first class heap are no longer tracked
+static int
+heap_has_spans(heap_t* heap) {
+	uintptr_t spans = 0;
+	for (uint32_t itype = 0; itype < 4; ++itype)
+		spans |= (uintptr_t)heap->span_partial[itype] | (uintptr_t)heap->span_used[itype];
+	return (spans | (uintptr_t)heap->span_used[PAGE_HUGE]) != 0;
+}
+
 static inline void
-heap_release(heap_t* heap) {
+heap_release(heap_t* heap, int empty) {
 	if (heap == global_heap_default)
 		return;
 #if ENABLE_STATISTICS
@@ -3456,8 +3481,13 @@ heap_release(heap_t* heap) {
 	// towards its batch. Released first class heaps are kept apart, and a heap of either kind runs the pass
 	heap_t* queued;
 	if (heap->first_class) {
-		heap->next = global_heap_queue_first_class;
-		global_heap_queue_first_class = heap;
+		if (!empty) {
+			heap->next = global_heap_queue_first_class;
+			global_heap_queue_first_class = heap;
+		} else {
+			heap->next = global_heap_queue_first_class_empty;
+			global_heap_queue_first_class_empty = heap;
+		}
 		queued = global_heap_queue;
 	} else {
 		heap->next = global_heap_queue;
@@ -4041,14 +4071,20 @@ heap_release_trim(heap_t* heap) {
 #endif
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
+	// A first class heap without live blocks is handed to the next first class request, as one holding no span
+	int empty = heap->first_class ? !heap_has_live_blocks(heap) : 0;
 	heap_lock_acquire();
-	int queued = (global_heap_queue != 0) || (global_heap_queue_first_class != 0);
+	// A released thread heap is adopted by the next thread before any first class heap, it is trimmed now only when
+	// another released thread heap is ahead of it
+	int queued = heap->first_class ? ((global_heap_queue != 0) || (global_heap_queue_first_class != 0) ||
+	                                  (global_heap_queue_first_class_empty != 0))
+	                               : (global_heap_queue != 0);
 	heap_lock_release();
 	if (queued)
 		heap_release_free_pages(heap);
 	else
 		heap->release_trim = 1;
-	heap_release(heap);
+	heap_release(heap, empty);
 }
 
 static inline int
@@ -5612,9 +5648,10 @@ rpmalloc_config(void) {
 //! have finalized means the application has not freed all its allocations (leak or double free).
 static long long
 statistics_outstanding_blocks(void) {
-	heap_t* lists[4] = {global_heap_used, global_heap_queue, global_heap_queue_first_class, global_heap_pristine};
+	heap_t* lists[5] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
+	                    global_heap_queue_first_class_empty, global_heap_pristine};
 	long long outstanding = 0;
-	for (int ilist = 0; ilist < 4; ++ilist) {
+	for (int ilist = 0; ilist < 5; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
 				outstanding += heap->size_use[iclass].alloc_current;
@@ -5646,9 +5683,10 @@ span_deferred_block_count(span_t* span) {
 //! subtracting them from the outstanding count yields the blocks the application has truly leaked.
 static long long
 statistics_pending_deferred_blocks(void) {
-	heap_t* lists[4] = {global_heap_used, global_heap_queue, global_heap_queue_first_class, global_heap_pristine};
+	heap_t* lists[5] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
+	                    global_heap_queue_first_class_empty, global_heap_pristine};
 	long long deferred = 0;
-	for (int ilist = 0; ilist < 4; ++ilist) {
+	for (int ilist = 0; ilist < 5; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			// Page types small through large carry the per heap full page deferred list and the per
 			// page deferred lists of every span. Huge blocks are never deferred per block.
@@ -5714,11 +5752,12 @@ rpmalloc_finalize(void) {
 			}
 			heap = heap_next;
 		}
-		heap_t* queues[2] = {global_heap_queue, global_heap_queue_first_class};
+		heap_t* queues[3] = {global_heap_queue, global_heap_queue_first_class, global_heap_queue_first_class_empty};
 		global_heap_queue = 0;
 		global_heap_queue_first_class = 0;
+		global_heap_queue_first_class_empty = 0;
 		global_heap_orphan_cursor = 0;
-		for (int iqueue = 0; iqueue < 2; ++iqueue) {
+		for (int iqueue = 0; iqueue < 3; ++iqueue) {
 			heap = queues[iqueue];
 			while (heap) {
 				heap_t* heap_next = heap->next;
@@ -5891,6 +5930,35 @@ heap_collect_size_class(heap_t* heap, uint32_t size_class) {
 		}
 		page = next;
 	}
+}
+
+//! Check if a released first class heap still holds a block not freed. The blocks freed by the owner and by other
+//  threads are collected first, a page then holds a live block if it counts more used blocks than its deferred list
+//  holds. Walks every initialized page of the heap, done once when the heap is released
+static int
+heap_has_live_blocks(heap_t* heap) {
+	if (heap->span_used[PAGE_HUGE])
+		return 1;
+	heap_collect_thread_free(heap);
+	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
+		heap_collect_pending_pages(heap);
+	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
+		heap_collect_size_class(heap, iclass);
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		span_t* list[2] = {heap->span_partial[itype], heap->span_used[itype]};
+		for (uint32_t ilist = 0; ilist < 2; ++ilist) {
+			for (span_t* span = list[ilist]; span; span = span->next) {
+				for (uint32_t ipage = span_first_page(span); ipage < span->page_initialized; ++ipage) {
+					page_t* page = span_get_page(span, ipage);
+					unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_acquire);
+					uint32_t deferred = (uint32_t)((token >> 32ULL) & THREAD_FREE_COUNT_MASK);
+					if (page->block_used > deferred)
+						return 1;
+				}
+			}
+		}
+	}
+	return 0;
 }
 
 //! Collect the memory a heap holds without using it: the blocks other threads freed into its pages, the pages
@@ -6183,10 +6251,11 @@ rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats) {
 
 rpmalloc_heap_t*
 rpmalloc_heap_acquire(void) {
-	// Must be a pristine heap, or else memory blocks could already be allocated from the heap
+	// Must be a heap holding no block, or else memory blocks could already be allocated from the heap
 	// which would (wrongly) be released when heap is cleared with rpmalloc_heap_free_all().
-	// heap_allocate(1) returns either a never-used heap carved from a shared block (whether that
-	// block was mapped for an ordinary heap or a prior first-class heap) or a freshly mapped one.
+	// heap_allocate(1) returns a released first class heap holding no live block, a never-used heap carved
+	// from a shared block (whether that block was mapped for an ordinary heap or a prior first-class
+	// heap) or a freshly mapped one.
 	// Returns null when the heap block cannot be mapped, as an allocation does when its memory cannot be mapped
 	heap_t* heap = heap_allocate(1);
 	if (UNEXPECTED(heap == 0))
@@ -6340,7 +6409,7 @@ rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap) {
 			heap_untrack_huge_spans(heap);
 		set_thread_heap(heap);
 		if (prev_heap)
-			heap_release(prev_heap);
+			heap_release(prev_heap, prev_heap->first_class && !heap_has_spans(prev_heap));
 	}
 }
 
