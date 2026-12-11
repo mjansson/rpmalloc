@@ -3036,6 +3036,88 @@ test_heap_map_fail(void) {
 	return 0;
 }
 
+#if defined(__linux__)
+#include <sys/resource.h>
+static size_t test_remap_fail_calls;
+
+static int
+test_remap_fail_callback(size_t size) {
+	(void)sizeof(size);
+	++test_remap_fail_calls;
+	return 0;
+}
+#endif
+
+static int
+test_huge_remap_fail(void) {
+// The fallback reuses a cached mapping, which needs the huge block cache
+#if defined(__linux__) && !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+	// A huge block growing through mremap maps its target first. When that map fails the reallocation falls back to
+	// allocate, copy and free, which reuses a cached mapping here, so the map fail callback must not be called for the
+	// failed target map of a reallocation that succeeds. Decommit is disabled so the block has no reserved range to
+	// grow into in place. Skipped when the configuration is not in use (the allocator was initialized by another
+	// allocation, as with the standard library override)
+	rpmalloc_interface_t iface = {0};
+	iface.map_fail_callback = test_remap_fail_callback;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	config.disable_decommit = 1;
+	config.disable_thp = 0;
+	rpmalloc_initialize_config(&iface, &config);
+	if (!rpmalloc_config()->disable_decommit || rpmalloc_config()->enable_huge_pages) {
+		rpmalloc_finalize();
+		printf("Huge remap fail test skipped\n");
+		return 0;
+	}
+	const size_t mib = 1024 * 1024;
+	unsigned char* block = rpmalloc(64 * mib);
+	void* cached = rpmalloc(128 * mib);
+	if (!block || !cached)
+		return test_fail("Allocation failed");
+	for (size_t ofs = 0; ofs < 64 * mib; ofs += 4096)
+		block[ofs] = (unsigned char)(ofs >> 12);
+	rpfree(cached);
+
+	// Leave room for the cached mapping only, not for the remap target of the span size alignment
+	struct rlimit saved;
+	getrlimit(RLIMIT_AS, &saved);
+	char statm[128] = {0};
+	int fd = open("/proc/self/statm", O_RDONLY);
+	if (fd < 0)
+		return test_fail("Failed to read address space size");
+	ssize_t got = read(fd, statm, sizeof(statm) - 1);
+	close(fd);
+	if (got <= 0)
+		return test_fail("Failed to read address space size");
+	struct rlimit limit = saved;
+	limit.rlim_cur = (rlim_t)(strtoull(statm, 0, 10) * (unsigned long long)sysconf(_SC_PAGESIZE)) + 128 * mib;
+	if ((saved.rlim_cur != RLIM_INFINITY) && (limit.rlim_cur > saved.rlim_cur))
+		limit.rlim_cur = saved.rlim_cur;
+	setrlimit(RLIMIT_AS, &limit);
+	test_remap_fail_calls = 0;
+	unsigned char* grown = rprealloc(block, 100 * mib);
+	setrlimit(RLIMIT_AS, &saved);
+	if (!grown)
+		return test_fail("Reallocation failed with a cached mapping to reuse");
+	for (size_t ofs = 0; ofs < 64 * mib; ofs += 4096) {
+		if (grown[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Reallocation lost the block content");
+	}
+	if (test_remap_fail_calls)
+		return test_fail("Map fail callback called for the remap target of a reallocation that succeeded");
+	rpfree(grown);
+	rpmalloc_finalize();
+	// The configuration is kept for the next initialization without one, restore the default
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#endif
+	printf("Huge remap fail tests passed\n");
+	return 0;
+}
+
 static int
 test_custom_decommit_zero(void) {
 #if !defined(_WIN32)
@@ -5870,6 +5952,8 @@ test_run(int argc, char** argv) {
 	if (test_custom_decommit_zero())
 		return -1;
 	if (test_heap_map_fail())
+		return -1;
+	if (test_huge_remap_fail())
 		return -1;
 	if (test_huge_cache())
 		return -1;

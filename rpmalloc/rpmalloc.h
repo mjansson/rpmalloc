@@ -165,7 +165,9 @@ typedef struct rpmalloc_interface_t {
 	//! Called when a call to map memory pages fails (out of memory). If this callback is not set or returns zero the
 	//! library will return a null pointer in the allocation call. If this callback returns non-zero the map call will
 	//! be retried. The argument passed is the number of bytes that was requested in the map call. Only used if the
-	//! default system memory map function is used (memory_map callback is not set).
+	//! default system memory map function is used (memory_map callback is not set). Not called for a map whose failure
+	//! the library recovers from, as the target of a huge block reallocation moved with mremap, which then falls back
+	//! to a map that is reported.
 	int (*map_fail_callback)(size_t size);
 	//! Called when an assert fails, if asserts are enabled. Will use the standard assert() if this is not set.
 	void (*error_callback)(const char* message);
