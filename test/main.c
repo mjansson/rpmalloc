@@ -5313,6 +5313,46 @@ orphan_delay_end(void) {
 }
 #endif
 
+#if RPMALLOC_TEST_YIELD_POINTS
+// Test builds count the released heaps the orphan passes walk
+extern atomic_uint rpmalloc_test_orphan_pass_walked;
+#endif
+
+static int
+test_orphan_pass_first_class(void) {
+#if RPMALLOC_TEST_YIELD_POINTS
+	// First class heaps are never orphaned. A heap release must not walk the released first class heaps in its orphan
+	// pass, the pass of every release and thread exit would otherwise take time linear in the first class heaps
+	// released before it
+	rpmalloc_initialize(0);
+	orphan_delay_begin(0);
+	enum { CYCLES = 1000 };
+	for (unsigned int icycle = 0; icycle < CYCLES; ++icycle) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		if (!heap)
+			return test_fail("Heap acquire failed");
+		void* block = rpmalloc_heap_alloc(heap, 64);
+		if (!block)
+			return test_fail("Allocation failed");
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+	}
+	unsigned int walked_before = atomic_load(&rpmalloc_test_orphan_pass_walked);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	rpmalloc_heap_release(heap);
+	unsigned int walked = atomic_load(&rpmalloc_test_orphan_pass_walked) - walked_before;
+	orphan_delay_end();
+	// The queue holds the released thread heaps of earlier tests, orphaned in batches as the pass advances
+	if (walked >= (CYCLES / 4)) {
+		printf("Orphan pass walked %u released heaps\n", walked);
+		return test_fail("Heap release walked the released first class heaps");
+	}
+	rpmalloc_finalize();
+#endif
+	printf("Orphan pass first class heap tests passed\n");
+	return 0;
+}
+
 #if !RPMALLOC_TEST_OVERRIDE
 enum { ORPHAN_PAGES = 40, ORPHAN_BLOCKS_PER_PAGE = 18, ORPHAN_BLOCKS = ORPHAN_PAGES * ORPHAN_BLOCKS_PER_PAGE };
 static void* orphan_block[ORPHAN_BLOCKS];
@@ -5954,6 +5994,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_map_fail())
 		return -1;
 	if (test_huge_remap_fail())
+		return -1;
+	if (test_orphan_pass_first_class())
 		return -1;
 	if (test_huge_cache())
 		return -1;
