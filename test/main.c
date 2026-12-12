@@ -1434,6 +1434,160 @@ test_first_class_heap_reuse(void) {
 	return 0;
 }
 
+#if RPMALLOC_FIRST_CLASS_HEAPS && RPMALLOC_HEAP_STATISTICS
+typedef struct heap_statistics_arg_t {
+	void* block[64];
+	void* huge;
+} heap_statistics_arg_t;
+
+static void
+heap_statistics_free_thread(void* argp) {
+	heap_statistics_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	for (unsigned int iblock = 0; iblock < 64; ++iblock)
+		rpfree(arg->block[iblock]);
+	rpfree(arg->huge);
+	rpmalloc_thread_finalize();
+}
+#endif
+
+static int
+test_heap_statistics(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS && RPMALLOC_HEAP_STATISTICS
+	// Heap statistics count every allocated block once, including blocks freed by other threads once the owner
+	// collects them and huge blocks freed by any thread, and return to zero once the heap holds nothing
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	struct rpmalloc_heap_statistics_t stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size)
+		return test_fail("Allocated size not zero for new heap");
+
+	heap_statistics_arg_t arg;
+	for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+		arg.block[iblock] = rpmalloc_heap_alloc(heap, 64);
+		if (!arg.block[iblock])
+			return test_fail("Allocation failed");
+	}
+	void* local = rpmalloc_heap_alloc(heap, 1000);
+	arg.huge = rpmalloc_heap_alloc(heap, 8 * 1024 * 1024);
+	if (!local || !arg.huge)
+		return test_fail("Allocation failed");
+	size_t local_size = rpmalloc_usable_size(local);
+	size_t huge_size = rpmalloc_usable_size(arg.huge);
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size < (64 * 64) + local_size + huge_size)
+		return test_fail("Allocated size does not count all blocks");
+	if (stats.allocated_size > (64 * 64) + local_size + huge_size + 65536)
+		return test_fail("Allocated size counts more than the blocks");
+	if ((stats.committed_size < stats.allocated_size) || (stats.mapped_size < stats.committed_size))
+		return test_fail("Committed or mapped size smaller than allocated size");
+
+	thread_arg targ;
+	targ.fn = heap_statistics_free_thread;
+	targ.arg = &arg;
+	uintptr_t thread = thread_run(&targ);
+	thread_join(thread);
+
+	// The huge block is uncounted at once, the blocks freed to the heap pages when the owner collects them
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size >= (64 * 64) + local_size + huge_size)
+		return test_fail("Huge block freed by other thread still counted");
+	rpmalloc_heap_free(heap, local);
+	for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+		arg.block[iblock] = rpmalloc_heap_alloc(heap, 64);
+		if (!arg.block[iblock])
+			return test_fail("Allocation failed");
+	}
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size != 64 * 64)
+		return test_fail("Blocks freed by other thread not uncounted when collected");
+	for (unsigned int iblock = 0; iblock < 64; ++iblock)
+		rpmalloc_heap_free(heap, arg.block[iblock]);
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size)
+		return test_fail("Allocated size not zero with all blocks freed");
+
+	if (!rpmalloc_heap_alloc(heap, 64) || !rpmalloc_heap_alloc(heap, 4 * 1024 * 1024))
+		return test_fail("Allocation failed");
+	rpmalloc_heap_free_all(heap);
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+		return test_fail("Statistics not zero after free all");
+	rpmalloc_heap_release(heap);
+
+	// A reused heap starts from zero
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	if (!reused)
+		return test_fail("Heap acquire failed");
+	stats = rpmalloc_heap_statistics(reused);
+	if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+		return test_fail("Statistics not zero for reused heap");
+	rpmalloc_heap_release(reused);
+
+	// A heap released with a live huge block is handed to the next first class request, the block is no longer
+	// counted by it, also when it grows and is freed. Repeated, the cycle keeps reusing the same heap
+	for (int icycle = 0; icycle < 8; ++icycle) {
+		rpmalloc_heap_t* holder = rpmalloc_heap_acquire();
+		if (!holder)
+			return test_fail("Heap acquire failed");
+		if (icycle && (holder != reused))
+			return test_fail("Heap released with a live huge block not reused by a first class request");
+		reused = holder;
+		void* outlive = rpmalloc_heap_alloc(holder, 8 * 1024 * 1024);
+		if (!outlive)
+			return test_fail("Allocation failed");
+		rpmalloc_heap_release(holder);
+		rpmalloc_heap_t* next = rpmalloc_heap_acquire();
+		if (next != holder)
+			return test_fail("Heap released with a live huge block not reused by a first class request");
+		outlive = rprealloc(outlive, 12 * 1024 * 1024);
+		if (!outlive)
+			return test_fail("Reallocation failed");
+		stats = rpmalloc_heap_statistics(next);
+		if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+			return test_fail("Huge block of released heap counted by the heap reusing it");
+		rpfree(outlive);
+		stats = rpmalloc_heap_statistics(next);
+		if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+			return test_fail("Free of huge block of released heap uncounted from the heap reusing it");
+		rpmalloc_heap_release(next);
+	}
+
+	// Blocks of a thread heap freed by another thread are counted until the owner collects them, then uncounted once
+	rpmalloc_heap_t* thread_heap = rpmalloc_get_heap_for_ptr(local = rpmalloc(16));
+	rpfree(local);
+	stats = rpmalloc_heap_statistics(thread_heap);
+	size_t baseline = stats.allocated_size;
+	static const size_t thread_size[4] = {64, 3000, 40000, 300000};
+	for (unsigned int isize = 0; isize < 4; ++isize) {
+		for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+			arg.block[iblock] = rpmalloc(thread_size[isize]);
+			if (!arg.block[iblock])
+				return test_fail("Allocation failed");
+		}
+		arg.huge = 0;
+		thread = thread_run(&targ);
+		thread_join(thread);
+		// Allocating again collects the blocks freed by the other thread
+		for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+			arg.block[iblock] = rpmalloc(thread_size[isize]);
+			if (!arg.block[iblock])
+				return test_fail("Allocation failed");
+		}
+		for (unsigned int iblock = 0; iblock < 64; ++iblock)
+			rpfree(arg.block[iblock]);
+		stats = rpmalloc_heap_statistics(thread_heap);
+		if (stats.allocated_size != baseline)
+			return test_fail("Thread heap blocks freed by other thread not uncounted exactly once");
+	}
+	rpmalloc_finalize();
+	printf("Heap statistics tests passed\n");
+#endif
+	return 0;
+}
+
 static void
 heap_block_share_free_thread(void* arg) {
 	void** blocks = arg;
@@ -6350,6 +6504,8 @@ test_run(int argc, char** argv) {
 	if (test_first_class_heaps())
 		return -1;
 	if (test_first_class_heap_reuse())
+		return -1;
+	if (test_heap_statistics())
 		return -1;
 	if (test_heap_block_share())
 		return -1;
