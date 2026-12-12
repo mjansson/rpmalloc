@@ -188,6 +188,11 @@ live block unmaps its memory through its interface, one still holding blocks is 
 ABI change: rpmalloc_config_t has the new reserve_only field, programs passing a config to a shared
 rpmalloc library must be rebuilt against this header (#459)
 
+A thread heap taking an orphan page takes the other orphan pages of its 8MiB span region along, so
+the pages of a released heap are no longer handed out one at a time across the running threads.
+Threads whose pages were spread over many spans this way ran mixed size loads 6-16% slower than in
+b8455bb (#470)
+
 
 2.0.1
 
