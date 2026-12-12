@@ -7108,9 +7108,24 @@ static void
 orphan_hold_thread(void* arg) {
 	(void)sizeof(arg);
 	rpfree(rpmalloc(16));
+	atomic_store(&orphan_hold, 2);
 	while (atomic_load(&orphan_hold))
 		thread_sleep(1);
 	thread_exit(0);
+}
+
+//! Start a thread holding a heap until orphan_hold is cleared. Returns once it has the heap, or it could start late
+//  and take over the heap another thread released
+static uintptr_t
+orphan_hold_begin(void) {
+	atomic_store(&orphan_hold, 1);
+	thread_arg hold_arg;
+	hold_arg.fn = orphan_hold_thread;
+	hold_arg.arg = 0;
+	uintptr_t hold = thread_run(&hold_arg);
+	while (atomic_load(&orphan_hold) != 2)
+		thread_sleep(1);
+	return hold;
 }
 
 static void
@@ -7162,13 +7177,9 @@ test_orphan_pages(void) {
 	test_initialize_unmapped();
 	unsigned int orphan_wait = orphan_delay_begin(20);
 	orphan_reused = 0;
-	atomic_store(&orphan_hold, 1);
 	// A second thread holds a heap until the allocating thread has released its heap, then releases its heap on
 	// top of it, so the heap of the allocating thread stays below in the queue
-	thread_arg hold_arg;
-	hold_arg.fn = orphan_hold_thread;
-	hold_arg.arg = 0;
-	uintptr_t hold = thread_run(&hold_arg);
+	uintptr_t hold = orphan_hold_begin();
 	thread_arg targ;
 	targ.fn = orphan_alloc_thread;
 	targ.arg = 0;
@@ -7248,11 +7259,7 @@ test_orphan_refill_order(void) {
 	unsigned int orphan_wait = orphan_delay_begin(20);
 	orphan_reused = 0;
 	orphan_refill_own_first = 0;
-	atomic_store(&orphan_hold, 1);
-	thread_arg hold_arg;
-	hold_arg.fn = orphan_hold_thread;
-	hold_arg.arg = 0;
-	uintptr_t hold = thread_run(&hold_arg);
+	uintptr_t hold = orphan_hold_begin();
 	thread_arg targ;
 	targ.fn = orphan_alloc_thread;
 	targ.arg = 0;
@@ -7322,12 +7329,8 @@ test_orphan_region(void) {
 	// time as the first one takes none of them
 	test_initialize_unmapped();
 	unsigned int orphan_wait = orphan_delay_begin(20);
-	atomic_store(&orphan_hold, 1);
 	atomic_store(&orphan_region_step, 0);
-	thread_arg hold_arg;
-	hold_arg.fn = orphan_hold_thread;
-	hold_arg.arg = 0;
-	uintptr_t hold = thread_run(&hold_arg);
+	uintptr_t hold = orphan_hold_begin();
 	thread_arg targ;
 	targ.fn = orphan_alloc_thread;
 	targ.arg = 0;

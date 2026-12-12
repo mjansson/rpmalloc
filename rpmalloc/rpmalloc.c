@@ -1707,6 +1707,7 @@ os_set_page_name_to(void* address, size_t size, const char* name) {
 #else
 	(void)sizeof(size);
 	(void)sizeof(address);
+	(void)sizeof(name);
 #endif
 }
 
@@ -7397,7 +7398,7 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 		if ((itype < 4) && heap->span_partial[itype])
 			++current;
 		for (span_t* span = (itype < 4) ? heap->span_full : heap->span_huge; span; span = span->next)
-			current += (span->page_type == itype) ? 1 : 0;
+			current += ((uint32_t)span->page_type == itype) ? 1 : 0;
 		stats->span_use[itype].current = current;
 		stats->span_use[itype].map_calls = (size_t)heap->span_map_calls[itype];
 	}
