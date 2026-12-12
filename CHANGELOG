@@ -106,6 +106,10 @@ rpmalloc_heap_acquire returns null when the memory for a new heap cannot be mapp
 crashing, and a thread whose heap cannot be mapped gets null from the allocation that needed the
 heap and keeps no heap until a later allocation maps one.
 
+The map fail callback is no longer called when the speculative target mapping of a huge block
+reallocation with mremap fails, the reallocation then falls back to allocate and copy, whose map is
+reported if it fails.
+
 
 2.0.1
 
