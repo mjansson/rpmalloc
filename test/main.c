@@ -1434,6 +1434,128 @@ test_first_class_heap_reuse(void) {
 	return 0;
 }
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+static long
+test_reset_faults(void) {
+#if defined(__linux__)
+	struct rusage usage;
+	getrusage(RUSAGE_SELF, &usage);
+	return usage.ru_minflt;
+#else
+	return 0;
+#endif
+}
+#endif
+
+static int
+test_heap_reset(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// A reset frees every block of a first class heap and keeps its pages committed, the next working set of the same
+	// shape is allocated from them without mapping memory or faulting in pages. Blocks of the reused pages do not
+	// overlap, and the heap is still freed and released as before
+	enum { BLOCK_COUNT = 2048 };
+	static unsigned char* block[BLOCK_COUNT];
+	static size_t block_size[BLOCK_COUNT];
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_global_statistics_t stats;
+	size_t mapped = 0;
+	long faults_first = 0;
+	for (int iteration = 0; iteration < 4; ++iteration) {
+		long faults = test_reset_faults();
+		uint32_t seed = 0x1234567U;
+		for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+			seed = seed * 1103515245U + 12345U;
+			// Sizes of every page type, a few aligned blocks and one huge block
+			size_t size = (size_t)16 << ((seed >> 16) % 14);
+			size += (seed >> 8) % size;
+			if (iblock == 7)
+				size = 8 * 1024 * 1024;
+			// Change the shape slightly between iterations, the pages are reused for other size classes
+			size += (size_t)iteration * 16;
+			block_size[iblock] = size;
+			if ((iblock % 64) == 3)
+				block[iblock] = rpmalloc_heap_aligned_alloc(heap, 256, size);
+			else
+				block[iblock] = rpmalloc_heap_alloc(heap, size);
+			if (!block[iblock])
+				return test_fail("Allocation failed");
+			memset(block[iblock], (iblock + iteration) & 0xFF, size);
+			if (iblock & 1)
+				rpmalloc_heap_free(heap, block[iblock - 1]);
+		}
+		for (int iblock = 1; iblock < BLOCK_COUNT; iblock += 2) {
+			unsigned char pattern = (unsigned char)((iblock + iteration) & 0xFF);
+			for (size_t ofs = 0; ofs < block_size[iblock]; ofs += 61) {
+				if (block[iblock][ofs] != pattern)
+					return test_fail("Blocks allocated after a heap reset overlap");
+			}
+		}
+		faults = test_reset_faults() - faults;
+		rpmalloc_heap_reset(heap);
+		rpmalloc_global_statistics(&stats);
+		if (!iteration) {
+			faults_first = faults;
+			mapped = stats.mapped;
+		} else {
+			// Statistics are only gathered with ENABLE_STATISTICS
+			if (stats.mapped > mapped)
+				return test_fail("Allocations after a heap reset mapped memory");
+			if (faults > (faults_first / 8))
+				return test_fail("Allocations after a heap reset faulted in pages");
+		}
+	}
+#if RPMALLOC_HEAP_STATISTICS
+	if (rpmalloc_heap_statistics(heap).allocated_size)
+		return test_fail("Allocated size not zero after heap reset");
+#endif
+#if RPMALLOC_HEAP_STATISTICS
+	// The pages a large working set left are decommitted once later, smaller working sets have not used them
+	// through a decommit window, the pages the small working set reuses stay committed
+	rpmalloc_heap_free_all(heap);
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		block[iblock] = rpmalloc_heap_alloc(heap, 16000);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], 1, 16000);
+	}
+	rpmalloc_heap_reset(heap);
+	size_t committed_large = rpmalloc_heap_statistics(heap).committed_size;
+	for (int iteration = 0; iteration < 12; ++iteration) {
+		for (int iblock = 0; iblock < 32; ++iblock) {
+			block[iblock] = rpmalloc_heap_alloc(heap, 16000);
+			if (!block[iblock])
+				return test_fail("Allocation failed");
+			memset(block[iblock], 2, 16000);
+		}
+		rpmalloc_heap_reset(heap);
+		thread_sleep(100);
+	}
+	size_t committed_small = rpmalloc_heap_statistics(heap).committed_size;
+	// Pages are only decommitted with decommit enabled
+	if (!rpmalloc_config()->disable_decommit && ((committed_small + ((BLOCK_COUNT * 16000) / 2)) > committed_large))
+		return test_fail("Pages left by a large working set kept committed across heap resets");
+#endif
+
+	// Freed and released as before, and a reset heap holding spans is not handed to a first class request as empty
+	void* last = rpmalloc_heap_alloc(heap, 100);
+	if (!last)
+		return test_fail("Allocation failed");
+	rpmalloc_heap_reset(heap);
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+	printf("Heap reset tests passed\n");
+#endif
+	return 0;
+}
+
 #if RPMALLOC_FIRST_CLASS_HEAPS && RPMALLOC_HEAP_STATISTICS
 typedef struct heap_statistics_arg_t {
 	void* block[64];
@@ -6848,6 +6970,8 @@ test_run(int argc, char** argv) {
 	if (test_first_class_heap_reuse())
 		return -1;
 	if (test_heap_statistics())
+		return -1;
+	if (test_heap_reset())
 		return -1;
 	if (test_heap_block_share())
 		return -1;

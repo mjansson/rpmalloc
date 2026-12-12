@@ -5247,6 +5247,125 @@ heap_reallocate_block_aligned(heap_t* heap, void* block, size_t alignment, size_
 	return block;
 }
 
+#if RPMALLOC_FIRST_CLASS_HEAPS
+//! Free page lists of each page type rebuilt by a heap reset, committed pages first
+typedef struct heap_reset_list_t {
+	page_t* committed;
+	page_t* committed_tail;
+	page_t* decommitted;
+	page_t* decommitted_tail;
+	uint32_t committed_count;
+} heap_reset_list_t;
+
+//! Make every initialized page of the span a free page of the heap
+static void
+heap_reset_span_pages(heap_t* heap, span_t* span, heap_reset_list_t* list) {
+	heap_reset_list_t* type_list = list + span->page_type;
+	for (uint32_t ipage = span_first_page(span); ipage < span->page_initialized; ++ipage) {
+		page_t* page = span_get_page(span, ipage);
+		rpmalloc_assert(page->heap == heap, "Page of a first class heap span owned by another heap");
+		(void)sizeof(heap);
+		page->block_used = 0;
+		page->block_initialized = 0;
+		page->local_free = 0;
+		page->is_full = 0;
+		page->is_free = 1;
+		page->is_zero = 0;
+		page->local_reuse = 0;
+		page->remote_fed = 0;
+		page->has_aligned_block = 0;
+		atomic_store_explicit(&page->thread_free, 0, memory_order_relaxed);
+		page->next = 0;
+		if (page->is_decommitted) {
+			if (type_list->decommitted_tail)
+				type_list->decommitted_tail->next = page;
+			else
+				type_list->decommitted = page;
+			type_list->decommitted_tail = page;
+		} else {
+			if (type_list->committed_tail)
+				type_list->committed_tail->next = page;
+			else
+				type_list->committed = page;
+			type_list->committed_tail = page;
+			++type_list->committed_count;
+		}
+	}
+}
+
+//! Free every block of a first class heap, keeping its spans and the committed memory of its pages. Every page the
+//  heap initialized is put in the free pages of its type, the committed pages first, and the next allocations
+//  reuse them as they reuse pages freed block by block, without mapping or faulting in memory. No decommit window
+//  is started, the pages stay committed until the heap reuses, frees or trims them. The huge blocks of the heap are
+//  freed, to the huge block cache
+static void
+heap_reset(heap_t* heap) {
+	uint64_t now = monotonic_time_ms();
+	span_t* span = heap->span_huge;
+	while (span) {
+		span_t* span_next = span->next;
+		span_deallocate_huge(span);
+		span = span_next;
+	}
+	rpmalloc_assert(!heap->span_huge, "Huge span list not emptied by freeing its blocks");
+
+	heap_reset_list_t list[4];
+	memset(list, 0, sizeof(list));
+	for (int itype = 0; itype < 4; ++itype) {
+		for (span = heap->span_partial[itype]; span; span = span->next)
+			heap_reset_span_pages(heap, span, list);
+	}
+	for (span = heap->span_full; span; span = span->next)
+		heap_reset_span_pages(heap, span, list);
+
+	for (int itype = 0; itype < 4; ++itype) {
+		heap_reset_list_t* type_list = list + itype;
+		page_t* head = type_list->committed;
+		page_t* tail = type_list->committed_tail;
+		if (tail)
+			tail->next = type_list->decommitted;
+		else
+			head = type_list->decommitted;
+		if (type_list->decommitted_tail)
+			tail = type_list->decommitted_tail;
+		heap->page_free[itype] = head;
+		heap->page_free_tail[itype] = tail;
+		// The decommit window keeps running across the reset: the pages the heap used since the window started
+		// stay committed, the pages free through the whole window are decommitted when it ends, as for pages
+		// freed one by one
+		uint32_t count = type_list->committed_count;
+		heap->page_free_commit_count[itype] = count;
+		if (heap->page_free_overflow_ms[itype]) {
+			if (heap->page_free_low[itype] > count)
+				heap->page_free_low[itype] = count;
+		} else {
+			heap->page_free_low[itype] = count;
+			if (count > global_page_free_retain[itype])
+				heap->page_free_overflow_ms[itype] = heap_window_ms(now);
+		}
+		atomic_store_explicit(&heap->thread_free[itype], 0, memory_order_relaxed);
+	}
+	uint32_t delay = heap_page_decommit_delay(heap, now);
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		uint32_t since = heap->page_free_overflow_ms[itype];
+		if (since && ((uint32_t)((uint32_t)now - since) >= delay))
+			heap_page_free_window_end(heap, itype, now);
+	}
+	atomic_store_explicit(&heap->page_pending, 0, memory_order_relaxed);
+	memset(heap->local_free, 0, sizeof(heap->local_free));
+	memset(heap->page_available, 0, sizeof(heap->page_available));
+#if RPMALLOC_HEAP_STATISTICS
+	heap->stats.allocated_size = 0;
+#endif
+#if ENABLE_STATISTICS
+	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
+		heap->size_use[iclass].free_total += heap->size_use[iclass].alloc_current;
+		heap->size_use[iclass].alloc_current = 0;
+	}
+#endif
+}
+#endif
+
 static void
 heap_free_all(heap_t* heap) {
 	for (int itype = 0; itype < 4; ++itype) {
@@ -6768,6 +6887,16 @@ void
 rpmalloc_heap_free_all(rpmalloc_heap_t* heap) {
 	HEAP_USE_ENTER(heap);
 	heap_free_all(heap);
+	HEAP_USE_LEAVE(heap);
+}
+
+void
+rpmalloc_heap_reset(rpmalloc_heap_t* heap) {
+	if (!heap)
+		return;
+	rpmalloc_assert(!heap->owner_thread, "Heap reset of the heap of a thread");
+	HEAP_USE_ENTER(heap);
+	heap_reset(heap);
 	HEAP_USE_LEAVE(heap);
 }
 
