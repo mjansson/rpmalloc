@@ -175,6 +175,11 @@ rpmalloc_thread_set_decommit_policy to keep the free pages of a heap committed
 (RPMALLOC_DECOMMIT_OFF) or decommit them as they are freed (RPMALLOC_DECOMMIT_IMMEDIATE) instead of
 the default delayed decommit.
 
+Added rpmalloc_heap_set_huge_pages to request transparent huge pages for the huge blocks of a heap
+(RPMALLOC_HUGE_PAGES_ON) or none (RPMALLOC_HUGE_PAGES_OFF) instead of the process configuration,
+applied when a huge block is mapped. A cached huge block mapping keeps its sizing and advice and is
+only reused for a heap with the same effective mode.
+
 
 2.0.1
 

@@ -96,6 +96,14 @@ extern "C" {
 //! freed page. Lowest memory use, highest system call cost for heaps with frequent page churn
 #define RPMALLOC_DECOMMIT_IMMEDIATE 2
 
+//! Huge page modes of the huge blocks of a heap, see rpmalloc_heap_set_huge_pages. Default: as the process
+//  configuration (enable_thp and the system transparent huge page mode)
+#define RPMALLOC_HUGE_PAGES_DEFAULT 0
+//! Huge blocks are advised to be backed by transparent huge pages where the system supports them
+#define RPMALLOC_HUGE_PAGES_ON 1
+//! Huge blocks are not backed by transparent huge pages, advised against them if the system mode is "always"
+#define RPMALLOC_HUGE_PAGES_OFF 2
+
 typedef struct rpmalloc_global_statistics_t {
 	//! Current amount of virtual memory mapped, all of which might not have been committed (only if
 	//! ENABLE_STATISTICS=1)
@@ -491,6 +499,14 @@ rpmalloc_heap_trim(rpmalloc_heap_t* heap);
 //  calling thread heap. The policy applies to the heap until it is released
 RPMALLOC_EXPORT void
 rpmalloc_heap_set_decommit_policy(rpmalloc_heap_t* heap, int policy);
+
+//! Set the huge page mode of the huge blocks the heap allocates, RPMALLOC_HUGE_PAGES_DEFAULT, _ON or _OFF, applied
+//  when a huge block is mapped, so a program can have huge pages for a few large buffers without changing the
+//  process configuration. A cached huge block mapping keeps its advice and is only reused for a huge block of a heap
+//  with the same effective mode. Transparent huge pages only (Linux), ignored for a custom memory interface. The
+//  mode applies to the heap until it is released. First class heaps only, thread heaps use the process configuration
+RPMALLOC_EXPORT void
+rpmalloc_heap_set_huge_pages(rpmalloc_heap_t* heap, int mode);
 
 struct rpmalloc_heap_statistics_t {
 	// Number of bytes allocated
