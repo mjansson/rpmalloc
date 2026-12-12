@@ -857,6 +857,10 @@ struct span_t {
 	uint32_t commit_on_demand : 1;
 	//! log2 of the commit granularity (the page size at map time)
 	uint32_t commit_shift : 6;
+	//! Set if a huge block mapping is sized and advised for transparent huge pages
+	uint32_t huge_thp : 1;
+	//! Set if a huge block mapping is advised against transparent huge pages by the huge page mode of its heap
+	uint32_t huge_nohuge : 1;
 };
 
 // Control structure for a heap, either a thread heap or a first class heap if enabled
@@ -943,9 +947,10 @@ struct heap_t {
 	//  released heap over. Copied to the pages initialized for a size class, other threads never hold blocks of
 	//  such a page in their free chain, since rpmalloc_heap_free_all unmaps the pages regardless
 	uint8_t first_class;
-	//! Decommit policy of the free pages of the heap, RPMALLOC_DECOMMIT_DEFAULT, _OFF or _IMMEDIATE, reset when the
-	//  heap is handed to a thread or a first class request
-	uint8_t decommit_policy;
+	//! Policies of the heap set by the program, reset when the heap is handed to a thread or a first class request.
+	//  The decommit policy of its free pages (RPMALLOC_DECOMMIT_*) in the low two bits, see heap_decommit_policy, and
+	//  the huge page mode of its huge blocks (RPMALLOC_HUGE_PAGES_*) in the next two, see heap_huge_pages
+	uint8_t policy;
 	//! Heap ID
 	uint32_t id;
 	//! Count of the refills and page retirements of the heap, which a reap compares with the count at the last
@@ -996,6 +1001,18 @@ _Static_assert(sizeof(heap_t) <= 4096, "Invalid heap size");
 _Static_assert(sizeof(heap_t) <= 2048, "Heap does not fit in 2KiB");
 #endif
 _Static_assert(offsetof(heap_t, local_free) == HEAP_ALIGNMENT, "Remotely accessed heap fields must fill one line");
+
+//! Decommit policy of the free pages of a heap
+static inline uint32_t
+heap_decommit_policy(const heap_t* heap) {
+	return heap->policy & 3U;
+}
+
+//! Huge page mode of the huge blocks of a heap
+static inline uint32_t
+heap_huge_pages(const heap_t* heap) {
+	return (heap->policy >> 2) & 3U;
+}
 
 ////////////
 ///
@@ -1158,6 +1175,11 @@ static uint32_t global_thp_mask;
 //  mapping by huge pages unless advised otherwise. Small page spans are advised to be backed by huge pages again
 //  once their heap uses more than their first huge page
 static uint32_t global_thp_nohuge_mask;
+//! Set if the system can back huge block mappings advised to be by transparent huge pages, whether or not the
+//  process configuration uses them, for heaps requesting huge pages for their huge blocks
+static int os_thp_capable;
+//! Set if the system backs every mapping not advised otherwise by transparent huge pages (mode "always")
+static int os_thp_always;
 
 //! Index of the first page of a small page span past its first huge page, the span is advised to be backed by huge
 //  pages when the heap initializes it. A heap that uses less than a huge page of small pages keeps them in small
@@ -1187,6 +1209,50 @@ thp_advise(void* address, size_t size, uint32_t type) {
 	(void)sizeof(address);
 	(void)sizeof(size);
 	(void)sizeof(type);
+#endif
+}
+
+//! Huge block mapping advice: sized and advised for transparent huge pages
+#define HUGE_ADVICE_THP 1
+//! Huge block mapping advice: advised against transparent huge pages, the system backs mappings by them otherwise
+#define HUGE_ADVICE_NOHUGE 2
+
+//! Get the transparent huge page advice of the huge blocks of the heap (HUGE_ADVICE_*), by the huge page mode of the
+//  heap or else the process configuration. Mappings of a custom memory interface follow the configuration
+static int
+heap_huge_advice(const heap_t* heap) {
+	int advice = ((global_thp_mask & (1U << PAGE_HUGE)) != 0) ? HUGE_ADVICE_THP : 0;
+	uint32_t mode = heap_huge_pages(heap);
+	if (UNEXPECTED(mode != RPMALLOC_HUGE_PAGES_DEFAULT) && (global_memory_interface->memory_map == os_mmap)) {
+		if (mode == RPMALLOC_HUGE_PAGES_ON)
+			advice = os_thp_capable ? HUGE_ADVICE_THP : 0;
+		else
+			advice = os_thp_always ? HUGE_ADVICE_NOHUGE : 0;
+	}
+	return advice;
+}
+
+//! Advise a fresh huge block mapping, by the process configuration unless the huge page mode of its heap differs
+static void
+thp_advise_huge(void* address, size_t size, int advice) {
+	int thp = ((advice & HUGE_ADVICE_THP) != 0);
+	if (!(advice & HUGE_ADVICE_NOHUGE) && (thp == ((global_thp_mask & (1U << PAGE_HUGE)) != 0))) {
+		thp_advise(address, size, PAGE_HUGE);
+		return;
+	}
+#if defined(MADV_HUGEPAGE)
+	if (thp) {
+		if (!madvise(address, size, MADV_HUGEPAGE)) {
+			*(volatile uintptr_t*)address = 0;
+			__asm__ __volatile__("" ::: "memory");
+		}
+	} else if (advice & HUGE_ADVICE_NOHUGE) {
+		(void)madvise(address, size, MADV_NOHUGEPAGE);
+	}
+#else
+	(void)sizeof(address);
+	(void)sizeof(size);
+	(void)sizeof(thp);
 #endif
 }
 
@@ -1225,8 +1291,8 @@ static int os_huge_reserve;
 //  pages only a block ending on a huge page boundary reserves beyond it, the fault of the last partial huge page of a
 //  block would otherwise fill the whole huge page within the reserved range
 static size_t
-os_huge_reserve_size(size_t alloc_size) {
-	if (!os_huge_reserve || ((global_thp_mask & (1U << PAGE_HUGE)) && (alloc_size & (os_thp_size - 1))))
+os_huge_reserve_size(size_t alloc_size, int thp) {
+	if (!os_huge_reserve || (thp && (alloc_size & (os_thp_size - 1))))
 		return alloc_size;
 	return (alloc_size + (SPAN_SIZE - 1)) & ~(size_t)(SPAN_SIZE - 1);
 }
@@ -1565,8 +1631,8 @@ get_page_aligned_size(size_t size) {
 //  A size just above a whole number of huge pages, as a power of two size with the block header, keeps its tail in
 //  small pages instead of a whole huge page for the few bytes past the boundary
 static inline size_t
-get_huge_aligned_size(size_t size) {
-	if (global_thp_mask & (1U << PAGE_HUGE)) {
+get_huge_aligned_size(size_t size, int thp) {
+	if (thp) {
 		size_t huge_size = (size + (os_thp_size - 1)) & ~(os_thp_size - 1);
 		if ((huge_size - size) <= (size >> 3))
 			return huge_size;
@@ -2876,6 +2942,8 @@ typedef struct huge_cache_slot_t {
 	uint64_t free_ms;
 	//! Nonzero if the mapping can commit and decommit its tail
 	uint32_t decommit;
+	//! Transparent huge page advice of the mapping (HUGE_ADVICE_*), only reused for requests with the same advice
+	uint32_t advice;
 } huge_cache_slot_t;
 
 typedef struct huge_cache_t {
@@ -2955,6 +3023,17 @@ huge_cache_budget(void) {
 	return peak + headroom;
 }
 
+//! Fill a cache slot with a mapping (lock held)
+static void
+huge_cache_slot_set(huge_cache_slot_t* slot, span_t* span, size_t committed, uint64_t free_ms) {
+	slot->span = span;
+	slot->committed = committed;
+	slot->range = (size_t)span->mapped_size - span->offset;
+	slot->free_ms = free_ms;
+	slot->decommit = span->commit_on_demand;
+	slot->advice = span->huge_thp ? HUGE_ADVICE_THP : (span->huge_nohuge ? HUGE_ADVICE_NOHUGE : 0);
+}
+
 //! Remove the slot from the cache, keeping the order of the others (lock held)
 static void
 huge_cache_remove(uint32_t islot) {
@@ -2988,7 +3067,7 @@ huge_cache_evict(uint64_t now, size_t extra, size_t budget, span_t* purge, huge_
 			if ((cached > (size_t)HUGE_CACHE_CACHED_LIMIT) && ((cached - (size_t)HUGE_CACHE_CACHED_LIMIT) > over))
 				over = cached - (size_t)HUGE_CACHE_CACHED_LIMIT;
 			// The tail is decommitted from a huge page boundary in transparent huge page mode
-			size_t granularity = (global_thp_mask & (1U << PAGE_HUGE)) ? os_thp_size : slot[evict].span->page_size;
+			size_t granularity = (slot[evict].advice & HUGE_ADVICE_THP) ? os_thp_size : slot[evict].span->page_size;
 			size_t committed = slot[evict].committed;
 			if (committed > (over + granularity)) {
 				size_t keep = committed - over;
@@ -3047,11 +3126,7 @@ huge_cache_trim(huge_cache_trim_t* trim) {
 		while (islot && (slot[islot - 1].free_ms > trim->free_ms))
 			--islot;
 		memmove(slot + islot + 1, slot + islot, (count - islot) * sizeof(huge_cache_slot_t));
-		slot[islot].span = span;
-		slot[islot].committed = committed;
-		slot[islot].range = (size_t)span->mapped_size - span->offset;
-		slot[islot].free_ms = trim->free_ms;
-		slot[islot].decommit = 1;
+		huge_cache_slot_set(slot + islot, span, committed, trim->free_ms);
 		global_huge_cache.count = count + 1;
 		global_huge_cache.cached += committed;
 		atomic_store_explicit(&global_huge_cache.idle_ms, slot[0].free_ms + HUGE_CACHE_EPOCH_MS, memory_order_relaxed);
@@ -3164,11 +3239,7 @@ huge_cache_push(span_t* span) {
 		uint64_t free_ms = now;
 		if (count && (slot[count - 1].free_ms > free_ms))
 			free_ms = slot[count - 1].free_ms;
-		slot[count].span = span;
-		slot[count].committed = committed;
-		slot[count].range = (size_t)span->mapped_size - span->offset;
-		slot[count].free_ms = free_ms;
-		slot[count].decommit = span->commit_on_demand;
+		huge_cache_slot_set(slot + count, span, committed, free_ms);
 		global_huge_cache.count = count + 1;
 		global_huge_cache.cached += committed;
 		atomic_store_explicit(&global_huge_cache.idle_ms, slot[0].free_ms + HUGE_CACHE_EPOCH_MS, memory_order_relaxed);
@@ -3193,9 +3264,10 @@ huge_cache_push(span_t* span) {
 //! while it holds mappings too large for it takes the committed bytes it maps out of the cache, trimming or
 //! unmapping the least recently freed mappings by them, as a program allocating smaller blocks after freeing
 //! larger ones would otherwise keep the larger mappings cached on top of the smaller blocks until they are idle.
-//! With hit_only set a miss returns 0 without accounting for a request, the caller maps no new block.
+//! With hit_only set a miss returns 0 without accounting for a request, the caller maps no new block. Only mappings
+//! with the transparent huge page sizing and advice of the request are reused.
 static span_t*
-huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only) {
+huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only, int advice) {
 	size_t slack_limit = (alloc_size <= (SIZE_MAX / 2)) ? (alloc_size * 2) : SIZE_MAX;
 	size_t reuse_limit = (alloc_size <= (SIZE_MAX / 5)) ? ((alloc_size * 5) / 2) : SIZE_MAX;
 	span_t* best = 0;
@@ -3210,6 +3282,8 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only) {
 		int fits = 0;
 		for (uint32_t islot = 0; !fits && (islot < global_huge_cache.count); ++islot) {
 			const huge_cache_slot_t* slot = global_huge_cache.slot + islot;
+			if ((int)slot->advice != advice)
+				continue;
 			if (slot->decommit)
 				fits = (slot->range >= alloc_size) && (slot->committed <= reuse_limit);
 			else
@@ -3228,6 +3302,8 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only) {
 	int too_large = 0;
 	for (uint32_t islot = 0; islot < count; ++islot) {
 		const huge_cache_slot_t* slot = global_huge_cache.slot + islot;
+		if ((int)slot->advice != advice)
+			continue;
 		size_t committed = slot->committed;
 		size_t cost = 0;
 		if (slot->decommit) {
@@ -3281,7 +3357,7 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only) {
 		// page boundary in transparent huge page mode
 		used = global_huge_cache.live + global_huge_cache.cached;
 		size_t room = (budget > used) ? (budget - used) : 0;
-		size_t granularity = (global_thp_mask & (1U << PAGE_HUGE)) ? os_thp_size : best->page_size;
+		size_t granularity = best->huge_thp ? os_thp_size : best->page_size;
 		if (spare > room) {
 			size_t end = alloc_size + room;
 			end -= end % granularity;
@@ -3702,7 +3778,7 @@ static heap_t*
 heap_allocate(int first_class) {
 	heap_t* heap = heap_allocate_new(first_class);
 	if (heap) {
-		heap->decommit_policy = RPMALLOC_DECOMMIT_DEFAULT;
+		heap->policy = 0;
 		// heap_allocate_new linked the heap into the list of heaps in use under the lock it took the heap with
 		heap->owner_thread = get_thread_id();
 #if ENABLE_STATISTICS
@@ -4012,9 +4088,10 @@ heap_page_free_overflow(heap_t* heap, uint32_t page_type) {
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect(now);
 #endif
-	if (UNEXPECTED(heap->decommit_policy != RPMALLOC_DECOMMIT_DEFAULT)) {
+	uint32_t policy = heap_decommit_policy(heap);
+	if (UNEXPECTED(policy != RPMALLOC_DECOMMIT_DEFAULT)) {
 		// Kept committed until a collect or trim, or decommitted down to the retain count at once
-		if (heap->decommit_policy == RPMALLOC_DECOMMIT_IMMEDIATE)
+		if (policy == RPMALLOC_DECOMMIT_IMMEDIATE)
 			heap_page_free_decommit(heap, page_type, global_page_free_retain[page_type]);
 		return;
 	}
@@ -4062,7 +4139,7 @@ heap_page_free_overflow_other(heap_t* heap, uint32_t page_type) {
 static NOINLINE void
 heap_page_commit_trim(heap_t* heap, uint32_t page_type) {
 	// A heap keeping its free pages committed does not trade them for the new page
-	if (heap->decommit_policy == RPMALLOC_DECOMMIT_OFF)
+	if (heap_decommit_policy(heap) == RPMALLOC_DECOMMIT_OFF)
 		return;
 	uint32_t needed = global_page_units[page_type];
 	if (heap->page_commit_credit >= needed) {
@@ -4855,7 +4932,9 @@ heap_allocate_block_small_to_large(heap_t* heap, uint32_t size_class, size_t zer
 //  used, returning 0 if none fits
 static NOINLINE RPMALLOC_ALLOCATOR void*
 heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only) {
-	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE);
+	int advice = heap_huge_advice(heap);
+	int thp = ((advice & HUGE_ADVICE_THP) != 0);
+	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, thp);
 	size_t commit_size = alloc_size;
 	size_t clear_size = zero_size;
 	span_t* span = 0;
@@ -4863,7 +4942,7 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 #if HUGE_CACHE_SLOT_COUNT
 	// Reuse a recently freed huge mapping if one fits (the cached span keeps its own offset, mapped size and
 	// commit model), committing or decommitting its tail to the committed size the cache gave it
-	span = huge_cache_pop(alloc_size, &commit_size, cache_only);
+	span = huge_cache_pop(alloc_size, &commit_size, cache_only, advice);
 	if (span) {
 		from_cache = 1;
 #if OS_DECOMMIT_ZEROES
@@ -4906,7 +4985,7 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 		size_t offset = 0;
 		size_t mapped_size = 0;
 		int commit_on_demand = os_commit_on_demand();
-		size_t reserve_size = commit_on_demand ? os_huge_reserve_size(alloc_size) : alloc_size;
+		size_t reserve_size = commit_on_demand ? os_huge_reserve_size(alloc_size, thp) : alloc_size;
 		span = memory_interface_map(reserve_size, SPAN_SIZE, &offset, &mapped_size);
 #if ENABLE_DECOMMIT
 		if (span && commit_on_demand && (global_memory_interface->memory_commit(span, alloc_size) != 0)) {
@@ -4923,10 +5002,12 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 		rpmalloc_assert(!((uintptr_t)span & (SPAN_SIZE - 1)),
 		                "memory_map returned a block not aligned to the span size");
 		_rpmalloc_stat_inc_span_map(heap, PAGE_HUGE);
-		thp_advise(span, reserve_size, PAGE_HUGE);
+		thp_advise_huge(span, reserve_size, advice);
 		// Huge blocks never use the per-page commit path, the flag records whether the mapping is reserve-only
 		// so the cache can commit and decommit its tail
 		span->commit_on_demand = (uint32_t)commit_on_demand;
+		span->huge_thp = (uint32_t)thp;
+		span->huge_nohuge = ((advice & HUGE_ADVICE_NOHUGE) != 0);
 		span->page_size = (uint32_t)global_config.page_size;
 		span->offset = (uint32_t)offset;
 		span->mapped_size = mapped_size;
@@ -5082,7 +5163,7 @@ heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigne
 //  block, or 0 if the mapping is too small.
 static void*
 span_huge_grow(span_t* span, size_t size) {
-	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE);
+	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, (int)span->huge_thp);
 	size_t old_request = (size_t)span->page_request * span->page_size;
 	size_t old_committed = span_huge_committed(span);
 	if ((alloc_size <= old_request) || (alloc_size > ((size_t)span->mapped_size - span->offset)) ||
@@ -5120,7 +5201,7 @@ span_huge_grow(span_t* span, size_t size) {
 //  before a reinitialization with another page size.
 static void*
 span_huge_shrink(span_t* span, size_t size) {
-	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE);
+	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, (int)span->huge_thp);
 	size_t old_request = (size_t)span->page_request * span->page_size;
 	size_t old_committed = span_huge_committed(span);
 	if ((alloc_size >= old_request) || (span->page_size != global_config.page_size))
@@ -5170,13 +5251,13 @@ span_huge_remap(span_t* span, size_t size) {
 	// stricter remap rules
 	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset)
 		return 0;
-	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE);
+	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, (int)span->huge_thp);
 	size_t old_mapped_size = span->mapped_size;
 	if (alloc_size <= old_mapped_size)
 		return 0;
 	size_t offset = 0;
 	size_t mapped_size = 0;
-	size_t reserve_size = os_commit_on_demand() ? os_huge_reserve_size(alloc_size) : alloc_size;
+	size_t reserve_size = os_commit_on_demand() ? os_huge_reserve_size(alloc_size, (int)span->huge_thp) : alloc_size;
 	// The caller falls back to allocate, copy and free when the target cannot be mapped, the fallback map reports a
 	// failure that fails the reallocation
 	void* target = os_mmap_report(reserve_size, SPAN_SIZE, &offset, &mapped_size, 0);
@@ -5310,7 +5391,7 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 			// block grows by at least its size
 			int prefer_cache = 1;
 #if ENABLE_HUGE_REMAP
-			if ((global_thp_mask & (1U << PAGE_HUGE)) && ((new_size - old_size) < old_size))
+			if (span->huge_thp && ((new_size - old_size) < old_size))
 				prefer_cache = 0;
 #endif
 			// A thread without a heap of its own holds the fallback heap, its block is allocated below after the
@@ -5956,6 +6037,7 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 #endif
 	os_huge_pages = 0;
 	os_thp = 0;
+	os_thp_capable = 0;
 	os_huge_page_shift = 0;
 
 	global_cpu_count = 0;
@@ -6173,6 +6255,7 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 #endif
 		thp_always = (thp_mode == 2);
 		os_thp = thp_always || ((thp_mode == 1) && global_config.enable_thp);
+		os_thp_capable = (thp_mode != 0) && (os_thp_size >= global_config.page_size) && (os_thp_size <= (2 * 1024 * 1024));
 	}
 	if (global_config.disable_thp)
 		(void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
@@ -6181,6 +6264,7 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 	// Huge block mappings are sized and advised by the huge page size only if it is a multiple of the page size and
 	// at most 2MiB. Larger huge pages, as the 32MiB and 512MiB pages of 16KiB and 64KiB page kernels, would round
 	// every huge block up to one
+	os_thp_always = thp_always;
 	global_thp_mask = 0;
 	global_thp_nohuge_mask = 0;
 	global_thp_small_page = 0;
@@ -6647,9 +6731,9 @@ heap_trim(heap_t* heap) {
 static void
 heap_set_decommit_policy(heap_t* heap, int policy) {
 	if ((policy < RPMALLOC_DECOMMIT_DEFAULT) || (policy > RPMALLOC_DECOMMIT_IMMEDIATE) ||
-	    (policy == (int)heap->decommit_policy))
+	    (policy == (int)heap_decommit_policy(heap)))
 		return;
-	heap->decommit_policy = (uint8_t)policy;
+	heap->policy = (uint8_t)((heap->policy & ~3U) | (unsigned int)policy);
 	uint64_t now = monotonic_time_ms();
 	for (uint32_t itype = 0; itype < 4; ++itype) {
 		heap->page_free_overflow_ms[itype] = 0;
@@ -7160,6 +7244,15 @@ rpmalloc_heap_set_decommit_policy(rpmalloc_heap_t* heap, int policy) {
 		return;
 	HEAP_USE_ENTER(heap);
 	heap_set_decommit_policy(heap, policy);
+	HEAP_USE_LEAVE(heap);
+}
+
+void
+rpmalloc_heap_set_huge_pages(rpmalloc_heap_t* heap, int mode) {
+	if (!heap || !heap->id || (mode < RPMALLOC_HUGE_PAGES_DEFAULT) || (mode > RPMALLOC_HUGE_PAGES_OFF))
+		return;
+	HEAP_USE_ENTER(heap);
+	heap->policy = (uint8_t)((heap->policy & 3U) | ((unsigned int)mode << 2));
 	HEAP_USE_LEAVE(heap);
 }
 
