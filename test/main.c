@@ -7281,6 +7281,91 @@ test_orphan_refill_order(void) {
 	return 0;
 }
 
+static void* orphan_region_block[2];
+static atomic_int orphan_region_step;
+
+static void
+orphan_region_first_thread(void* arg) {
+	(void)sizeof(arg);
+	orphan_region_block[0] = rpmalloc(3500);
+	atomic_store(&orphan_region_step, 1);
+	while (atomic_load(&orphan_region_step) != 2)
+		thread_sleep(1);
+	rpfree(orphan_region_block[0]);
+	thread_exit(orphan_region_block[0] ? 0 : 1);
+}
+
+static void
+orphan_region_second_thread(void* arg) {
+	(void)sizeof(arg);
+	orphan_region_block[1] = rpmalloc(3500);
+	rpfree(orphan_region_block[1]);
+	thread_exit(orphan_region_block[1] ? 0 : 1);
+}
+
+//! Get the orphan page of the given block, or zero if the block is in none of the orphan pages
+static uintptr_t
+orphan_region_page(void* block) {
+	uintptr_t page = (uintptr_t)block & ~(uintptr_t)(64 * 1024 - 1);
+	for (unsigned int iorphan = 1; iorphan < ORPHAN_BLOCKS; iorphan += 2) {
+		if (((uintptr_t)orphan_block[iorphan] & ~(uintptr_t)(64 * 1024 - 1)) == page)
+			return page;
+	}
+	return 0;
+}
+
+static int
+test_orphan_region(void) {
+	// A heap taking an orphan page takes the other orphan pages of its span region along, so the orphan pages of a
+	// released heap are not spread one at a time over the heaps of the running threads. The 40 orphan pages of the
+	// allocating thread are consecutive pages of its span, in one region, and a second thread running at the same
+	// time as the first one takes none of them
+	test_initialize_unmapped();
+	unsigned int orphan_wait = orphan_delay_begin(20);
+	atomic_store(&orphan_hold, 1);
+	atomic_store(&orphan_region_step, 0);
+	thread_arg hold_arg;
+	hold_arg.fn = orphan_hold_thread;
+	hold_arg.arg = 0;
+	uintptr_t hold = thread_run(&hold_arg);
+	thread_arg targ;
+	targ.fn = orphan_alloc_thread;
+	targ.arg = 0;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Allocation thread failed");
+	atomic_store(&orphan_hold, 0);
+	if (thread_join(hold) != 0)
+		return test_fail("Hold thread failed");
+	thread_sleep(orphan_wait);
+	targ.fn = orphan_release_thread;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Release thread failed");
+	thread_arg first_arg;
+	first_arg.fn = orphan_region_first_thread;
+	first_arg.arg = 0;
+	uintptr_t first = thread_run(&first_arg);
+	while (!atomic_load(&orphan_region_step))
+		thread_sleep(1);
+	targ.fn = orphan_region_second_thread;
+	int second_failed = (thread_join(thread_run(&targ)) != 0);
+	atomic_store(&orphan_region_step, 2);
+	if ((thread_join(first) != 0) || second_failed)
+		return test_fail("Region thread failed");
+	uintptr_t first_page = orphan_region_page(orphan_region_block[0]);
+	uintptr_t second_page = orphan_region_page(orphan_region_block[1]);
+	for (unsigned int i = 1; i < ORPHAN_BLOCKS; i += 2)
+		rpfree(orphan_block[i]);
+	orphan_delay_end();
+	if (!first_page)
+		return test_fail("Thread did not take an orphan page");
+	if (second_page)
+		return test_fail("Orphan pages of one region taken by heaps of two threads");
+
+	rpmalloc_finalize();
+	printf("Orphan region tests passed\n");
+	return 0;
+}
+
 // The orphan sequence tests drive worker threads step by step. A worker takes a heap of its own when it starts, runs
 // the steps the test thread gives it one at a time, and releases its heap when it is stopped
 typedef struct orphan_worker_t {
@@ -7700,6 +7785,8 @@ test_run(int argc, char** argv) {
 	if (test_orphan_pages())
 		return -1;
 	if (test_orphan_refill_order())
+		return -1;
+	if (test_orphan_region())
 		return -1;
 	if (test_orphan_free_pages())
 		return -1;

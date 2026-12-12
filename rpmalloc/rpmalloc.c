@@ -803,9 +803,17 @@ struct page_t {
 	//  frees into the page are not chained, read from the flag word the free path reads instead of the remotely
 	//  written heap line. The heap flag is only ever cleared, so a stale page flag only stops chaining
 	uint32_t heap_first_class : 1;
+	//! Orphan list holding the page, PAGE_ORPHAN_LIST_PARTIAL or PAGE_ORPHAN_LIST_EMPTY, or zero. Read and written
+	//  only under the orphan lock, the orphan lists link their pages both ways through the next and prev pointers
+	uint8_t orphan_list;
 	//! Next page in the pending page list of the heap, written by the thread queueing the page
 	page_t* pending_next;
 };
+
+//! Page is in the orphan list of its size class
+#define PAGE_ORPHAN_LIST_PARTIAL 1
+//! Page is in the empty orphan list of its page type
+#define PAGE_ORPHAN_LIST_EMPTY 2
 
 //! An entry of the span slot table
 typedef struct page_slot_t {
@@ -4419,6 +4427,47 @@ page_orphan_lock_release(void) {
 	atomic_store_explicit(&global_page_orphan_lock, 0, memory_order_release);
 }
 
+//! Push a chain of pages, linked through the page next pointer, to the front of an orphan list. Orphan lock held
+static void
+page_orphan_list_push(atomic_uintptr_t* list, page_t* chain, uint8_t list_kind) {
+	page_t* tail = chain;
+	chain->prev = 0;
+	tail->orphan_list = list_kind;
+	while (tail->next) {
+		tail->next->prev = tail;
+		tail = tail->next;
+		tail->orphan_list = list_kind;
+	}
+	page_t* head = (page_t*)atomic_load_explicit(list, memory_order_relaxed);
+	tail->next = head;
+	if (head)
+		head->prev = tail;
+	atomic_store_explicit(list, (uintptr_t)chain, memory_order_relaxed);
+}
+
+//! Unlink a page from an orphan list. Orphan lock held
+static void
+page_orphan_list_unlink(atomic_uintptr_t* list, page_t* page) {
+	if (page->prev)
+		page->prev->next = page->next;
+	else
+		atomic_store_explicit(list, (uintptr_t)page->next, memory_order_relaxed);
+	if (page->next)
+		page->next->prev = page->prev;
+	page->next = 0;
+	page->prev = 0;
+	page->orphan_list = 0;
+}
+
+//! Pop the first page of an orphan list, returns 0 if the list is empty. Orphan lock held
+static page_t*
+page_orphan_list_pop(atomic_uintptr_t* list) {
+	page_t* page = (page_t*)atomic_load_explicit(list, memory_order_relaxed);
+	if (page)
+		page_orphan_list_unlink(list, page);
+	return page;
+}
+
 //! Empty orphan pages of each page type, the free pages of orphaned heaps and the orphan pages the sweep emptied,
 //  decommitted, linked through the page next pointer
 static atomic_uintptr_t global_page_orphan_empty[4];
@@ -4441,20 +4490,14 @@ page_orphan_sweep(uint64_t now) {
 	page_orphan_lock_acquire();
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
 		page_t* page = (page_t*)atomic_load_explicit(&global_page_orphan[iclass], memory_order_relaxed);
-		page_t* prev = 0;
 		while (page) {
 			page_t* next = page->next;
 			unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_acquire);
 			if ((uint32_t)((token >> 32ULL) & THREAD_FREE_COUNT_MASK) == page->block_used) {
-				if (prev)
-					prev->next = next;
-				else
-					atomic_store_explicit(&global_page_orphan[iclass], (uintptr_t)next, memory_order_relaxed);
+				page_orphan_list_unlink(&global_page_orphan[iclass], page);
 				_rpmalloc_stat_add_free(&global_heap_orphan, iclass, page->block_used);
 				page->next = empty;
 				empty = page;
-			} else {
-				prev = page;
 			}
 			page = next;
 		}
@@ -4480,9 +4523,9 @@ page_orphan_empty_add(page_t* page) {
 	while (page) {
 		page_t* next = page->next;
 		page_decommit_memory_pages(page);
+		page->next = 0;
 		page_orphan_lock_acquire();
-		page->next = (page_t*)atomic_load_explicit(&global_page_orphan_empty[page->page_type], memory_order_relaxed);
-		atomic_store_explicit(&global_page_orphan_empty[page->page_type], (uintptr_t)page, memory_order_relaxed);
+		page_orphan_list_push(&global_page_orphan_empty[page->page_type], page, PAGE_ORPHAN_LIST_EMPTY);
 		page_orphan_lock_release();
 		page = next;
 	}
@@ -4515,16 +4558,101 @@ heap_orphan_free_pages(heap_t* heap, page_t* chain) {
 	return chain;
 }
 
+//! Size of the span regions whose orphan pages a heap takes together. The orphan lists hand out the pages of a
+//  released heap one at a time, and the heaps of the running threads taking them at once each got a few pages of
+//  every span. A heap whose pages are spread over many spans reaches more page structures, slot table lines and
+//  page table pages for the same blocks, which costs on every allocation and free, and the pages of one slot table
+//  line held by heaps of different threads take the line from each other, as the owner writes the fast free key of
+//  its page whenever the page fills or takes a block back. A heap taking an orphan page takes the other orphan pages
+//  of its region along, so a region ends up with one heap. A region of 8MiB holds 128 small pages, whose page
+//  structures take 16KiB, or 8 medium-small and 2 medium-large pages. Empty orphan pages are decommitted, the ones
+//  a heap takes along and does not use cost no memory
+#define ORPHAN_REGION_SIZE (8 * 1024 * 1024)
+_Static_assert((ORPHAN_REGION_SIZE / SMALL_PAGE_SIZE) * PAGE_HEADER_SIZE <= SPAN_METADATA_COMMIT_CHUNK,
+               "Page structures of an orphan region span metadata commit chunks");
+_Static_assert((ORPHAN_REGION_SIZE / SMALL_PAGE_SIZE) * (1 << SPAN_SLOT_ENTRY_SHIFT) >= RPMALLOC_CACHE_LINE_SIZE,
+               "Orphan region of small pages does not hold whole slot table lines");
+
+//! Take the other orphan pages of the region of a page out of the orphan lists, the partly used ones chained in
+//  front of partial and the empty ones in front of empty. The page structures of a region are in one commit chunk of
+//  the span metadata, and a structure no page was initialized in is zero and in no list. Orphan lock held
+static void
+page_orphan_take_region(page_t* page, page_t** partial, page_t** empty) {
+	uint32_t region_pages = (uint32_t)(ORPHAN_REGION_SIZE / page_get_size(page));
+	if (region_pages < 2)
+		return;
+	span_t* span = page_get_span(page);
+	uint32_t page_index = (uint32_t)((pointer_diff(page, span) - SPAN_PAGE_ARRAY_OFFSET) / PAGE_HEADER_SIZE);
+	uint32_t region_first = page_index & ~(region_pages - 1);
+	uint32_t first_page = span_first_page(span);
+	for (uint32_t index = region_first; index < region_first + region_pages; ++index) {
+		if ((index == page_index) || (index < first_page))
+			continue;
+		page_t* other = span_get_page(span, index);
+		if (other->orphan_list == PAGE_ORPHAN_LIST_PARTIAL) {
+			page_orphan_list_unlink(&global_page_orphan[other->size_class], other);
+			_rpmalloc_stat_add_used(&global_heap_orphan, other->size_class, -(int32_t)other->block_used);
+			other->next = *partial;
+			*partial = other;
+		} else if (other->orphan_list == PAGE_ORPHAN_LIST_EMPTY) {
+			page_orphan_list_unlink(&global_page_orphan_empty[other->page_type], other);
+			other->next = *empty;
+			*empty = other;
+		}
+	}
+}
+
+static void
+heap_adopt_orphan_page(heap_t* heap, page_t* page);
+
+//! Put an empty orphan page in the free pages of the heap, a decommitted one behind the committed ones
+static void
+heap_adopt_orphan_empty_page(heap_t* heap, page_t* page) {
+	page->heap = heap;
+	if (!page->is_decommitted) {
+#if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
+		heap->stats.committed_size += page->commit_size;
+#endif
+		heap_page_free(heap, page);
+		return;
+	}
+	page->next = 0;
+	if (heap->page_free_tail[page->page_type])
+		heap->page_free_tail[page->page_type]->next = page;
+	else
+		heap->page_free[page->page_type] = page;
+	heap->page_free_tail[page->page_type] = page;
+}
+
+//! Adopt the orphan pages taken along with an orphan page, see page_orphan_take_region
+static NOINLINE void
+heap_adopt_orphan_region(heap_t* heap, page_t* partial, page_t* empty) {
+	while (partial) {
+		page_t* next = partial->next;
+		heap_adopt_orphan_page(heap, partial);
+		partial = next;
+	}
+	while (empty) {
+		page_t* next = empty->next;
+		heap_adopt_orphan_empty_page(heap, empty);
+		empty = next;
+	}
+}
+
 //! Take an empty orphan page of the page type as a page of the heap for the size class, returns 0 if there is none
 static NOINLINE page_t*
 heap_take_orphan_empty_page(heap_t* heap, uint32_t page_type, uint32_t size_class) {
+	page_t* partial = 0;
+	page_t* empty = 0;
 	page_orphan_lock_acquire();
-	page_t* page = (page_t*)atomic_load_explicit(&global_page_orphan_empty[page_type], memory_order_relaxed);
+	page_t* page = page_orphan_list_pop(&global_page_orphan_empty[page_type]);
 	if (page)
-		atomic_store_explicit(&global_page_orphan_empty[page_type], (uintptr_t)page->next, memory_order_relaxed);
+		page_orphan_take_region(page, &partial, &empty);
 	page_orphan_lock_release();
 	if (!page)
 		return 0;
+	if (partial || empty)
+		heap_adopt_orphan_region(heap, partial, empty);
 #if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
 	if (!page->is_decommitted)
 		heap->stats.committed_size += page->commit_size;
@@ -4605,8 +4733,7 @@ heap_orphan_pages(heap_t* heap) {
 		if (orphan) {
 			page_orphan_lock_acquire();
 			_rpmalloc_stat_add_used(&global_heap_orphan, iclass, orphan_used);
-			orphan_tail->next = (page_t*)atomic_load_explicit(&global_page_orphan[iclass], memory_order_relaxed);
-			atomic_store_explicit(&global_page_orphan[iclass], (uintptr_t)orphan, memory_order_relaxed);
+			page_orphan_list_push(&global_page_orphan[iclass], orphan, PAGE_ORPHAN_LIST_PARTIAL);
 			page_orphan_lock_release();
 		}
 	}
@@ -4646,8 +4773,8 @@ page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link,
 			_rpmalloc_heap_stat_blocks(heap, page->block_size, -(int32_t)page->block_used);
 			page_orphan_lock_acquire();
 			_rpmalloc_stat_add_used(&global_heap_orphan, page->size_class, page->block_used);
-			page->next = (page_t*)atomic_load_explicit(&global_page_orphan[page->size_class], memory_order_relaxed);
-			atomic_store_explicit(&global_page_orphan[page->size_class], (uintptr_t)page, memory_order_relaxed);
+			page->next = 0;
+			page_orphan_list_push(&global_page_orphan[page->size_class], page, PAGE_ORPHAN_LIST_PARTIAL);
 			page_orphan_lock_release();
 		}
 	}
@@ -4655,18 +4782,10 @@ page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link,
 	return orphaned;
 }
 
-//! Take an orphan page of the size class as an available page of the heap, returns 0 if there is none
-static NOINLINE page_t*
-heap_take_orphan_page(heap_t* heap, uint32_t size_class) {
-	page_orphan_lock_acquire();
-	page_t* page = (page_t*)atomic_load_explicit(&global_page_orphan[size_class], memory_order_relaxed);
-	if (page) {
-		atomic_store_explicit(&global_page_orphan[size_class], (uintptr_t)page->next, memory_order_relaxed);
-		_rpmalloc_stat_add_used(&global_heap_orphan, size_class, -(int32_t)page->block_used);
-	}
-	page_orphan_lock_release();
-	if (!page)
-		return 0;
+//! Make an orphan page taken from the orphan list of its size class an available page of the heap
+static void
+heap_adopt_orphan_page(heap_t* heap, page_t* page) {
+	uint32_t size_class = page->size_class;
 	_rpmalloc_stat_add_used(heap, size_class, page->block_used);
 	_rpmalloc_heap_stat_blocks(heap, page->block_size, page->block_used);
 	page->heap = heap;
@@ -4692,6 +4811,26 @@ heap_take_orphan_page(heap_t* heap, uint32_t size_class) {
 	while (!atomic_compare_exchange_weak_explicit(&page->thread_free, &token, token & ~THREAD_FREE_QUEUED,
 	                                              memory_order_release, memory_order_relaxed))
 		;
+}
+
+//! Take an orphan page of the size class as an available page of the heap, returns 0 if there is none
+static NOINLINE page_t*
+heap_take_orphan_page(heap_t* heap, uint32_t size_class) {
+	page_t* partial = 0;
+	page_t* empty = 0;
+	page_orphan_lock_acquire();
+	page_t* page = page_orphan_list_pop(&global_page_orphan[size_class]);
+	if (page) {
+		_rpmalloc_stat_add_used(&global_heap_orphan, size_class, -(int32_t)page->block_used);
+		page_orphan_take_region(page, &partial, &empty);
+	}
+	page_orphan_lock_release();
+	if (!page)
+		return 0;
+	if (partial || empty)
+		heap_adopt_orphan_region(heap, partial, empty);
+	// Adopted last, so it heads the available list of the size class
+	heap_adopt_orphan_page(heap, page);
 	return page;
 }
 
