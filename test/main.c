@@ -3703,6 +3703,130 @@ test_map_fail_thread(void* argp) {
 }
 #endif
 
+#if !defined(_WIN32) && !RPMALLOC_TEST_OVERRIDE
+// Memory interface counting the decommit calls and bytes
+static size_t test_count_decommit_calls;
+static size_t test_count_decommit_bytes;
+
+static int
+test_count_decommit(void* address, size_t size) {
+	++test_count_decommit_calls;
+	test_count_decommit_bytes += size;
+	return madvise(address, size, MADV_DONTNEED);
+}
+
+static int
+test_decommit_burst(rpmalloc_heap_t* heap, size_t block_count) {
+	enum { BLOCK_MAX = 32768 };
+	static void* block[BLOCK_MAX];
+	for (size_t iblock = 0; iblock < block_count; ++iblock) {
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, 1000) : rpmalloc(1000);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		*(volatile char*)block[iblock] = 1;
+	}
+	for (size_t iblock = 0; iblock < block_count; ++iblock) {
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
+	return 0;
+}
+#endif
+
+static int
+test_decommit_policy(void) {
+#if !defined(_WIN32) && !RPMALLOC_TEST_OVERRIDE
+	// Contiguous free pages are decommitted with one call. A heap with the off policy decommits no free page until a
+	// collect, also past the decommit delay, and a heap with the immediate policy decommits free pages beyond the
+	// retain count as they are freed. Skipped when the interface is not in use
+	rpmalloc_interface_t iface = {0};
+	iface.memory_map = test_keep_map;
+	iface.memory_unmap = test_map_fail_unmap;
+	iface.memory_commit = test_map_fail_commit;
+	iface.memory_decommit = test_count_decommit;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	rpmalloc_initialize_config(&iface, &config);
+	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+		rpmalloc_finalize();
+		printf("Decommit policy test skipped\n");
+		return 0;
+	}
+	// 32 MiB of 1000 byte blocks in 64KiB pages
+	const size_t block_count = 32768;
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_OFF);
+	test_count_decommit_calls = 0;
+	if (test_decommit_burst(heap, block_count))
+		return -1;
+	thread_sleep(400);
+	if (test_decommit_burst(heap, 1024))
+		return -1;
+	if (test_count_decommit_calls)
+		return test_fail("Heap with decommit policy off decommitted free pages");
+	// Nor are they traded for a new page of another page type
+	void* other_type = rpmalloc_heap_alloc(heap, 100000);
+	if (!other_type)
+		return test_fail("Allocation failed");
+	if (test_count_decommit_calls)
+		return test_fail("Heap with decommit policy off decommitted free pages for a page of another type");
+	rpmalloc_heap_free(heap, other_type);
+	// Setting the policy the heap has changes nothing
+	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_OFF);
+	if (test_count_decommit_calls)
+		return test_fail("Setting the same decommit policy decommitted free pages");
+
+	// A trim decommits the free pages beyond the retain count, contiguous pages with one call
+	test_count_decommit_bytes = 0;
+	rpmalloc_heap_trim(heap);
+	if (test_count_decommit_bytes < (16 * 1024 * 1024))
+		return test_fail("Trim did not decommit the free pages");
+	if ((test_count_decommit_bytes / test_count_decommit_calls) < (4 * 65536))
+		return test_fail("Contiguous free pages not decommitted together");
+
+	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_IMMEDIATE);
+	test_count_decommit_calls = 0;
+	test_count_decommit_bytes = 0;
+	if (test_decommit_burst(heap, block_count))
+		return -1;
+	if (test_count_decommit_bytes < (16 * 1024 * 1024))
+		return test_fail("Heap with immediate decommit policy kept free pages committed");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+#endif
+
+	// The thread heap policy
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_OFF);
+	test_count_decommit_calls = 0;
+	if (test_decommit_burst(0, block_count))
+		return -1;
+	if (test_count_decommit_calls)
+		return test_fail("Thread heap with decommit policy off decommitted free pages");
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_DEFAULT);
+	test_count_decommit_calls = 0;
+	test_count_decommit_bytes = 0;
+	rpmalloc_thread_collect();
+	if (test_count_decommit_bytes < (16 * 1024 * 1024))
+		return test_fail("Collect did not decommit the free pages of the thread heap");
+	if ((test_count_decommit_bytes / test_count_decommit_calls) < (4 * 65536))
+		return test_fail("Contiguous free pages of the thread heap not decommitted together");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Decommit policy tests passed\n");
+#endif
+	return 0;
+}
+
 #if defined(__linux__) && ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
 #include <sys/wait.h>
 // Memory interface blocking a map while test_overlap_map_block is set, until the process exits
@@ -7094,6 +7218,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_reset())
 		return -1;
 	if (test_trim())
+		return -1;
+	if (test_decommit_policy())
 		return -1;
 	if (test_heap_block_share())
 		return -1;

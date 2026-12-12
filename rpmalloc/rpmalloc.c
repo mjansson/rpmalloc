@@ -942,7 +942,10 @@ struct heap_t {
 	//! Set for a first class heap, written before the heap has any page and cleared when a thread takes the
 	//  released heap over. Copied to the pages initialized for a size class, other threads never hold blocks of
 	//  such a page in their free chain, since rpmalloc_heap_free_all unmaps the pages regardless
-	uint16_t first_class;
+	uint8_t first_class;
+	//! Decommit policy of the free pages of the heap, RPMALLOC_DECOMMIT_DEFAULT, _OFF or _IMMEDIATE, reset when the
+	//  heap is handed to a thread or a first class request
+	uint8_t decommit_policy;
 	//! Heap ID
 	uint32_t id;
 	//! Count of the refills and page retirements of the heap, which a reap compares with the count at the last
@@ -2123,29 +2126,35 @@ page_get_local_free_block(page_t* page) {
 	return block;
 }
 
+//! Check if the memory of a page can be decommitted. Only reserve-only spans support decommit, and as the page
+//  structure is kept in the span metadata all of the page memory is decommitted, so the page must be a whole number
+//  of commit units, the span's fixed map-time page size
+static inline int
+page_can_decommit(page_t* page) {
+	return page->commit_on_demand && (page_get_size(page) >= ((size_t)1 << page->commit_shift));
+}
+
+//! Mark a page whose committed memory was decommitted
+static inline void
+page_set_decommitted(page_t* page) {
+#if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
+	// The orphan heap is no thread's heap, the threads decommitting its pages would race on its counters
+	if (page->heap && (page->heap != &global_heap_orphan))
+		_rpmalloc_heap_stat_sub(page->heap, committed_size, page->commit_size);
+#endif
+	page->commit_size = 0;
+	page->is_decommitted = 1;
+}
+
 static inline void
 page_decommit_memory_pages(page_t* page) {
-	if (page->is_decommitted)
-		return;
-	// Only reserve-only spans support decommit
-	if (!page->commit_on_demand)
-		return;
-	// The page structure is kept in the span metadata, so all of the page memory is decommitted. The page
-	// must be a whole number of commit units, the span's fixed map-time page size
-	size_t page_size = page_get_size(page);
-	if (page_size < ((size_t)1 << page->commit_shift))
+	if (page->is_decommitted || !page_can_decommit(page))
 		return;
 	// Only the committed part of the page memory is decommitted, the rest was never committed
 	size_t commit_size = page->commit_size;
 	if (commit_size && (global_memory_interface->memory_decommit(page->block_start, commit_size) != 0))
 		return;
-#if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
-	// The orphan heap is no thread's heap, the threads decommitting its pages would race on its counters
-	if (page->heap && (page->heap != &global_heap_orphan))
-		_rpmalloc_heap_stat_sub(page->heap, committed_size, commit_size);
-#endif
-	page->commit_size = 0;
-	page->is_decommitted = 1;
+	page_set_decommitted(page);
 }
 
 //! Make a decommitted page usable again. Its memory is committed in parts as its blocks are initialized
@@ -3693,6 +3702,7 @@ static heap_t*
 heap_allocate(int first_class) {
 	heap_t* heap = heap_allocate_new(first_class);
 	if (heap) {
+		heap->decommit_policy = RPMALLOC_DECOMMIT_DEFAULT;
 		// heap_allocate_new linked the heap into the list of heaps in use under the lock it took the heap with
 		heap->owner_thread = get_thread_id();
 #if ENABLE_STATISTICS
@@ -3817,6 +3827,65 @@ heap_page_free_commit_dec(heap_t* heap, uint32_t page_type) {
 		heap->page_free_low[page_type] = count;
 }
 
+//! Number of free pages decommitted together, sorted by address so each run of contiguous pages takes one call
+#define PAGE_DECOMMIT_BATCH 32
+
+//! Decommit a batch of free pages of the page type that can be decommitted, sorted by address so each run of
+//  contiguous pages whose memory is committed up to the next page takes one call, as the pages of a span freed
+//  together are mostly contiguous. Returns the number of pages decommitted, the first ones of the sorted batch,
+//  stopping at the first refused decommit
+static uint32_t
+heap_page_free_decommit_batch(heap_t* heap, uint32_t page_type, page_t** batch, uint32_t count) {
+	for (uint32_t ipage = 1; ipage < count; ++ipage) {
+		// Insertion sort by address, the batch is small
+		page_t* page = batch[ipage];
+		uint32_t islot = ipage;
+		while (islot && ((uintptr_t)batch[islot - 1]->block_start > (uintptr_t)page->block_start)) {
+			batch[islot] = batch[islot - 1];
+			--islot;
+		}
+		batch[islot] = page;
+	}
+	for (uint32_t ifirst = 0; ifirst < count;) {
+		page_t* first = batch[ifirst];
+		size_t page_size = page_get_size(first);
+		uint32_t ilast = ifirst;
+		while (((ilast + 1) < count) && (batch[ilast]->commit_size == page_size) &&
+		       (pointer_offset(batch[ilast]->block_start, page_size) == batch[ilast + 1]->block_start))
+			++ilast;
+		page_t* last = batch[ilast];
+		size_t size = (size_t)pointer_diff(pointer_offset(last->block_start, last->commit_size), first->block_start);
+		if (size && (global_memory_interface->memory_decommit(first->block_start, size) != 0))
+			return ifirst;
+		for (uint32_t ipage = ifirst; ipage <= ilast; ++ipage) {
+			page_set_decommitted(batch[ipage]);
+			heap_page_free_commit_dec(heap, page_type);
+		}
+		ifirst = ilast + 1;
+	}
+	return count;
+}
+
+//! Decommit the committed free pages from the given page of the free list on, up to the first decommitted page, in
+//  batches. The pages stay in place in the list
+static void
+heap_page_free_decommit_from(heap_t* heap, uint32_t page_type, page_t* page) {
+	page_t* batch[PAGE_DECOMMIT_BATCH];
+	while (page && !page->is_decommitted) {
+		uint32_t count = 0;
+		// Decommit can be refused (decommit disabled, page type not larger than the configured page size, or kernel
+		// rejecting decommit of huge page mappings), in which case remaining pages cannot be decommitted either
+		while (page && !page->is_decommitted && (count < PAGE_DECOMMIT_BATCH) && page_can_decommit(page)) {
+			batch[count++] = page;
+			page = page->next;
+		}
+		if (heap_page_free_decommit_batch(heap, page_type, batch, count) < count)
+			return;
+		if (page && !page->is_decommitted && !page_can_decommit(page))
+			return;
+	}
+}
+
 static void
 heap_page_free_decommit(heap_t* heap, uint32_t page_type, uint32_t page_retain_count) {
 	page_t* page = heap->page_free[page_type];
@@ -3824,36 +3893,44 @@ heap_page_free_decommit(heap_t* heap, uint32_t page_type, uint32_t page_retain_c
 		page = page->next;
 		--page_retain_count;
 	}
-	while (page && (page->is_decommitted == 0)) {
-		page_decommit_memory_pages(page);
-		// Decommit can be refused (decommit disabled, page type not larger than the
-		// configured page size, or kernel rejecting decommit of huge page mappings),
-		// in which case remaining pages cannot be decommitted either
-		if (page->is_decommitted == 0)
-			break;
-		heap_page_free_commit_dec(heap, page_type);
-		page = page->next;
-	}
+	heap_page_free_decommit_from(heap, page_type, page);
 }
 
-//! Decommit the most recently freed page at the head of the free list and move it to the tail, behind the
-//  committed pages, so the list keeps its committed pages first. Returns zero if no page was decommitted
-static int
-heap_page_free_decommit_head(heap_t* heap, uint32_t page_type) {
+//! Decommit up to the given number of the most recently freed pages at the head of the free list together and move
+//  them to the tail, behind the committed pages
+static void
+heap_page_free_decommit_head_batch(heap_t* heap, uint32_t page_type, uint32_t count) {
+	page_t* batch[PAGE_DECOMMIT_BATCH];
+	if (count > PAGE_DECOMMIT_BATCH)
+		count = PAGE_DECOMMIT_BATCH;
+	uint32_t taken = 0;
 	page_t* page = heap->page_free[page_type];
-	if (!page || page->is_decommitted)
-		return 0;
-	page_decommit_memory_pages(page);
-	if (!page->is_decommitted)
-		return 0;
-	heap_page_free_commit_dec(heap, page_type);
-	if (page->next) {
-		heap->page_free[page_type] = page->next;
-		heap->page_free_tail[page_type]->next = page;
-		page->next = 0;
-		heap->page_free_tail[page_type] = page;
+	while (page && (taken < count) && !page->is_decommitted && page_can_decommit(page)) {
+		batch[taken++] = page;
+		page = page->next;
 	}
-	return 1;
+	if (!taken)
+		return;
+	page_t* head = page;
+	page_t* tail = page ? heap->page_free_tail[page_type] : 0;
+	uint32_t decommitted = heap_page_free_decommit_batch(heap, page_type, batch, taken);
+	for (uint32_t ipage = 0; ipage < decommitted; ++ipage) {
+		batch[ipage]->next = 0;
+		if (tail)
+			tail->next = batch[ipage];
+		else
+			head = batch[ipage];
+		tail = batch[ipage];
+	}
+	// Pages left committed by a refused decommit stay at the head
+	for (uint32_t ipage = decommitted; ipage < taken; ++ipage) {
+		batch[ipage]->next = head;
+		head = batch[ipage];
+		if (!tail)
+			tail = batch[ipage];
+	}
+	heap->page_free[page_type] = head;
+	heap->page_free_tail[page_type] = tail;
 }
 
 //! Number of processors the process can run on
@@ -3931,11 +4008,17 @@ static NOINLINE void
 heap_page_free_overflow(heap_t* heap, uint32_t page_type) {
 	if (heap->orphaning)
 		return;
-	uint64_t limit = (uint64_t)global_page_free_overflow[page_type] * PAGE_DECOMMIT_LIMIT_FACTOR;
 	uint64_t now = monotonic_time_ms();
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect(now);
 #endif
+	if (UNEXPECTED(heap->decommit_policy != RPMALLOC_DECOMMIT_DEFAULT)) {
+		// Kept committed until a collect or trim, or decommitted down to the retain count at once
+		if (heap->decommit_policy == RPMALLOC_DECOMMIT_IMMEDIATE)
+			heap_page_free_decommit(heap, page_type, global_page_free_retain[page_type]);
+		return;
+	}
+	uint64_t limit = (uint64_t)global_page_free_overflow[page_type] * PAGE_DECOMMIT_LIMIT_FACTOR;
 	uint32_t since = heap->page_free_overflow_ms[page_type];
 	uint32_t delay = heap_page_decommit_delay(heap, now);
 	if (!since) {
@@ -3945,8 +4028,10 @@ heap_page_free_overflow(heap_t* heap, uint32_t page_type) {
 		heap_page_free_window_end(heap, page_type, now);
 		return;
 	}
+	// Decommit a quarter of the limit of the most recently freed pages together, not one page per free, the pages
+	// freed in a burst are mostly contiguous
 	if (heap->page_free_commit_count[page_type] >= limit)
-		heap_page_free_decommit_head(heap, page_type);
+		heap_page_free_decommit_head_batch(heap, page_type, (uint32_t)((limit / 4) ? (limit / 4) : 1));
 }
 
 //! End the decommit windows of other page types than the given one that have run for the decommit delay.
@@ -3976,6 +4061,9 @@ heap_page_free_overflow_other(heap_t* heap, uint32_t page_type) {
 //  from large to small pages decommits one large page per large page worth of small pages
 static NOINLINE void
 heap_page_commit_trim(heap_t* heap, uint32_t page_type) {
+	// A heap keeping its free pages committed does not trade them for the new page
+	if (heap->decommit_policy == RPMALLOC_DECOMMIT_OFF)
+		return;
 	uint32_t needed = global_page_units[page_type];
 	if (heap->page_commit_credit >= needed) {
 		heap->page_commit_credit = (uint16_t)(heap->page_commit_credit - needed);
@@ -3986,16 +4074,20 @@ heap_page_commit_trim(heap_t* heap, uint32_t page_type) {
 	for (int itype = PAGE_LARGE; itype >= PAGE_SMALL; --itype) {
 		if (((uint32_t)itype == page_type) || (global_page_free_overflow[itype] == 0xFFFFFFFFU))
 			continue;
-		while (heap->page_free_commit_count[itype] >= global_page_free_overflow[itype]) {
-			if (!heap_page_free_decommit_head(heap, (uint32_t)itype))
-				break;
-			uint32_t units = global_page_units[itype];
-			if (units >= needed) {
-				heap->page_commit_credit = (uint16_t)(units - needed);
-				return;
-			}
-			needed -= units;
+		uint32_t count = heap->page_free_commit_count[itype];
+		if (count < global_page_free_overflow[itype])
+			continue;
+		// The pages needed, at most down to below the overflow threshold, decommitted together
+		uint32_t units = global_page_units[itype];
+		uint32_t want = (needed + units - 1) / units;
+		uint32_t excess = count - global_page_free_overflow[itype] + 1;
+		heap_page_free_decommit_head_batch(heap, (uint32_t)itype, (want < excess) ? want : excess);
+		uint32_t freed = (count - heap->page_free_commit_count[itype]) * units;
+		if (freed >= needed) {
+			heap->page_commit_credit = (uint16_t)(freed - needed);
+			return;
 		}
+		needed -= freed;
 	}
 }
 
@@ -6502,6 +6594,9 @@ heap_trim(heap_t* heap) {
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
 		heap_collect_size_class(heap, iclass);
 	for (uint32_t itype = 0; itype < 4; ++itype) {
+		// Decommit the pages of spans committing on demand together, contiguous pages with one call, then release
+		// the memory of the pages left committed one by one
+		heap_page_free_decommit(heap, itype, 0);
 		// Keep the committed pages first, a page that fails to decommit stays committed
 		page_t* committed = 0;
 		page_t* committed_tail = 0;
@@ -6545,6 +6640,29 @@ heap_trim(heap_t* heap) {
 	huge_cache_flush();
 #endif
 }
+
+//! Set the decommit policy of the free pages of a heap. Setting the policy it has changes nothing. A running
+//  decommit window ends without decommitting, the default policy starts a new window for the free pages beyond the
+//  retain count, and the immediate policy decommits them right away
+static void
+heap_set_decommit_policy(heap_t* heap, int policy) {
+	if ((policy < RPMALLOC_DECOMMIT_DEFAULT) || (policy > RPMALLOC_DECOMMIT_IMMEDIATE) ||
+	    (policy == (int)heap->decommit_policy))
+		return;
+	heap->decommit_policy = (uint8_t)policy;
+	uint64_t now = monotonic_time_ms();
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		heap->page_free_overflow_ms[itype] = 0;
+		if ((policy == RPMALLOC_DECOMMIT_IMMEDIATE) &&
+		    (heap->page_free_commit_count[itype] > global_page_free_retain[itype]))
+			heap_page_free_decommit(heap, itype, global_page_free_retain[itype]);
+		uint32_t count = heap->page_free_commit_count[itype];
+		heap->page_free_low[itype] = count;
+		if ((policy == RPMALLOC_DECOMMIT_DEFAULT) && (count > global_page_free_retain[itype]))
+			heap->page_free_overflow_ms[itype] = heap_window_ms(now);
+	}
+}
+
 
 //! Collect the memory a heap holds without using it: the blocks other threads freed into its pages, the pages
 //  left without used blocks, and the free pages beyond the retain count of the small page types
@@ -6615,6 +6733,18 @@ rpmalloc_thread_collect_unused(void) {
 	if (heap == global_heap_default)
 		return;
 	heap_collect_unused(heap, monotonic_time_ms());
+}
+
+void
+rpmalloc_thread_set_decommit_policy(int policy) {
+	heap_t* heap = get_thread_heap();
+	if (heap->id == 0) {
+		rpmalloc_thread_initialize();
+		heap = get_thread_heap();
+		if (heap->id == 0)
+			return;
+	}
+	heap_set_decommit_policy(heap, policy);
 }
 
 void
@@ -7021,6 +7151,15 @@ void
 rpmalloc_heap_free_all(rpmalloc_heap_t* heap) {
 	HEAP_USE_ENTER(heap);
 	heap_free_all(heap);
+	HEAP_USE_LEAVE(heap);
+}
+
+void
+rpmalloc_heap_set_decommit_policy(rpmalloc_heap_t* heap, int policy) {
+	if (!heap || !heap->id)
+		return;
+	HEAP_USE_ENTER(heap);
+	heap_set_decommit_policy(heap, policy);
 	HEAP_USE_LEAVE(heap);
 }
 
