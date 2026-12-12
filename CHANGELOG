@@ -131,6 +131,11 @@ the heap lists are in cache lines of their own, which shortens a burst of thread
 The cross-thread free and allocation slow path functions are aligned to cache lines, which removes
 speed swings of up to 15% caused by code placement.
 
+rpmalloc_initialize_config returns RPMALLOC_ALREADY_INITIALIZED when the allocator was already
+initialized and the memory interface and configuration passed were not applied. The configuration is
+copied only by the thread that initializes the allocator, a call racing an initialization on another
+thread no longer writes the configuration it is reading.
+
 
 2.0.1
 

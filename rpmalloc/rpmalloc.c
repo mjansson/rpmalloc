@@ -5406,33 +5406,34 @@ os_parse_decimal(const char* text) {
 }
 #endif
 
+static int
+rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config);
+
 extern int
 rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config) {
-	if (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) == RPMALLOC_INIT_DONE) {
-		rpmalloc_thread_initialize();
-		if (config)
-			*config = global_config;
-		return 0;
-	}
-
-	if (config)
-		global_config = *config;
-
-	int result = rpmalloc_initialize(memory_interface);
-
+	int result = rpmalloc_initialize_with(memory_interface, config);
 	if (config)
 		*config = global_config;
-
 	return result;
 }
 
 extern int
 rpmalloc_initialize(rpmalloc_interface_t* memory_interface) {
+	int result = rpmalloc_initialize_with(memory_interface, 0);
+	return (result == RPMALLOC_ALREADY_INITIALIZED) ? 0 : result;
+}
+
+//! Initialize the allocator with the given configuration, or the current one if null. Returns
+//  RPMALLOC_ALREADY_INITIALIZED without applying the memory interface and configuration if the allocator is already
+//  initialized, also by another thread initializing it concurrently. The configuration is copied only by the thread
+//  initializing the allocator, once no other thread can be initializing it
+static int
+rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config) {
 	for (;;) {
 		int state = atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire);
 		if (state == RPMALLOC_INIT_DONE) {
 			rpmalloc_thread_initialize();
-			return 0;
+			return RPMALLOC_ALREADY_INITIALIZED;
 		}
 		if (state == RPMALLOC_INIT_RUNNING) {
 			while (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) ==
@@ -5446,6 +5447,9 @@ rpmalloc_initialize(rpmalloc_interface_t* memory_interface) {
 		                                            memory_order_acquire))
 			break;
 	}
+
+	if (config)
+		global_config = *config;
 
 	// Remember whether the caller explicitly requested huge pages, the detection below
 	// overwrites global_config.enable_huge_pages with what is actually available.
