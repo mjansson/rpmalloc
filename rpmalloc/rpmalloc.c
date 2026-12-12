@@ -5020,22 +5020,25 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 			// Huge block
 			span_t* span = block_get_span(block);
 			void* block_start = pointer_offset(span, HUGE_HEADER_SIZE);
+			// The capacity of the block from its start, a block realigned within its mapping fits from the start too
+			size_t capacity = ((size_t)span->page_size * (size_t)span->page_request) - HUGE_HEADER_SIZE;
 			if (!old_size)
-				old_size = ((size_t)span->page_size * (size_t)span->page_request) - (size_t)pointer_diff(block, span);
-			if ((size < old_size) && (size > LARGE_BLOCK_SIZE_LIMIT)) {
-				if (size >= (old_size / 2)) {
-					// Still fits in block, still huge and saves less than half the memory,
-					// never mind trying to save memory, but preserve data if alignment changed
-					if ((block_start != block) && !(flags & RPMALLOC_NO_PRESERVE))
-						memmove(block_start, block, old_size);
-					return block_start;
-				}
+				old_size = capacity - (size_t)pointer_diff(block, block_start);
+			if ((size <= capacity) && (size > LARGE_BLOCK_SIZE_LIMIT)) {
+				int keep = (size >= (capacity / 2));
 				// Saves at least half the memory and stays huge, shrink in place instead of moving the block,
 				// unless it is an aligned block within its mapping
-				if (block == block_start) {
+				if (!keep && (block == block_start)) {
 					void* shrunk_block = span_huge_shrink(span, size);
 					if (shrunk_block)
 						return shrunk_block;
+				}
+				// Still fits in block, still huge and saves less than half the memory, never mind trying to save
+				// memory, but preserve data if alignment changed
+				if (keep) {
+					if ((block_start != block) && !(flags & RPMALLOC_NO_PRESERVE))
+						memmove(block_start, block, old_size);
+					return block_start;
 				}
 			}
 		}
@@ -5081,12 +5084,30 @@ heap_reallocate_block_aligned(heap_t* heap, void* block, size_t alignment, size_
 	if (alignment <= SMALL_GRANULARITY)
 		return heap_reallocate_block(heap, block, size, old_size, flags);
 
+#if ENABLE_VALIDATE_ARGS
+	if (alignment & (alignment - 1)) {
+		errno = EINVAL;
+		return 0;
+	}
+#endif
+	// Same limit as aligned allocation
+	if (alignment >= RPMALLOC_MAX_ALIGNMENT) {
+		errno = EINVAL;
+		return 0;
+	}
+	// A block that fits and is aligned is kept as is, with grow-or-fail or unless shrinking saves half its size
 	int no_alloc = !!(flags & RPMALLOC_GROW_OR_FAIL);
 	size_t usable_size = (block ? block_usable_size(block) : 0);
 	if (block && (usable_size >= size) && !((uintptr_t)block & (alignment - 1))) {
 		if (no_alloc || (size >= (usable_size / 2)))
 			return block;
 	}
+	// A huge block starts at the huge block header size offset from its span, which is aligned to at least
+	// that size. Every block the unaligned reallocation can return for a size above the large block limit is a
+	// huge block start, the block kept, shrunk or grown in place, remapped or newly allocated, so it takes the
+	// in place huge block paths
+	if ((size > LARGE_BLOCK_SIZE_LIMIT) && (alignment <= HUGE_HEADER_SIZE))
+		return heap_reallocate_block(heap, block, size, old_size, flags);
 	// Aligned alloc marks span as having aligned blocks
 	void* old_block = block;
 	block = (!no_alloc ? heap_allocate_block_aligned(heap, alignment, size, 0) : 0);
@@ -5247,7 +5268,7 @@ rprealloc(void* ptr, size_t size) {
 extern RPMALLOC_ALLOCATOR void*
 rpaligned_realloc(void* ptr, size_t alignment, size_t size, size_t oldsize, unsigned int flags) {
 #if ENABLE_VALIDATE_ARGS
-	if ((size + alignment < size) || (alignment > SMALL_PAGE_SIZE)) {
+	if (size + alignment < size) {
 		errno = EINVAL;
 		return 0;
 	}
@@ -6576,7 +6597,7 @@ rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned in
 RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment, size_t size, unsigned int flags) {
 #if ENABLE_VALIDATE_ARGS
-	if ((size + alignment < size) || (alignment > SMALL_PAGE_SIZE)) {
+	if (size + alignment < size) {
 		errno = EINVAL;
 		return 0;
 	}
