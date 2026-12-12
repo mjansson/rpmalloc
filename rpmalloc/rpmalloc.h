@@ -219,7 +219,8 @@ typedef struct rpmalloc_config_t {
 #endif
 } rpmalloc_config_t;
 
-//! Initialize allocator
+//! Initialize allocator. Returns 0 once the allocator is initialized. The heap of the calling thread is created on
+//  demand: if its memory cannot be mapped, the allocations of the thread return null, each retrying to get a heap
 RPMALLOC_EXPORT int
 rpmalloc_initialize(rpmalloc_interface_t* memory_interface);
 
@@ -372,8 +373,9 @@ rpmalloc_linker_reference(void);
 typedef struct heap_t rpmalloc_heap_t;
 
 //! Acquire a new heap. Will reuse existing released heaps or allocate memory for a new heap
-//  if none available. Heap API is implemented with the strict assumption that only one single
-//  thread will call heap functions for a given heap at any given time, no functions are thread safe.
+//  if none available. Returns null if the memory for a new heap cannot be mapped. Heap API is implemented with the
+//  strict assumption that only one single thread will call heap functions for a given heap at any given time, no
+//  functions are thread safe.
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire(void);
 

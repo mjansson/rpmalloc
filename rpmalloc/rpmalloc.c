@@ -1300,10 +1300,13 @@ set_thread_heap(heap_t* heap) {
 #endif
 }
 
+//! Give the calling thread a heap. When the heap block cannot be mapped the thread keeps the fallback heap, and its
+//  allocation that needed the heap returns null
 static heap_t*
 get_thread_heap_allocate(void) {
 	heap_t* heap = heap_allocate(0);
-	set_thread_heap(heap);
+	if (heap)
+		set_thread_heap(heap);
 	return heap;
 }
 
@@ -4141,6 +4144,18 @@ heap_page_commit_check(heap_t* heap, uint32_t page_type) {
 		heap_page_free_overflow_other(heap, page_type);
 }
 
+
+//! Thread has not yet initialized, or left its heap idle, assign heap and try again. Without a heap, when its heap
+//  block could not be mapped, the thread still has the fallback heap and the allocation fails. Kept out of line so
+//  the page path does not keep registers for it
+static NOINLINE page_t*
+heap_get_page_thread_init(uint32_t size_class) {
+	rpmalloc_initialize(0);
+	heap_t* heap = get_thread_heap();
+	if (UNEXPECTED(heap->id == 0))
+		return 0;
+	return heap_get_page(heap, size_class);
+}
 //! Collect the blocks other threads freed into full pages of the heap, of every page type. The pages become
 //  available again, or free once all their blocks are freed. Must not be called from the free path: the
 //  local frees here can free pages and run the decommit of free pages
@@ -4227,11 +4242,8 @@ heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 	}
 	rpmalloc_assert(heap->page_free_commit_count[page_type] == 0, "Free committed page count out of sync");
 
-	if (heap->id == 0) {
-		// Thread has not yet initialized, or left its heap idle, assign heap and try again
-		rpmalloc_initialize(0);
-		return heap_get_page(get_thread_heap(), size_class);
-	}
+	if (heap->id == 0)
+		return heap_get_page_thread_init(size_class);
 	++heap->activity;
 
 	// A thread heap takes an empty orphan page of the page type before a new page from its spans
@@ -4371,9 +4383,11 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 	if (global_thread.chain_count != 0)
 		thread_free_chain_flush(&global_thread);
 	if (heap->id == 0) {
-		// Thread has not yet initialized, assign heap and try again
+		// Thread has not yet initialized, assign heap and try again, or fail if the heap block could not be mapped
 		rpmalloc_initialize(0);
 		heap = get_thread_heap();
+		if (UNEXPECTED(heap->id == 0))
+			return 0;
 	}
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE);
 	size_t commit_size = alloc_size;
@@ -6129,8 +6143,10 @@ rpmalloc_heap_acquire(void) {
 	// which would (wrongly) be released when heap is cleared with rpmalloc_heap_free_all().
 	// heap_allocate(1) returns either a never-used heap carved from a shared block (whether that
 	// block was mapped for an ordinary heap or a prior first-class heap) or a freshly mapped one.
+	// Returns null when the heap block cannot be mapped, as an allocation does when its memory cannot be mapped
 	heap_t* heap = heap_allocate(1);
-	rpmalloc_assume(heap != 0);
+	if (UNEXPECTED(heap == 0))
+		return 0;
 	heap->owner_thread = 0;
 	heap->first_class = 1;
 	return heap;
