@@ -5562,6 +5562,58 @@ test_orphan_pass_first_class(void) {
 	return 0;
 }
 
+#if RPMALLOC_TEST_YIELD_POINTS
+static atomic_uint orphan_burst_ready;
+static atomic_uint orphan_burst_go;
+
+static void
+orphan_burst_thread(void* argp) {
+	(void)sizeof(argp);
+	void* block = rpmalloc(64);
+	atomic_fetch_add(&orphan_burst_ready, 1);
+	while (!atomic_load(&orphan_burst_go))
+		thread_yield();
+	rpfree(block);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+#endif
+
+static int
+test_orphan_pass_burst(void) {
+#if RPMALLOC_TEST_YIELD_POINTS
+	// A burst of thread exits releases heaps all within the orphan delay. The orphan pass of each release must stop at
+	// the first heap released within the delay instead of walking every queued heap, which made a burst take time
+	// quadratic in the number of exiting threads under the heap lock
+	rpmalloc_initialize(0);
+	orphan_delay_begin(100000);
+	enum { THREADS = 64 };
+	uintptr_t thread[THREADS];
+	thread_arg targ;
+	targ.fn = orphan_burst_thread;
+	targ.arg = 0;
+	atomic_store(&orphan_burst_ready, 0);
+	atomic_store(&orphan_burst_go, 0);
+	for (unsigned int ithread = 0; ithread < THREADS; ++ithread)
+		thread[ithread] = thread_run(&targ);
+	while (atomic_load(&orphan_burst_ready) < THREADS)
+		thread_yield();
+	unsigned int walked_before = atomic_load(&rpmalloc_test_orphan_pass_walked);
+	atomic_store(&orphan_burst_go, 1);
+	for (unsigned int ithread = 0; ithread < THREADS; ++ithread)
+		thread_join(thread[ithread]);
+	unsigned int walked = atomic_load(&rpmalloc_test_orphan_pass_walked) - walked_before;
+	orphan_delay_end();
+	if (walked > (THREADS * 2)) {
+		printf("Orphan passes of %u thread exits walked %u released heaps\n", (unsigned int)THREADS, walked);
+		return test_fail("Orphan pass walked the heaps released within the orphan delay");
+	}
+	rpmalloc_finalize();
+#endif
+	printf("Orphan pass burst tests passed\n");
+	return 0;
+}
+
 #if !RPMALLOC_TEST_OVERRIDE
 enum { ORPHAN_PAGES = 40, ORPHAN_BLOCKS_PER_PAGE = 18, ORPHAN_BLOCKS = ORPHAN_PAGES * ORPHAN_BLOCKS_PER_PAGE };
 static void* orphan_block[ORPHAN_BLOCKS];
@@ -5698,6 +5750,81 @@ test_orphan_pages(void) {
 
 	rpmalloc_finalize();
 	printf("Orphan page tests passed\n");
+	return 0;
+}
+
+static int orphan_refill_own_first;
+
+static void
+orphan_refill_thread(void* arg) {
+	(void)sizeof(arg);
+	static void* block[ORPHAN_BLOCKS];
+	// Free pages of the small page type through blocks of another size class, so the heap has free pages of its
+	// own when it first needs a page for the size class of the orphan pages
+	enum { FILL_BLOCKS = 3 * 32 };
+	static void* fill[FILL_BLOCKS];
+	for (unsigned int i = 0; i < FILL_BLOCKS; ++i) {
+		fill[i] = rpmalloc(2000);
+		if (!fill[i])
+			thread_exit(1);
+	}
+	for (unsigned int i = 0; i < FILL_BLOCKS; ++i)
+		rpfree(fill[i]);
+	for (unsigned int i = 0; i < ORPHAN_BLOCKS; ++i) {
+		block[i] = rpmalloc(3500);
+		if (!block[i])
+			thread_exit(1);
+		uintptr_t page = (uintptr_t)block[i] & ~(uintptr_t)(64 * 1024 - 1);
+		int in_orphan = 0;
+		for (unsigned int iorphan = 1; iorphan < ORPHAN_BLOCKS; iorphan += 2)
+			in_orphan |= (((uintptr_t)orphan_block[iorphan] & ~(uintptr_t)(64 * 1024 - 1)) == page);
+		if (!i)
+			orphan_refill_own_first = !in_orphan;
+		orphan_reused |= in_orphan;
+	}
+	for (unsigned int i = 0; i < ORPHAN_BLOCKS; ++i)
+		rpfree(block[i]);
+	thread_exit(0);
+}
+
+static int
+test_orphan_refill_order(void) {
+	// A heap needing a page takes its own free page before a partly used orphan page, which takes the orphan lock
+	// and pulls in page structures other threads wrote. It takes the orphan pages once it has no free page
+	test_initialize_unmapped();
+	unsigned int orphan_wait = orphan_delay_begin(20);
+	orphan_reused = 0;
+	orphan_refill_own_first = 0;
+	atomic_store(&orphan_hold, 1);
+	thread_arg hold_arg;
+	hold_arg.fn = orphan_hold_thread;
+	hold_arg.arg = 0;
+	uintptr_t hold = thread_run(&hold_arg);
+	thread_arg targ;
+	targ.fn = orphan_alloc_thread;
+	targ.arg = 0;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Allocation thread failed");
+	atomic_store(&orphan_hold, 0);
+	if (thread_join(hold) != 0)
+		return test_fail("Hold thread failed");
+	thread_sleep(orphan_wait);
+	targ.fn = orphan_release_thread;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Release thread failed");
+	targ.fn = orphan_refill_thread;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Refill thread failed");
+	for (unsigned int i = 1; i < ORPHAN_BLOCKS; i += 2)
+		rpfree(orphan_block[i]);
+	orphan_delay_end();
+	if (!orphan_reused)
+		return test_fail("Partly used pages of a released heap not reused by another thread");
+	if (!orphan_refill_own_first)
+		return test_fail("Heap took an orphan page before its own free page");
+
+	rpmalloc_finalize();
+	printf("Orphan refill order tests passed\n");
 	return 0;
 }
 
@@ -6119,6 +6246,8 @@ test_run(int argc, char** argv) {
 #if !RPMALLOC_TEST_OVERRIDE
 	if (test_orphan_pages())
 		return -1;
+	if (test_orphan_refill_order())
+		return -1;
 	if (test_orphan_free_pages())
 		return -1;
 #if RPMALLOC_TEST_YIELD_POINTS
@@ -6209,6 +6338,8 @@ test_run(int argc, char** argv) {
 	if (test_huge_remap_fail())
 		return -1;
 	if (test_orphan_pass_first_class())
+		return -1;
+	if (test_orphan_pass_burst())
 		return -1;
 	if (test_huge_cache())
 		return -1;
