@@ -159,6 +159,10 @@ Builds with ENABLE_ASSERTS assert when a first class heap is used by two threads
 function and each free into the pages of a first class heap mark the heap as used by the calling
 thread for their duration. Builds without asserts are unchanged.
 
+Added rpmalloc_heap_reset to free every block of a first class heap while keeping the memory of its
+pages mapped and committed, so a heap used as a scratch heap allocates its next working set without
+mapping memory or page faults. Huge blocks of the heap are freed to the huge block cache.
+
 
 2.0.1
 
