@@ -3611,6 +3611,148 @@ test_huge_remap_fail(void) {
 	return 0;
 }
 
+#if defined(__linux__)
+static long
+test_minor_faults(void) {
+	struct rusage usage;
+	getrusage(RUSAGE_SELF, &usage);
+	return usage.ru_minflt;
+}
+
+static void
+test_fill_pages(unsigned char* block, size_t size, unsigned char seed) {
+	for (size_t ofs = 0; ofs < size; ofs += 4096)
+		block[ofs] = (unsigned char)((ofs >> 12) + seed);
+}
+
+static int
+test_check_pages(const unsigned char* block, size_t size, unsigned char seed) {
+	for (size_t ofs = 0; ofs < size; ofs += 4096) {
+		if (block[ofs] != (unsigned char)((ofs >> 12) + seed))
+			return 0;
+	}
+	return 1;
+}
+#endif
+
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS
+static unsigned char* huge_grow_thread_block;
+static rpmalloc_heap_t* huge_grow_thread_owner;
+
+static void
+huge_grow_thread(void* arg) {
+	(void)sizeof(arg);
+	// The first call of the thread, which has no heap of its own yet, grows a block of another thread by its size
+	// while a fitting cached mapping is free. It skips the cache and grows the block with a remap, or allocates it on
+	// the regular path, which gives the thread a heap
+	const size_t mib = 1024 * 1024;
+	unsigned char* grown = rprealloc(huge_grow_thread_block, 420 * mib);
+	if (!grown || !test_check_pages(grown, 200 * mib, 5))
+		thread_exit(1);
+	test_fill_pages(grown + 200 * mib, 220 * mib, 6);
+	// The block grows in place, keeping its heap, or is allocated by the heap the thread was given, never by the
+	// fallback heap of a thread without a heap
+	void* small = rpmalloc(16);
+	rpmalloc_heap_t* owner = rpmalloc_get_heap_for_ptr(grown);
+	int owned = small && ((owner == huge_grow_thread_owner) || (owner == rpmalloc_get_heap_for_ptr(small)));
+	rpfree(small);
+	huge_grow_thread_block = grown;
+	if (!owned)
+		thread_exit(2);
+	thread_exit(0);
+}
+#endif
+
+static int
+test_huge_grow(void) {
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS
+	// A huge block of a first class heap that cannot grow in place within its mapping grows with mremap like a block
+	// of a thread heap, staying in the huge span list the heap frees. A block of any heap grows into a cached mapping
+	// that fits, already committed, before mapping a new one
+	const size_t mib = 1024 * 1024;
+	rpmalloc_config_t config = {0};
+	if (rpmalloc_initialize_config(0, &config) != 0) {
+		printf("Huge grow test skipped\n");
+		return 0;
+	}
+	if (config.enable_huge_pages) {
+		rpmalloc_finalize();
+		printf("Huge grow test skipped\n");
+		return 0;
+	}
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	unsigned char* other = rpmalloc_heap_alloc(heap, 8 * mib);
+	unsigned char* block = rpmalloc_heap_alloc(heap, 250 * mib);
+	unsigned char* last = rpmalloc_heap_alloc(heap, 8 * mib);
+	if (!other || !block || !last)
+		return test_fail("Huge allocation failed");
+	test_fill_pages(block, 250 * mib, 1);
+	// Beyond the span size reserved for the block, the block cannot grow in place
+	long faults = test_minor_faults();
+	unsigned char* grown = rpmalloc_heap_realloc(heap, block, 300 * mib, 0);
+	faults = test_minor_faults() - faults;
+	if (!grown)
+		return test_fail("Huge reallocation failed");
+	if (!test_check_pages(grown, 250 * mib, 1))
+		return test_fail("Data not preserved by huge block growth");
+	// Copying faults in every page of the new mapping, a remap none of the moved pages
+	if (faults > 4096)
+		return test_fail("First class heap huge block not grown with mremap");
+	test_fill_pages(grown + 250 * mib, 50 * mib, 2);
+	// The heap frees the grown block, the list links of the moved span and its neighbors are fixed up
+	rpmalloc_heap_free(heap, other);
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+
+	// A freed, cached mapping that fits the grown size is used instead of a remap. The block grows by its size, so
+	// the cache is preferred with transparent huge pages too
+	unsigned char* cached = rpmalloc(500 * mib);
+	block = rpmalloc(200 * mib);
+	if (!cached || !block)
+		return test_fail("Huge allocation failed");
+	test_fill_pages(cached, 500 * mib, 3);
+	test_fill_pages(block, 200 * mib, 4);
+	rpfree(cached);
+	faults = test_minor_faults();
+	grown = rprealloc(block, 420 * mib);
+	faults = test_minor_faults() - faults;
+	if (!grown)
+		return test_fail("Huge reallocation failed");
+	if (!test_check_pages(grown, 200 * mib, 4))
+		return test_fail("Data not preserved by huge block growth into cached mapping");
+	if (grown != cached)
+		return test_fail("Huge block not grown into a fitting cached mapping");
+	if (faults > 4096)
+		return test_fail("Huge block growth into a cached mapping faulted in pages");
+	rpfree(grown);
+
+	// A thread without a heap of its own does not grow a block into a cached mapping on the fallback heap
+	cached = rpmalloc(500 * mib);
+	block = rpmalloc(200 * mib);
+	if (!cached || !block)
+		return test_fail("Huge allocation failed");
+	test_fill_pages(cached, 500 * mib, 3);
+	test_fill_pages(block, 200 * mib, 5);
+	rpfree(cached);
+	huge_grow_thread_block = block;
+	huge_grow_thread_owner = rpmalloc_get_heap_for_ptr(block);
+	thread_arg targ;
+	targ.fn = huge_grow_thread;
+	targ.arg = 0;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Huge block growth from a thread without a heap failed");
+	grown = huge_grow_thread_block;
+	if (!test_check_pages(grown, 200 * mib, 5) || !test_check_pages(grown + 200 * mib, 220 * mib, 6))
+		return test_fail("Data not preserved by huge block growth from a thread without a heap");
+	rpfree(grown);
+	rpmalloc_finalize();
+	printf("Huge grow tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_custom_decommit_zero(void) {
 #if !defined(_WIN32)
@@ -6630,6 +6772,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_map_fail())
 		return -1;
 	if (test_huge_remap_fail())
+		return -1;
+	if (test_huge_grow())
 		return -1;
 	if (test_orphan_pass_first_class())
 		return -1;
