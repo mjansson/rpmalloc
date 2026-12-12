@@ -87,6 +87,15 @@ extern "C" {
 //  a new block).
 #define RPMALLOC_GROW_OR_FAIL 2
 
+//! Decommit policies of the free pages of a heap, see rpmalloc_heap_set_decommit_policy. Default: free pages beyond a
+//  few kept for reuse are decommitted once unused through the decommit delay, or right away beyond a hard limit
+#define RPMALLOC_DECOMMIT_DEFAULT 0
+//! Free pages are kept committed, until a collect or trim call
+#define RPMALLOC_DECOMMIT_OFF 1
+//! Free pages beyond the few kept for reuse are decommitted as they are freed, with one decommit call per
+//! freed page. Lowest memory use, highest system call cost for heaps with frequent page churn
+#define RPMALLOC_DECOMMIT_IMMEDIATE 2
+
 typedef struct rpmalloc_global_statistics_t {
 	//! Current amount of virtual memory mapped, all of which might not have been committed (only if
 	//! ENABLE_STATISTICS=1)
@@ -274,6 +283,12 @@ rpmalloc_thread_collect_unused(void);
 //  after a temporary peak, its next allocations fault the pages in again
 RPMALLOC_EXPORT void
 rpmalloc_thread_trim(void);
+
+//! Set the decommit policy of the free pages of the calling thread heap, RPMALLOC_DECOMMIT_DEFAULT, _OFF or
+//  _IMMEDIATE. A latency sensitive thread can keep its free pages committed while other threads give theirs back.
+//  The policy applies to the heap until the thread is finalized, it has no effect when decommit is disabled
+RPMALLOC_EXPORT void
+rpmalloc_thread_set_decommit_policy(int policy);
 
 //! Leave the calling thread heap idle while the thread waits for work, as a worker of a thread pool does when it
 //  finds no work, so rpmalloc_reap_idle_heaps called by another thread can collect the memory the heap holds without
@@ -471,6 +486,11 @@ rpmalloc_heap_reset(rpmalloc_heap_t* heap);
 //  rpmalloc_thread_trim does for the calling thread heap
 RPMALLOC_EXPORT void
 rpmalloc_heap_trim(rpmalloc_heap_t* heap);
+
+//! Set the decommit policy of the free pages of the heap, as rpmalloc_thread_set_decommit_policy does for the
+//  calling thread heap. The policy applies to the heap until it is released
+RPMALLOC_EXPORT void
+rpmalloc_heap_set_decommit_policy(rpmalloc_heap_t* heap, int policy);
 
 struct rpmalloc_heap_statistics_t {
 	// Number of bytes allocated

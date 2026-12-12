@@ -168,6 +168,13 @@ and of the cached huge block mappings at a moment the program chooses, whatever 
 configuration. With disable_decommit set the pages stay committed and only their physical memory is
 released.
 
+Free pages are decommitted in batches sorted by address, one call per run of contiguous pages, in
+collects, trims, at the end of a decommit window and at the hard limit, which decommits a quarter of
+its pages together instead of one page per free. Added rpmalloc_heap_set_decommit_policy and
+rpmalloc_thread_set_decommit_policy to keep the free pages of a heap committed
+(RPMALLOC_DECOMMIT_OFF) or decommit them as they are freed (RPMALLOC_DECOMMIT_IMMEDIATE) instead of
+the default delayed decommit.
+
 
 2.0.1
 
