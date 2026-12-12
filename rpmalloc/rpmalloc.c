@@ -905,6 +905,11 @@ struct heap_t {
 			//  lock, the pages it frees are then not decommitted, the pass hands them on and decommits them after
 			//  the lock
 			uint32_t orphaning;
+#if ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS
+			//! Thread using a first class heap in a heap function or a free into its pages, zero if none, see
+			//  heap_use_enter. Asserts builds only
+			atomic_uint debug_user;
+#endif
 		};
 		//! Padding to the end of the remotely accessed line
 		char remote_line[HEAP_ALIGNMENT];
@@ -1415,6 +1420,45 @@ get_thread_id(void) {
 	return tid;
 #endif
 }
+
+#if ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS
+//! A first class heap must be used by one thread at a time. Asserts builds mark a first class heap as used by the
+//  calling thread for the duration of each heap function and each free into its pages, and assert when another
+//  thread holds the mark. Only overlapping use is caught, not use from two threads taking turns. A heap that is
+//  the heap of a thread has an owner thread and is checked by the page owner asserts instead. Returns non-zero if
+//  the mark was taken, zero if the heap is not a first class heap or the calling thread already holds the mark
+static int
+heap_use_enter(heap_t* heap) {
+	if (!heap || heap->owner_thread || !heap->id)
+		return 0;
+	uint64_t thread_id = (uint64_t)get_thread_id();
+	unsigned int self = (unsigned int)(thread_id ^ (thread_id >> 32)) | 1U;
+	unsigned int user = 0;
+	if (atomic_compare_exchange_strong_explicit(&heap->debug_user, &user, self, memory_order_acquire,
+	                                            memory_order_relaxed))
+		return 1;
+	rpmalloc_assert(user == self, "First class heap used by two threads at once");
+	return 0;
+}
+
+static void
+heap_use_leave(heap_t* heap, int taken) {
+	if (taken)
+		atomic_store_explicit(&heap->debug_user, 0, memory_order_release);
+}
+
+#define HEAP_USE_ENTER(heap) int heap_use_taken = heap_use_enter(heap)
+#define HEAP_USE_LEAVE(heap) heap_use_leave(heap, heap_use_taken)
+#define SPAN_DEALLOCATE_BLOCK span_deallocate_block_unchecked
+#else
+#define HEAP_USE_ENTER(heap) \
+	do {                     \
+	} while (0)
+#define HEAP_USE_LEAVE(heap) \
+	do {                     \
+	} while (0)
+#define SPAN_DEALLOCATE_BLOCK span_deallocate_block
+#endif
 
 //! Set the current thread heap
 static void
@@ -3284,7 +3328,7 @@ span_deallocate_aligned_block(page_t* page, void* block) {
 }
 
 static NOINLINE ENTRY_ALIGNED void
-span_deallocate_block(page_t* page, void* block) {
+SPAN_DEALLOCATE_BLOCK(page_t* page, void* block) {
 	if (UNEXPECTED(page->page_type == PAGE_HUGE)) {
 		span_deallocate_huge(page_get_span(page));
 		return;
@@ -3334,6 +3378,20 @@ span_deallocate_block(page_t* page, void* block) {
 		page_put_thread_free_block(page, block);
 	}
 }
+
+#if ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS
+//! Free into the pages of a heap, marking a first class heap as used, see heap_use_enter. A huge block no longer
+//  tracked by its heap can be freed by any thread
+static NOINLINE void
+span_deallocate_block(page_t* page, void* block) {
+	heap_t* heap = page->heap;
+	int taken = 0;
+	if ((page->page_type != PAGE_HUGE) || page->is_tracked)
+		taken = heap_use_enter(heap);
+	span_deallocate_block_unchecked(page, block);
+	heap_use_leave(heap, taken);
+}
+#endif
 
 ////////////
 ///
@@ -4264,6 +4322,8 @@ heap_release_trim(heap_t* heap) {
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect(now);
 #endif
+	// The heap is still used by the releasing thread until it is queued, where another thread can take it
+	HEAP_USE_ENTER(heap);
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
 	// A first class heap without live blocks is handed to the next first class request, as one holding no span
@@ -4277,6 +4337,7 @@ heap_release_trim(heap_t* heap) {
 		heap_release_free_pages(heap);
 	else
 		heap->release_trim = 1;
+	HEAP_USE_LEAVE(heap);
 	heap_release(heap, now, empty);
 }
 
@@ -4999,12 +5060,14 @@ span_huge_remap(span_t* span, size_t size) {
 	if (page->is_tracked) {
 		// Relink the moved span in the huge span list of its first class heap, the list is only changed by the
 		// heap owner like the block itself
+		HEAP_USE_ENTER(span->heap);
 		if (page->prev)
 			page_get_span(page->prev)->next = span;
 		else
 			span->heap->span_huge = span;
 		if (span->next)
 			span_get_huge_page(span->next)->prev = page;
+		HEAP_USE_LEAVE(span->heap);
 	}
 #if ENABLE_DECOMMIT
 	if (os_commit_on_demand())
@@ -6574,7 +6637,9 @@ heap_untrack_huge_spans(heap_t* heap, int release) {
 void
 rpmalloc_heap_release(rpmalloc_heap_t* heap) {
 	if (heap) {
+		HEAP_USE_ENTER(heap);
 		heap_untrack_huge_spans(heap, 1);
+		HEAP_USE_LEAVE(heap);
 		heap_release_trim(heap);
 	}
 }
@@ -6587,7 +6652,10 @@ rpmalloc_heap_alloc(rpmalloc_heap_t* heap, size_t size) {
 		return 0;
 	}
 #endif
-	return heap_allocate_block(heap, size, 0);
+	HEAP_USE_ENTER(heap);
+	void* block = heap_allocate_block(heap, size, 0);
+	HEAP_USE_LEAVE(heap);
+	return block;
 }
 
 RPMALLOC_ALLOCATOR void*
@@ -6598,7 +6666,10 @@ rpmalloc_heap_aligned_alloc(rpmalloc_heap_t* heap, size_t alignment, size_t size
 		return 0;
 	}
 #endif
-	return heap_allocate_block_aligned(heap, alignment, size, 0);
+	HEAP_USE_ENTER(heap);
+	void* block = heap_allocate_block_aligned(heap, alignment, size, 0);
+	HEAP_USE_LEAVE(heap);
+	return block;
 }
 
 RPMALLOC_ALLOCATOR void*
@@ -6609,7 +6680,10 @@ rpmalloc_heap_aligned_zalloc(rpmalloc_heap_t* heap, size_t alignment, size_t siz
 		return 0;
 	}
 #endif
-	return heap_allocate_block_aligned(heap, alignment, size, 1);
+	HEAP_USE_ENTER(heap);
+	void* block = heap_allocate_block_aligned(heap, alignment, size, 1);
+	HEAP_USE_LEAVE(heap);
+	return block;
 }
 
 RPMALLOC_ALLOCATOR void*
@@ -6625,7 +6699,10 @@ rpmalloc_heap_calloc(rpmalloc_heap_t* heap, size_t num, size_t size) {
 		return 0;
 	}
 #endif
-	return heap_allocate_block(heap, total, total);
+	HEAP_USE_ENTER(heap);
+	void* block = heap_allocate_block(heap, total, total);
+	HEAP_USE_LEAVE(heap);
+	return block;
 }
 
 extern inline RPMALLOC_ALLOCATOR void*
@@ -6641,7 +6718,10 @@ rpmalloc_heap_aligned_calloc(rpmalloc_heap_t* heap, size_t alignment, size_t num
 		return 0;
 	}
 #endif
-	return heap_allocate_block_aligned(heap, alignment, total, 1);
+	HEAP_USE_ENTER(heap);
+	void* block = heap_allocate_block_aligned(heap, alignment, total, 1);
+	HEAP_USE_LEAVE(heap);
+	return block;
 }
 
 RPMALLOC_ALLOCATOR void*
@@ -6652,7 +6732,10 @@ rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned in
 		return ptr;
 	}
 #endif
-	return heap_reallocate_block(heap, ptr, size, 0, flags);
+	HEAP_USE_ENTER(heap);
+	void* block = heap_reallocate_block(heap, ptr, size, 0, flags);
+	HEAP_USE_LEAVE(heap);
+	return block;
 }
 
 RPMALLOC_ALLOCATOR void*
@@ -6663,7 +6746,10 @@ rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment
 		return 0;
 	}
 #endif
-	return heap_reallocate_block_aligned(heap, ptr, alignment, size, 0, flags);
+	HEAP_USE_ENTER(heap);
+	void* block = heap_reallocate_block_aligned(heap, ptr, alignment, size, 0, flags);
+	HEAP_USE_LEAVE(heap);
+	return block;
 }
 
 void
@@ -6672,13 +6758,17 @@ rpmalloc_heap_free(rpmalloc_heap_t* heap, void* ptr) {
 		return;
 	// A first class heap without an owner thread is owned by the caller. A heap that is the current heap of
 	// a thread is owned by that thread only, so it and a null heap compare against the calling thread heap
+	HEAP_USE_ENTER(heap);
 	block_deallocate_heap(ptr, (heap && !heap->owner_thread) ? heap : 0);
+	HEAP_USE_LEAVE(heap);
 }
 
 //! Free all memory allocated by the heap
 void
 rpmalloc_heap_free_all(rpmalloc_heap_t* heap) {
+	HEAP_USE_ENTER(heap);
 	heap_free_all(heap);
+	HEAP_USE_LEAVE(heap);
 }
 
 struct rpmalloc_heap_statistics_t
@@ -6708,8 +6798,11 @@ rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap) {
 	if (prev_heap != heap) {
 		// The new heap can be null, which leaves the thread without flush points
 		thread_free_chain_release();
-		if (heap)
+		if (heap) {
+			HEAP_USE_ENTER(heap);
 			heap_untrack_huge_spans(heap, 0);
+			HEAP_USE_LEAVE(heap);
+		}
 		set_thread_heap(heap);
 		if (prev_heap)
 			heap_release(prev_heap, monotonic_time_ms(), prev_heap->first_class && !heap_has_spans(prev_heap));

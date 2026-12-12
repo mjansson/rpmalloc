@@ -155,6 +155,10 @@ mapping, already committed, before a remap faults in the grown range of a new ma
 transparent huge pages back huge blocks and the block grows by less than its size, where the remap
 costs less than the copy.
 
+Builds with ENABLE_ASSERTS assert when a first class heap is used by two threads at once: each heap
+function and each free into the pages of a first class heap mark the heap as used by the calling
+thread for their duration. Builds without asserts are unchanged.
+
 
 2.0.1
 
