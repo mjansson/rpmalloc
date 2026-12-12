@@ -180,6 +180,14 @@ Added rpmalloc_heap_set_huge_pages to request transparent huge pages for the hug
 applied when a huge block is mapped. A cached huge block mapping keeps its sizing and advice and is
 only reused for a heap with the same effective mode.
 
+Add rpmalloc_heap_acquire_ex to acquire a first class heap with its own memory interface and page
+name, and the reserve_only configuration option mapping spans without access on Linux, committing
+their pages with mprotect. A configured heap is never handed to a thread, its pages are never
+orphaned and its huge blocks bypass the huge block cache. A released configured heap holding no
+live block unmaps its memory through its interface, one still holding blocks is kept until finalize.
+ABI change: rpmalloc_config_t has the new reserve_only field, programs passing a config to a shared
+rpmalloc library must be rebuilt against this header (#459)
+
 
 2.0.1
 
