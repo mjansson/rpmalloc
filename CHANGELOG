@@ -118,6 +118,10 @@ rpmalloc_heap_acquire reuses a released first class heap that holds no live bloc
 rpmalloc_heap_free_all or once every block is freed, instead of mapping a new heap for every
 acquire and release cycle.
 
+The heap structure is 2KiB again without statistics, two heaps per 4KiB heap mapping, halving the
+mappings of a burst of heap creations. Fields other threads access or that are rarely written fill
+the cache line other threads write, which was mostly padding.
+
 
 2.0.1
 
