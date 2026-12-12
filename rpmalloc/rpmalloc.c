@@ -755,6 +755,11 @@ struct page_t {
 			uint32_t is_zero : 1;
 			//! Flag set if memory pages have been decommitted
 			uint32_t is_decommitted : 1;
+#if defined(MADV_FREE_REUSE)
+			//! Flag set if the page memory was released with MADV_FREE_REUSABLE and stayed committed, it is
+			//  marked for reuse with MADV_FREE_REUSE before the page is used again (Apple platforms only)
+			uint32_t is_purged : 1;
+#endif
 			//! Set when a refill took blocks freed by the owner thread from the page local free list
 			uint32_t local_reuse : 1;
 			//! Set when the page received blocks freed by other threads
@@ -1852,6 +1857,37 @@ os_mdecommit(void* address, size_t size) {
 #endif
 	return 0;
 }
+
+//! Release the physical memory of a range of a mapping of the OS interface, keeping the range committed and
+//  accessible. Used by a trim for pages of spans mapped fully committed, which are never committed again before
+//  use and cannot be decommitted. The content of the range is lost
+static int
+os_mpurge(void* address, size_t size) {
+#if PLATFORM_WINDOWS
+	return VirtualAlloc(address, size, MEM_RESET, PAGE_READWRITE) ? 0 : 1;
+#elif defined(MADV_FREE_REUSABLE)
+	int ret;
+	while ((ret = madvise(address, size, MADV_FREE_REUSABLE)) == -1 && (errno == EAGAIN))
+		errno = 0;
+	return ((ret == -1) && (errno != 0)) ? 1 : 0;
+#elif defined(MADV_DONTNEED)
+	return madvise(address, size, MADV_DONTNEED) ? 1 : 0;
+#elif defined(MADV_FREE)
+	return madvise(address, size, MADV_FREE) ? 1 : 0;
+#else
+	return posix_madvise(address, size, POSIX_MADV_DONTNEED) ? 1 : 0;
+#endif
+}
+
+#if defined(MADV_FREE_REUSE)
+//! Mark the memory of a purged page for reuse, so the pages count towards the footprint of the process again. Failures
+//  are ignored, the pages are accessible either way
+static NOINLINE void
+os_mpurge_reuse(void* address, size_t size) {
+	while ((madvise(address, size, MADV_FREE_REUSE) == -1) && (errno == EAGAIN))
+		errno = 0;
+}
+#endif
 
 static void
 os_munmap(void* address, size_t offset, size_t mapped_size) {
@@ -4366,6 +4402,13 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	if (head)
 		head->prev = page;
 	heap->page_available[size_class] = page;
+#if defined(MADV_FREE_REUSE)
+	// Memory released with MADV_FREE_REUSABLE must be marked for reuse before it is written again
+	if (UNEXPECTED(page->is_purged)) {
+		page->is_purged = 0;
+		os_mpurge_reuse(page->block_start, page->commit_size);
+	}
+#endif
 	if (page->is_decommitted != 0)
 		return page_commit_memory_pages(page);
 	return 0;
@@ -6422,6 +6465,87 @@ heap_has_live_blocks(heap_t* heap) {
 	return 0;
 }
 
+//! Release the memory of a free page. A page of a span committing on demand is decommitted, a page of a span mapped
+//  fully committed (decommit disabled) has its physical memory released and stays committed, for the default OS
+//  interface without huge pages only, as a custom interface may give the range no meaning other than decommit
+static void
+page_trim_memory(page_t* page) {
+	if (page->is_decommitted)
+		return;
+	if (page->commit_on_demand) {
+		page_decommit_memory_pages(page);
+		// Refused by the default interface with decommit disabled, as for a span mapped before a reinitialization
+		// disabling it, or by a custom interface failing the decommit
+		if (page->is_decommitted)
+			return;
+	}
+	size_t commit_size = page->commit_size;
+	if (!commit_size || (global_memory_interface->memory_map != os_mmap) || os_huge_pages ||
+	    (page_get_size(page) < global_config.page_size))
+		return;
+	if (os_mpurge(page->block_start, commit_size) != 0)
+		return;
+#if defined(MADV_FREE_REUSE)
+	page->is_purged = 1;
+#endif
+	page->is_zero = 0;
+}
+
+//! Release the memory of every free page of the heap, whatever the decommit configuration, retain counts and
+//  decommit windows, after collecting the blocks freed by other threads and retiring pages without used blocks as a
+//  collect of unused memory does. Then release the memory of the cached huge block mappings
+static void
+heap_trim(heap_t* heap) {
+	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
+		heap_collect_pending_pages(heap);
+	heap_collect_thread_free(heap);
+	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
+		heap_collect_size_class(heap, iclass);
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		// Keep the committed pages first, a page that fails to decommit stays committed
+		page_t* committed = 0;
+		page_t* committed_tail = 0;
+		page_t* decommitted = 0;
+		page_t* decommitted_tail = 0;
+		page_t* page = heap->page_free[itype];
+		while (page) {
+			page_t* next = page->next;
+			int was_decommitted = (page->is_decommitted != 0);
+			page_trim_memory(page);
+			page->next = 0;
+			if (page->is_decommitted) {
+				if (!was_decommitted)
+					heap_page_free_commit_dec(heap, itype);
+				if (decommitted_tail)
+					decommitted_tail->next = page;
+				else
+					decommitted = page;
+				decommitted_tail = page;
+			} else {
+				if (committed_tail)
+					committed_tail->next = page;
+				else
+					committed = page;
+				committed_tail = page;
+			}
+			page = next;
+		}
+		if (committed_tail) {
+			committed_tail->next = decommitted;
+			heap->page_free_tail[itype] = decommitted_tail ? decommitted_tail : committed_tail;
+		} else {
+			committed = decommitted;
+			heap->page_free_tail[itype] = decommitted_tail;
+		}
+		heap->page_free[itype] = committed;
+		heap->page_free_overflow_ms[itype] = 0;
+		heap->page_free_low[itype] = heap->page_free_commit_count[itype];
+	}
+#if HUGE_CACHE_SLOT_COUNT
+	huge_cache_flush();
+#endif
+}
+
 //! Collect the memory a heap holds without using it: the blocks other threads freed into its pages, the pages
 //  left without used blocks, and the free pages beyond the retain count of the small page types
 static void
@@ -6491,6 +6615,16 @@ rpmalloc_thread_collect_unused(void) {
 	if (heap == global_heap_default)
 		return;
 	heap_collect_unused(heap, monotonic_time_ms());
+}
+
+void
+rpmalloc_thread_trim(void) {
+	// Push the blocks this thread freed into other heaps, then release the memory of every free page
+	thread_free_chain_flush(&global_thread);
+	heap_t* heap = get_thread_heap();
+	if (heap == global_heap_default)
+		return;
+	heap_trim(heap);
 }
 
 #ifndef HEAP_REAP_LIMIT
@@ -6887,6 +7021,15 @@ void
 rpmalloc_heap_free_all(rpmalloc_heap_t* heap) {
 	HEAP_USE_ENTER(heap);
 	heap_free_all(heap);
+	HEAP_USE_LEAVE(heap);
+}
+
+void
+rpmalloc_heap_trim(rpmalloc_heap_t* heap) {
+	if (!heap || !heap->id)
+		return;
+	HEAP_USE_ENTER(heap);
+	heap_trim(heap);
 	HEAP_USE_LEAVE(heap);
 }
 
