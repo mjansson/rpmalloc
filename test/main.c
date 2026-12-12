@@ -46,6 +46,9 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <pthread.h>
 #endif
 
@@ -1685,6 +1688,440 @@ test_heap_huge_pages(void) {
 	rpmalloc_heap_release(small_heap);
 	rpmalloc_finalize();
 	printf("Heap huge pages tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+//! Regions mapped by the counting memory interface of the heap configuration test
+#define HEAP_CONFIG_REGION_MAX 256
+static uintptr_t heap_config_region[HEAP_CONFIG_REGION_MAX][2];
+static atomic_int heap_config_region_count;
+static atomic_int heap_config_map_count;
+static atomic_int heap_config_unmap_count;
+
+static void*
+heap_config_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	size_t total = size + alignment;
+	void* ptr = mmap(0, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ptr == MAP_FAILED)
+		return 0;
+	uintptr_t address = (uintptr_t)ptr;
+	uintptr_t aligned = alignment ? ((address + alignment - 1) & ~(uintptr_t)(alignment - 1)) : address;
+	*offset = aligned - address;
+	*mapped_size = total;
+	int iregion = atomic_fetch_add(&heap_config_region_count, 1);
+	if (iregion < HEAP_CONFIG_REGION_MAX) {
+		heap_config_region[iregion][0] = address;
+		heap_config_region[iregion][1] = address + total;
+	}
+	atomic_fetch_add(&heap_config_map_count, 1);
+	return (void*)aligned;
+}
+
+static void
+heap_config_unmap(void* address, size_t offset, size_t mapped_size) {
+	uintptr_t start = (uintptr_t)address - offset;
+	// The kernel can map the range again for other heaps, it is no longer a region of the interface
+	int count = atomic_load(&heap_config_region_count);
+	for (int iregion = 0; (iregion < count) && (iregion < HEAP_CONFIG_REGION_MAX); ++iregion) {
+		if (heap_config_region[iregion][0] == start)
+			heap_config_region[iregion][0] = heap_config_region[iregion][1] = 0;
+	}
+	munmap((void*)start, mapped_size);
+	atomic_fetch_add(&heap_config_unmap_count, 1);
+}
+
+static atomic_int heap_config_commit_count;
+static atomic_int heap_config_decommit_count;
+
+static int
+heap_config_commit(void* address, size_t size) {
+	(void)sizeof(address);
+	(void)sizeof(size);
+	atomic_fetch_add(&heap_config_commit_count, 1);
+	return 0;
+}
+
+static int
+heap_config_decommit(void* address, size_t size) {
+	atomic_fetch_add(&heap_config_decommit_count, 1);
+	// Keeps the content readable, as a custom interface may
+	return madvise(address, size, MADV_FREE) ? 1 : 0;
+}
+
+//! Whether the block was mapped by the counting memory interface
+static int
+heap_config_inside(void* block) {
+	int count = atomic_load(&heap_config_region_count);
+	for (int iregion = 0; (iregion < count) && (iregion < HEAP_CONFIG_REGION_MAX); ++iregion) {
+		if (((uintptr_t)block >= heap_config_region[iregion][0]) && ((uintptr_t)block < heap_config_region[iregion][1]))
+			return 1;
+	}
+	return 0;
+}
+
+static atomic_int heap_config_thread_inside;
+
+static void
+heap_config_thread(void* argp) {
+	(void)sizeof(argp);
+	rpmalloc_thread_initialize();
+	static const size_t size[] = {16, 1000, 20000, 200000};
+	for (int iloop = 0; iloop < 64; ++iloop) {
+		for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+			void* block = rpmalloc(size[isize]);
+			if (!block || heap_config_inside(block))
+				atomic_store(&heap_config_thread_inside, 1);
+			rpfree(block);
+		}
+	}
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+//! Find the mapping holding the address in the process memory maps, its permissions and name
+//! Count the mappings of the process
+static int
+test_maps_count(void) {
+	FILE* file = fopen("/proc/self/maps", "r");
+	if (!file)
+		return 0;
+	int count = 0;
+	char line[512];
+	while (fgets(line, sizeof(line), file))
+		++count;
+	fclose(file);
+	return count;
+}
+
+static int
+test_maps_find(uintptr_t address, uintptr_t* start, uintptr_t* end, char* perms, char* name, size_t name_capacity) {
+	FILE* file = fopen("/proc/self/maps", "r");
+	if (!file)
+		return 0;
+	char line[512];
+	int found = 0;
+	while (fgets(line, sizeof(line), file)) {
+		unsigned long from = 0, to = 0;
+		char mode[8] = {0};
+		int consumed = 0;
+		if (sscanf(line, "%lx-%lx %7s %*s %*s %*s%n", &from, &to, mode, &consumed) < 3)
+			continue;
+		if ((address < from) || (address >= to))
+			continue;
+		const char* label = line + consumed;
+		while (*label == ' ')
+			++label;
+		strncpy(name, label, name_capacity - 1);
+		name[name_capacity - 1] = 0;
+		char* newline = strchr(name, '\n');
+		if (newline)
+			*newline = 0;
+		strcpy(perms, mode);
+		*start = from;
+		*end = to;
+		found = 1;
+		break;
+	}
+	fclose(file);
+	return found;
+}
+
+//! Whether the kernel names anonymous mappings
+static int
+test_anon_names_supported(void) {
+	size_t size = 4096;
+	void* ptr = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ptr == MAP_FAILED)
+		return 0;
+	int ok = (prctl(0x53564d41, 0, (uintptr_t)ptr, size, (uintptr_t)"rpmalloc-probe") == 0);
+	munmap(ptr, size);
+	return ok;
+}
+#endif
+
+static int
+test_heap_config(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// A heap acquired with a memory interface maps its spans and huge blocks with it, other heaps never take its
+	// memory, its huge blocks bypass the huge block cache, and a released heap still holding memory is never handed
+	// to a thread and is unmapped with its interface at finalize
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	atomic_store(&heap_config_thread_inside, 0);
+
+	rpmalloc_interface_t partial = {0};
+	partial.memory_map = heap_config_map;
+	rpmalloc_heap_config_t heap_config = {&partial, 0};
+	errno = 0;
+	if (rpmalloc_heap_acquire_ex(&heap_config) || (errno != EINVAL))
+		return test_fail("Heap acquired with a memory interface without memory_unmap");
+
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_unmap = heap_config_unmap;
+	heap_config.memory_interface = &memory_interface;
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	if (!heap)
+		return test_fail("Heap acquire with configuration failed");
+	const size_t mib = 1024 * 1024;
+	static const size_t size[] = {16, 1000, 20000, 200000, 3 * 1024 * 1024, 64 * 1024 * 1024};
+	void* block[sizeof(size) / sizeof(size[0])];
+	for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+		block[isize] = rpmalloc_heap_alloc(heap, size[isize]);
+		if (!block[isize])
+			return test_fail("Allocation from configured heap failed");
+		memset(block[isize], 0x5a, size[isize]);
+		if (!heap_config_inside(block[isize]))
+			return test_fail("Block of configured heap not mapped by its memory interface");
+	}
+	void* plain = rpmalloc(1000);
+	if (!plain || heap_config_inside(plain))
+		return test_fail("Thread heap block mapped by the memory interface of a configured heap");
+	rpfree(plain);
+
+	// A huge block is unmapped when freed, not kept in the huge block cache, and grows within the interface
+	int unmapped = atomic_load(&heap_config_unmap_count);
+	rpmalloc_heap_free(heap, block[5]);
+	if (atomic_load(&heap_config_unmap_count) != unmapped + 1)
+		return test_fail("Huge block of configured heap not unmapped with its memory interface");
+	block[5] = rpmalloc_heap_alloc(heap, 32 * mib);
+	if (!block[5] || !heap_config_inside(block[5]))
+		return test_fail("Huge block of configured heap not mapped by its memory interface");
+	memset(block[5], 0x11, 32 * mib);
+	block[5] = rpmalloc_heap_realloc(heap, block[5], 160 * mib, 0);
+	if (!block[5] || !heap_config_inside(block[5]) || (((unsigned char*)block[5])[32 * mib - 1] != 0x11))
+		return test_fail("Huge block of configured heap not grown within its memory interface");
+	void* other = rpmalloc(32 * mib);
+	if (!other || heap_config_inside(other))
+		return test_fail("Huge block mapped by the memory interface of a configured heap reused");
+	rpfree(other);
+
+	rpmalloc_heap_free_all(heap);
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of configured heap not unmapped by free all");
+	rpmalloc_heap_release(heap);
+
+	// A released configured heap holding no memory is reused as a heap without configuration
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	void* reused_block = rpmalloc_heap_alloc(reused, 1000);
+	if (!reused_block || heap_config_inside(reused_block))
+		return test_fail("Heap reused after configured heap mapped by its memory interface");
+	rpmalloc_heap_free_all(reused);
+	rpmalloc_heap_release(reused);
+
+	// A configured heap whose blocks were all freed unmaps its memory with its interface on release, and its
+	// configuration entry is recycled
+	for (int iheap = 0; iheap < 50; ++iheap) {
+		heap = rpmalloc_heap_acquire_ex(&heap_config);
+		if (!heap)
+			return test_fail("Heap acquire with configuration failed");
+		void* freed[3] = {rpmalloc_heap_alloc(heap, 1000), rpmalloc_heap_alloc(heap, 200000),
+		                  rpmalloc_heap_alloc(heap, 4 * mib)};
+		for (int ifreed = 0; ifreed < 3; ++ifreed) {
+			if (!freed[ifreed] || !heap_config_inside(freed[ifreed]))
+				return test_fail("Allocation from configured heap failed");
+			rpmalloc_heap_free(heap, freed[ifreed]);
+		}
+		rpmalloc_heap_release(heap);
+		if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+			return test_fail("Memory of released configured heap without blocks not unmapped on release");
+	}
+
+	// A heap with an interface that commits and decommits commits its pages with it as they are used, decommits them
+	// with it on trim, and does not take decommitted pages as zero filled
+	{
+		rpmalloc_interface_t commit_interface = memory_interface;
+		commit_interface.memory_commit = heap_config_commit;
+		commit_interface.memory_decommit = heap_config_decommit;
+		rpmalloc_heap_config_t commit_config = {&commit_interface, 0};
+		rpmalloc_heap_t* commit_heap = rpmalloc_heap_acquire_ex(&commit_config);
+		if (!commit_heap)
+			return test_fail("Heap acquire with configuration failed");
+		int commits = atomic_load(&heap_config_commit_count);
+		void* blocks[64];
+		for (int iblock = 0; iblock < 64; ++iblock) {
+			blocks[iblock] = rpmalloc_heap_alloc(commit_heap, 200000);
+			if (!blocks[iblock] || !heap_config_inside(blocks[iblock]))
+				return test_fail("Allocation from configured heap failed");
+			memset(blocks[iblock], 0x77, 200000);
+		}
+		if (atomic_load(&heap_config_commit_count) == commits)
+			return test_fail("Pages of configured heap not committed with its memory interface");
+		for (int iblock = 0; iblock < 64; ++iblock)
+			rpmalloc_heap_free(commit_heap, blocks[iblock]);
+		int decommits = atomic_load(&heap_config_decommit_count);
+		rpmalloc_heap_trim(commit_heap);
+		if (atomic_load(&heap_config_decommit_count) == decommits)
+			return test_fail("Pages of configured heap not decommitted with its memory interface");
+		for (int iblock = 0; iblock < 64; ++iblock) {
+			unsigned char* zeroed = rpmalloc_heap_calloc(commit_heap, 1, 200000);
+			if (!zeroed)
+				return test_fail("Allocation from configured heap failed");
+			for (size_t ibyte = 0; ibyte < 200000; ibyte += 4093) {
+				if (zeroed[ibyte])
+					return test_fail("Zeroed block of configured heap holds old content");
+			}
+			blocks[iblock] = zeroed;
+		}
+		rpmalloc_heap_free_all(commit_heap);
+		rpmalloc_heap_release(commit_heap);
+	}
+
+	// A released configured heap holding memory is never handed to a thread
+	heap = rpmalloc_heap_acquire_ex(&heap_config);
+	void* kept = rpmalloc_heap_alloc(heap, 1000);
+	void* kept_huge = rpmalloc_heap_alloc(heap, 16 * mib);
+	if (!kept || !kept_huge || !heap_config_inside(kept) || !heap_config_inside(kept_huge))
+		return test_fail("Allocation from configured heap failed");
+	rpmalloc_heap_release(heap);
+	thread_arg targ;
+	targ.fn = heap_config_thread;
+	targ.arg = 0;
+	uintptr_t thread[8];
+	for (int ithread = 0; ithread < 8; ++ithread)
+		thread[ithread] = thread_run(&targ);
+	for (int ithread = 0; ithread < 8; ++ithread)
+		thread_join(thread[ithread]);
+	if (atomic_load(&heap_config_thread_inside))
+		return test_fail("Released configured heap handed to a thread");
+	// The huge block freed after its heap is released is still unmapped with the interface
+	unmapped = atomic_load(&heap_config_unmap_count);
+	rpfree(kept_huge);
+	if (atomic_load(&heap_config_unmap_count) != unmapped + 1)
+		return test_fail("Huge block of released configured heap not unmapped with its memory interface");
+	rpfree(kept);
+	rpmalloc_finalize();
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of released configured heap not unmapped at finalize");
+
+	// A heap with a page name names its mappings, the other heaps keep the global name
+	if (test_anon_names_supported()) {
+		rpmalloc_initialize(0);
+		rpmalloc_heap_config_t name_config = {0, "rpmalloc-heap-config-test"};
+		heap = rpmalloc_heap_acquire_ex(&name_config);
+		void* named[2] = {rpmalloc_heap_alloc(heap, 1000), rpmalloc_heap_alloc(heap, 16 * mib)};
+		plain = rpmalloc(1000);
+		uintptr_t start, end;
+		char perms[8], name[256];
+		for (int inamed = 0; inamed < 2; ++inamed) {
+			if (!named[inamed] ||
+			    !test_maps_find((uintptr_t)named[inamed], &start, &end, perms, name, sizeof(name)))
+				return test_fail("Mapping of named heap block not found");
+			if (!strstr(name, "rpmalloc-heap-config-test"))
+				return test_fail("Mapping of configured heap not named");
+		}
+		if (!plain || !test_maps_find((uintptr_t)plain, &start, &end, perms, name, sizeof(name)))
+			return test_fail("Mapping of thread heap block not found");
+		if (strstr(name, "rpmalloc-heap-config-test"))
+			return test_fail("Mapping of thread heap named by configured heap");
+		rpfree(plain);
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+		rpmalloc_finalize();
+	}
+	printf("Heap config tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_reserve_only(void) {
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// With reserve_only spans are mapped without access and pages are made accessible as they are committed, so the
+	// uncommitted part of a span cannot be touched. Decommitted pages keep their access, so a heap with free pages
+	// between used ones does not split its mappings
+	rpmalloc_config_t config = {0};
+	config.reserve_only = 1;
+	rpmalloc_initialize_config(0, &config);
+	if (!rpmalloc_config()->reserve_only) {
+		rpmalloc_finalize();
+		printf("Reserve only test skipped\n");
+		return 0;
+	}
+	enum { BLOCK_COUNT = 4096 };
+	static void* block[BLOCK_COUNT];
+	uint32_t seed = 0x12345;
+	void* first = rpmalloc(1000);
+	if (!first)
+		return test_fail("Allocation failed");
+	uintptr_t start, end;
+	char perms[8], name[256];
+	if (!test_maps_find((uintptr_t)first, &start, &end, perms, name, sizeof(name)) || (perms[0] != 'r'))
+		return test_fail("Committed page of reserve only span not accessible");
+	if (!test_maps_find(end, &start, &end, perms, name, sizeof(name)) || strncmp(perms, "---", 3))
+		return test_fail("Uncommitted part of reserve only span accessible");
+	for (int ipass = 0; ipass < 4; ++ipass) {
+		for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+			seed = seed * 1103515245 + 12345;
+			size_t size = (size_t)16 << ((seed >> 16) % 15);
+			block[iblock] = rpmalloc(size);
+			if (!block[iblock])
+				return test_fail("Allocation failed");
+			memset(block[iblock], (int)iblock, size);
+		}
+		for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock)
+			rpfree(block[iblock]);
+		rpmalloc_thread_trim();
+	}
+	// Every other small page of about a span freed and trimmed, decommitting the free pages between used ones, adds
+	// no mapping per page
+	{
+		enum { FRAG_COUNT = 60000 };
+		static void* frag[FRAG_COUNT];
+		for (int iblock = 0; iblock < FRAG_COUNT; ++iblock) {
+			frag[iblock] = rpmalloc(4000);
+			if (!frag[iblock])
+				return test_fail("Allocation failed");
+			memset(frag[iblock], 0x44, 4000);
+		}
+		int maps_before = test_maps_count();
+		for (int iblock = 0; iblock < FRAG_COUNT; ++iblock) {
+			if (((uintptr_t)frag[iblock] >> 16) & 1) {
+				rpfree(frag[iblock]);
+				frag[iblock] = 0;
+			}
+		}
+		rpmalloc_thread_trim();
+		int maps_after = test_maps_count();
+		if (maps_after > maps_before + 64)
+			return test_fail("Decommitted pages of reserve only spans split their mappings");
+		for (int iblock = 0; iblock < FRAG_COUNT; ++iblock)
+			rpfree(frag[iblock]);
+	}
+	// A huge block is committed as it grows in place
+	const size_t mib = 1024 * 1024;
+	unsigned char* huge = rpmalloc(64 * mib);
+	if (!huge)
+		return test_fail("Allocation failed");
+	memset(huge, 0x22, 64 * mib);
+	huge = rprealloc(huge, 200 * mib);
+	if (!huge || (huge[64 * mib - 1] != 0x22))
+		return test_fail("Reallocation failed");
+	memset(huge, 0x33, 200 * mib);
+	rpfree(huge);
+	rpfree(first);
+	rpmalloc_finalize();
+	// Spans mapped reserve-only are kept across the finalize, a configuration without reserve_only still commits
+	// their pages accessible
+	rpmalloc_initialize(0);
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		seed = seed * 1103515245 + 12345;
+		size_t size = (size_t)16 << ((seed >> 16) % 15);
+		block[iblock] = rpmalloc(size);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], (int)iblock, size);
+	}
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock)
+		rpfree(block[iblock]);
+	rpmalloc_finalize();
+	printf("Reserve only tests passed\n");
 #endif
 	return 0;
 }
@@ -7336,6 +7773,10 @@ test_run(int argc, char** argv) {
 	if (test_heap_reset())
 		return -1;
 	if (test_heap_huge_pages())
+		return -1;
+	if (test_heap_config())
+		return -1;
+	if (test_reserve_only())
 		return -1;
 	if (test_trim())
 		return -1;
