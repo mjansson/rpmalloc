@@ -1357,6 +1357,84 @@ heapless_free_thread(void* argp) {
 #endif
 
 static int
+test_first_class_heap_reuse(void) {
+	// A released first class heap holding no span is reused by the next acquire instead of a new heap block being
+	// mapped, while a released heap still holding blocks is not handed to a first class request
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	void* block = rpmalloc_heap_alloc(heap, 64);
+	void* huge = rpmalloc_heap_alloc(heap, 16 * 1024 * 1024);
+	if (!block || !huge)
+		return test_fail("Allocation failed");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	if (reused != heap)
+		return test_fail("Released first class heap holding no span not reused");
+	void* held = rpmalloc_heap_alloc(reused, 64);
+	if (!held)
+		return test_fail("Allocation failed");
+
+	// Released with a block allocated, the heap is not taken by a first class request
+	rpmalloc_heap_release(reused);
+	rpmalloc_heap_t* other = rpmalloc_heap_acquire();
+	if (other == reused)
+		return test_fail("Released first class heap holding blocks reused by a first class request");
+	rpmalloc_heap_free_all(other);
+	rpmalloc_heap_release(other);
+	rpfree(held);
+
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	size_t mapped = stats.mapped;
+	for (unsigned int icycle = 0; icycle < 1000; ++icycle) {
+		rpmalloc_heap_t* cycle_heap = rpmalloc_heap_acquire();
+		if (!cycle_heap || !rpmalloc_heap_alloc(cycle_heap, 64))
+			return test_fail("Allocation failed");
+		rpmalloc_heap_free_all(cycle_heap);
+		rpmalloc_heap_release(cycle_heap);
+	}
+	rpmalloc_global_statistics(&stats);
+	// Statistics are only gathered with ENABLE_STATISTICS, then each cycle mapped a heap block
+	if (stats.mapped > (mapped + (64 * 1024)))
+		return test_fail("First class heap acquire and release cycles mapped new heap blocks");
+
+	// A heap whose blocks were all freed one by one, without free all, holds no live block and is reused with its
+	// spans, instead of each cycle taking a new heap and mapping a new span
+	heap = rpmalloc_heap_acquire();
+	block = rpmalloc_heap_alloc(heap, 64);
+	void* medium = rpmalloc_heap_alloc(heap, 20000);
+	if (!block || !medium)
+		return test_fail("Allocation failed");
+	rpfree(block);
+	rpmalloc_heap_free(heap, medium);
+	rpmalloc_heap_release(heap);
+	reused = rpmalloc_heap_acquire();
+	if (reused != heap)
+		return test_fail("Released first class heap without live blocks not reused");
+	rpfree(rpmalloc_heap_alloc(reused, 64));
+	rpmalloc_heap_release(reused);
+	rpmalloc_global_statistics(&stats);
+	mapped = stats.mapped;
+	for (unsigned int icycle = 0; icycle < 1000; ++icycle) {
+		rpmalloc_heap_t* cycle_heap = rpmalloc_heap_acquire();
+		void* cycle_block = cycle_heap ? rpmalloc_heap_alloc(cycle_heap, 64) : 0;
+		if (!cycle_block)
+			return test_fail("Allocation failed");
+		rpfree(cycle_block);
+		rpmalloc_heap_release(cycle_heap);
+	}
+	rpmalloc_global_statistics(&stats);
+	if (stats.mapped > (mapped + (64 * 1024)))
+		return test_fail("First class heap cycles freeing their blocks one by one mapped new memory");
+	rpmalloc_finalize();
+	printf("First class heap reuse tests passed\n");
+	return 0;
+}
+
+static int
 test_heapless_free(void) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	// Blocks freed by a thread without a heap must take the generic cross-thread path. The free fast path
@@ -5327,14 +5405,16 @@ test_orphan_pass_first_class(void) {
 	rpmalloc_initialize(0);
 	orphan_delay_begin(0);
 	enum { CYCLES = 1000 };
+	static void* kept[CYCLES];
 	for (unsigned int icycle = 0; icycle < CYCLES; ++icycle) {
 		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
 		if (!heap)
 			return test_fail("Heap acquire failed");
+		// The heap is released holding a live block, so it is kept in the queue of released first class heaps
 		void* block = rpmalloc_heap_alloc(heap, 64);
 		if (!block)
 			return test_fail("Allocation failed");
-		rpmalloc_heap_free_all(heap);
+		kept[icycle] = block;
 		rpmalloc_heap_release(heap);
 	}
 	unsigned int walked_before = atomic_load(&rpmalloc_test_orphan_pass_walked);
@@ -5342,6 +5422,8 @@ test_orphan_pass_first_class(void) {
 	rpmalloc_heap_release(heap);
 	unsigned int walked = atomic_load(&rpmalloc_test_orphan_pass_walked) - walked_before;
 	orphan_delay_end();
+	for (unsigned int icycle = 0; icycle < CYCLES; ++icycle)
+		rpfree(kept[icycle]);
 	// The queue holds the released thread heaps of earlier tests, orphaned in batches as the pass advances
 	if (walked >= (CYCLES / 4)) {
 		printf("Orphan pass walked %u released heaps\n", walked);
@@ -5970,6 +6052,8 @@ test_run(int argc, char** argv) {
 	if (test_transparent_huge_pages())
 		return -1;
 	if (test_first_class_heaps())
+		return -1;
+	if (test_first_class_heap_reuse())
 		return -1;
 	if (test_heapless_free())
 		return -1;
