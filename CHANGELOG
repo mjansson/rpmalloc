@@ -106,6 +106,93 @@ rpmalloc_heap_acquire returns null when the memory for a new heap cannot be mapp
 crashing, and a thread whose heap cannot be mapped gets null from the allocation that needed the
 heap and keeps no heap until a later allocation maps one.
 
+The map fail callback is no longer called when the speculative target mapping of a huge block
+reallocation with mremap fails, the reallocation then falls back to allocate and copy, whose map is
+reported if it fails.
+
+Released first class heaps are kept apart from the queue of released thread heaps, so the orphan
+pass of a heap release no longer walks every released first class heap. A release and a thread exit
+took time linear in the number of first class heaps released before.
+
+rpmalloc_heap_acquire reuses a released first class heap that holds no live block, as after
+rpmalloc_heap_free_all or once every block is freed, instead of mapping a new heap for every
+acquire and release cycle.
+
+The heap structure is 2KiB again without statistics, two heaps per 4KiB heap mapping, halving the
+mappings of a burst of heap creations. Fields other threads access or that are rarely written fill
+the cache line other threads write, which was mostly padding.
+
+Thread heaps take their own free pages before orphan pages, pages emptied by other threads are
+retired when the heap needs a new page instead of on every allocation slow path, and the orphan pass
+of a heap release no longer walks every heap released within the orphan delay. A burst of thread
+exits took time quadratic in the number of threads under the heap lock. A thread start and a thread
+exit take the heap lock once each instead of twice, waiting threads spin on a load, and the lock and
+the heap lists are in cache lines of their own, which shortens a burst of thread starts and exits.
+The cross-thread free and allocation slow path functions are aligned to cache lines, which removes
+speed swings of up to 15% caused by code placement.
+
+rpmalloc_initialize_config returns RPMALLOC_ALREADY_INITIALIZED when the allocator was already
+initialized and the memory interface and configuration passed were not applied. The configuration is
+copied only by the thread that initializes the allocator, a call racing an initialization on another
+thread no longer writes the configuration it is reading.
+
+Heap statistics (RPMALLOC_HEAP_STATISTICS) stay true: rpmalloc_heap_free_all resets the heap
+counters, so a heap reused after free all or release no longer reports its previous blocks, and
+blocks freed by other threads are uncounted by the owning heap when it collects them instead of by a
+racy update from the freeing thread. Huge block counters are atomic, as huge blocks are freed
+directly by any thread. With statistics enabled, cross-thread frees are about 40 % faster; with
+statistics disabled the code is unchanged.
+
+Aligned reallocation with an alignment up to 256 bytes to a huge size takes the huge block paths of
+unaligned reallocation, shrinking, growing in place within the mapping and growing through mremap
+instead of always allocating, copying and freeing. Aligned reallocation accepts every alignment
+below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments above 64KiB
+with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
+
+A huge block of a first class heap grows with mremap like a block of a thread heap, relinking it in
+the huge block list of the heap. A huge block that cannot grow in place grows into a fitting cached
+mapping, already committed, before a remap faults in the grown range of a new mapping, unless
+transparent huge pages back huge blocks and the block grows by less than its size, where the remap
+costs less than the copy.
+
+Builds with ENABLE_ASSERTS assert when a first class heap is used by two threads at once: each heap
+function and each free into the pages of a first class heap mark the heap as used by the calling
+thread for their duration. Builds without asserts are unchanged.
+
+Added rpmalloc_heap_reset to free every block of a first class heap while keeping the memory of its
+pages mapped and committed, so a heap used as a scratch heap allocates its next working set without
+mapping memory or page faults. Huge blocks of the heap are freed to the huge block cache.
+
+Added rpmalloc_thread_trim and rpmalloc_heap_trim to release the memory of every free page of a heap
+and of the cached huge block mappings at a moment the program chooses, whatever the decommit
+configuration. With disable_decommit set the pages stay committed and only their physical memory is
+released.
+
+Free pages are decommitted in batches sorted by address, one call per run of contiguous pages, in
+collects, trims, at the end of a decommit window and at the hard limit, which decommits a quarter of
+its pages together instead of one page per free. Added rpmalloc_heap_set_decommit_policy and
+rpmalloc_thread_set_decommit_policy to keep the free pages of a heap committed
+(RPMALLOC_DECOMMIT_OFF) or decommit them as they are freed (RPMALLOC_DECOMMIT_IMMEDIATE) instead of
+the default delayed decommit.
+
+Added rpmalloc_heap_set_huge_pages to request transparent huge pages for the huge blocks of a heap
+(RPMALLOC_HUGE_PAGES_ON) or none (RPMALLOC_HUGE_PAGES_OFF) instead of the process configuration,
+applied when a huge block is mapped. A cached huge block mapping keeps its sizing and advice and is
+only reused for a heap with the same effective mode.
+
+Add rpmalloc_heap_acquire_ex to acquire a first class heap with its own memory interface and page
+name, and the reserve_only configuration option mapping spans without access on Linux, committing
+their pages with mprotect. A configured heap is never handed to a thread, its pages are never
+orphaned and its huge blocks bypass the huge block cache. A released configured heap holding no
+live block unmaps its memory through its interface, one still holding blocks is kept until finalize.
+ABI change: rpmalloc_config_t has the new reserve_only field, programs passing a config to a shared
+rpmalloc library must be rebuilt against this header (#459)
+
+A thread heap taking an orphan page takes the other orphan pages of its 8MiB span region along, so
+the pages of a released heap are no longer handed out one at a time across the running threads.
+Threads whose pages were spread over many spans this way ran mixed size loads 6-16% slower than in
+b8455bb (#470)
+
 
 2.0.1
 

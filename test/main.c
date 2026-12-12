@@ -46,6 +46,9 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include <pthread.h>
 #endif
 
@@ -1357,6 +1360,1255 @@ heapless_free_thread(void* argp) {
 #endif
 
 static int
+test_first_class_heap_reuse(void) {
+	// A released first class heap holding no span is reused by the next acquire instead of a new heap block being
+	// mapped, while a released heap still holding blocks is not handed to a first class request
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	void* block = rpmalloc_heap_alloc(heap, 64);
+	void* huge = rpmalloc_heap_alloc(heap, 16 * 1024 * 1024);
+	if (!block || !huge)
+		return test_fail("Allocation failed");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	if (reused != heap)
+		return test_fail("Released first class heap holding no span not reused");
+	void* held = rpmalloc_heap_alloc(reused, 64);
+	if (!held)
+		return test_fail("Allocation failed");
+
+	// Released with a block allocated, the heap is not taken by a first class request
+	rpmalloc_heap_release(reused);
+	rpmalloc_heap_t* other = rpmalloc_heap_acquire();
+	if (other == reused)
+		return test_fail("Released first class heap holding blocks reused by a first class request");
+	rpmalloc_heap_free_all(other);
+	rpmalloc_heap_release(other);
+	rpfree(held);
+
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	size_t mapped = stats.mapped;
+	for (unsigned int icycle = 0; icycle < 1000; ++icycle) {
+		rpmalloc_heap_t* cycle_heap = rpmalloc_heap_acquire();
+		if (!cycle_heap || !rpmalloc_heap_alloc(cycle_heap, 64))
+			return test_fail("Allocation failed");
+		rpmalloc_heap_free_all(cycle_heap);
+		rpmalloc_heap_release(cycle_heap);
+	}
+	rpmalloc_global_statistics(&stats);
+	// Statistics are only gathered with ENABLE_STATISTICS, then each cycle mapped a heap block
+	if (stats.mapped > (mapped + (64 * 1024)))
+		return test_fail("First class heap acquire and release cycles mapped new heap blocks");
+
+	// A heap whose blocks were all freed one by one, without free all, holds no live block and is reused with its
+	// spans, instead of each cycle taking a new heap and mapping a new span
+	heap = rpmalloc_heap_acquire();
+	block = rpmalloc_heap_alloc(heap, 64);
+	void* medium = rpmalloc_heap_alloc(heap, 20000);
+	if (!block || !medium)
+		return test_fail("Allocation failed");
+	rpfree(block);
+	rpmalloc_heap_free(heap, medium);
+	rpmalloc_heap_release(heap);
+	reused = rpmalloc_heap_acquire();
+	if (reused != heap)
+		return test_fail("Released first class heap without live blocks not reused");
+	rpfree(rpmalloc_heap_alloc(reused, 64));
+	rpmalloc_heap_release(reused);
+	rpmalloc_global_statistics(&stats);
+	mapped = stats.mapped;
+	for (unsigned int icycle = 0; icycle < 1000; ++icycle) {
+		rpmalloc_heap_t* cycle_heap = rpmalloc_heap_acquire();
+		void* cycle_block = cycle_heap ? rpmalloc_heap_alloc(cycle_heap, 64) : 0;
+		if (!cycle_block)
+			return test_fail("Allocation failed");
+		rpfree(cycle_block);
+		rpmalloc_heap_release(cycle_heap);
+	}
+	rpmalloc_global_statistics(&stats);
+	if (stats.mapped > (mapped + (64 * 1024)))
+		return test_fail("First class heap cycles freeing their blocks one by one mapped new memory");
+	rpmalloc_finalize();
+	printf("First class heap reuse tests passed\n");
+	return 0;
+}
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+static long
+test_reset_faults(void) {
+#if defined(__linux__)
+	struct rusage usage;
+	getrusage(RUSAGE_SELF, &usage);
+	return usage.ru_minflt;
+#else
+	return 0;
+#endif
+}
+#endif
+
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+static size_t
+test_resident_size(void) {
+	char statm[128] = {0};
+	int fd = open("/proc/self/statm", O_RDONLY);
+	if (fd < 0)
+		return 0;
+	ssize_t got = read(fd, statm, sizeof(statm) - 1);
+	close(fd);
+	if (got <= 0)
+		return 0;
+	char* end = 0;
+	strtoull(statm, &end, 10);
+	return (size_t)strtoull(end, 0, 10) * (size_t)sysconf(_SC_PAGESIZE);
+}
+
+static int
+test_trim_pass(rpmalloc_heap_t* heap, const char* name) {
+	enum { BLOCK_COUNT = 4096 };
+	static unsigned char* block[BLOCK_COUNT];
+	const size_t mib = 1024 * 1024;
+	size_t total = 0;
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		// 16 B to 256 KiB, every page type
+		size_t size = (size_t)16 << (iblock % 15);
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, size) : rpmalloc(size);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], 0x5a, size);
+		total += size;
+	}
+	void* huge = heap ? rpmalloc_heap_alloc(heap, 32 * mib) : rpmalloc(32 * mib);
+	if (!huge)
+		return test_fail("Allocation failed");
+	memset(huge, 0x5a, 32 * mib);
+	total += 32 * mib;
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
+	if (heap)
+		rpmalloc_heap_free(heap, huge);
+	else
+		rpfree(huge);
+	size_t resident = test_resident_size();
+	if (heap)
+		rpmalloc_heap_trim(heap);
+	else
+		rpmalloc_thread_trim();
+	size_t trimmed = test_resident_size();
+	// Most of the freed memory is released, the heap keeps its metadata and the pages other tests left resident
+	if ((resident < trimmed) || ((resident - trimmed) < (total / 2))) {
+		printf("%s: resident %zu KiB, after trim %zu KiB, freed %zu KiB\n", name, resident / 1024, trimmed / 1024,
+		       total / 1024);
+		return test_fail("Trim did not release the memory of free pages");
+	}
+	// The trimmed pages are reused
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		size_t size = (size_t)16 << (iblock % 15);
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, size) : rpmalloc(size);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], iblock & 0xFF, size);
+	}
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		size_t size = (size_t)16 << (iblock % 15);
+		for (size_t ofs = 0; ofs < size; ofs += 509) {
+			if (block[iblock][ofs] != (unsigned char)(iblock & 0xFF))
+				return test_fail("Blocks allocated from trimmed pages overlap");
+		}
+	}
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
+	return 0;
+}
+#endif
+
+static int
+test_trim(void) {
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// A trim releases the memory of the free pages of a heap and of the cached huge block mappings, with decommit
+	// disabled as with decommit enabled, where the free pages within the retain count and decommit window are kept
+	for (int disable_decommit = 1; disable_decommit >= 0; --disable_decommit) {
+		rpmalloc_config_t config = {0};
+		config.disable_decommit = disable_decommit;
+		config.unmap_on_finalize = 1;
+		if (rpmalloc_initialize_config(0, &config) != 0)
+			return test_fail("Initialize failed");
+		if (rpmalloc_config()->enable_huge_pages) {
+			rpmalloc_finalize();
+			printf("Trim test skipped\n");
+			break;
+		}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		if (!heap)
+			return test_fail("Heap acquire failed");
+		if (test_trim_pass(heap, "first class heap"))
+			return -1;
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+#endif
+		if (test_trim_pass(0, "thread heap"))
+			return -1;
+		rpmalloc_finalize();
+	}
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Trim tests passed\n");
+#endif
+	return 0;
+}
+
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+//! Read the VmFlags of the mapping holding the address from /proc/self/smaps, returns zero if not found
+static int
+test_vm_flags(void* address, char* flags, size_t capacity) {
+	FILE* file = fopen("/proc/self/smaps", "r");
+	if (!file)
+		return 0;
+	char line[512];
+	int in_range = 0;
+	int found = 0;
+	while (fgets(line, sizeof(line), file)) {
+		unsigned long long start = 0;
+		unsigned long long end = 0;
+		if (sscanf(line, "%llx-%llx ", &start, &end) == 2) {
+			in_range = ((uintptr_t)address >= start) && ((uintptr_t)address < end);
+			continue;
+		}
+		if (in_range && !strncmp(line, "VmFlags:", 8)) {
+			strncpy(flags, line + 8, capacity - 1);
+			flags[capacity - 1] = 0;
+			found = 1;
+			break;
+		}
+	}
+	fclose(file);
+	return found;
+}
+
+static int
+test_has_vm_flag(const char* flags, const char* flag) {
+	char needle[8];
+	snprintf(needle, sizeof(needle), " %s", flag);
+	return strstr(flags, needle) != 0;
+}
+#endif
+
+static int
+test_heap_huge_pages(void) {
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+	// The huge page mode of a heap advises its huge block mappings at map time, and a cached mapping is only reused
+	// for a heap with the same mode. Skipped without transparent huge page support in mode "madvise"
+	char thp_state[128] = {0};
+	int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY);
+	if (fd >= 0) {
+		ssize_t got = read(fd, thp_state, sizeof(thp_state) - 1);
+		(void)got;
+		close(fd);
+	}
+	if (!strstr(thp_state, "[madvise]")) {
+		printf("Heap huge pages test skipped\n");
+		return 0;
+	}
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	if (rpmalloc_config()->enable_huge_pages || rpmalloc_config()->enable_thp) {
+		rpmalloc_finalize();
+		printf("Heap huge pages test skipped\n");
+		return 0;
+	}
+	const size_t mib = 1024 * 1024;
+	char flags[256];
+	rpmalloc_heap_t* huge_heap = rpmalloc_heap_acquire();
+	rpmalloc_heap_t* default_heap = rpmalloc_heap_acquire();
+	rpmalloc_heap_t* small_heap = rpmalloc_heap_acquire();
+	if (!huge_heap || !default_heap || !small_heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_heap_set_huge_pages(huge_heap, RPMALLOC_HUGE_PAGES_ON);
+	rpmalloc_heap_set_huge_pages(small_heap, RPMALLOC_HUGE_PAGES_OFF);
+
+	void* block = rpmalloc_heap_alloc(huge_heap, 16 * mib);
+	if (!block)
+		return test_fail("Allocation failed");
+	if (!test_vm_flags(block, flags, sizeof(flags)))
+		return test_fail("Mapping of huge block not found");
+	if (!test_has_vm_flag(flags, "hg"))
+		return test_fail("Huge block of a heap with huge pages on not advised");
+	void* plain = rpmalloc_heap_alloc(default_heap, 16 * mib);
+	if (!plain || !test_vm_flags(plain, flags, sizeof(flags)))
+		return test_fail("Allocation failed");
+	if (test_has_vm_flag(flags, "hg") || test_has_vm_flag(flags, "nh"))
+		return test_fail("Huge block of a heap with the default mode advised");
+	rpmalloc_heap_free(default_heap, plain);
+
+#if !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+	// The cached mapping advised for huge pages is not reused by a heap with huge pages off, and is by one with them on
+	rpmalloc_heap_free(huge_heap, block);
+	void* other = rpmalloc_heap_alloc(small_heap, 16 * mib);
+	if (!other)
+		return test_fail("Allocation failed");
+	if (other == block)
+		return test_fail("Cached huge page mapping reused by a heap with huge pages off");
+	if (!test_vm_flags(other, flags, sizeof(flags)) || test_has_vm_flag(flags, "hg"))
+		return test_fail("Huge block of a heap with huge pages off advised");
+	void* again = rpmalloc_heap_alloc(huge_heap, 16 * mib);
+	if (again != block)
+		return test_fail("Cached huge page mapping not reused by a heap with huge pages on");
+	// Nor is a cached mapping without huge pages reused by a heap with them on
+	rpmalloc_heap_free(small_heap, other);
+	void* back = rpmalloc_heap_alloc(huge_heap, 16 * mib);
+	if (!back)
+		return test_fail("Allocation failed");
+	if ((back == other) || (back == plain))
+		return test_fail("Cached mapping without huge pages reused by a heap with huge pages on");
+	if (!test_vm_flags(back, flags, sizeof(flags)) || !test_has_vm_flag(flags, "hg"))
+		return test_fail("Huge block of a heap with huge pages on not advised");
+#endif
+	rpmalloc_heap_free_all(huge_heap);
+	rpmalloc_heap_free_all(default_heap);
+	rpmalloc_heap_free_all(small_heap);
+	rpmalloc_heap_release(huge_heap);
+	rpmalloc_heap_release(default_heap);
+	rpmalloc_heap_release(small_heap);
+	rpmalloc_finalize();
+	printf("Heap huge pages tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+//! Regions mapped by the counting memory interface of the heap configuration test
+#define HEAP_CONFIG_REGION_MAX 256
+static uintptr_t heap_config_region[HEAP_CONFIG_REGION_MAX][2];
+static atomic_int heap_config_region_count;
+static atomic_int heap_config_map_count;
+static atomic_int heap_config_unmap_count;
+
+static void*
+heap_config_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	size_t total = size + alignment;
+	void* ptr = mmap(0, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ptr == MAP_FAILED)
+		return 0;
+	uintptr_t address = (uintptr_t)ptr;
+	uintptr_t aligned = alignment ? ((address + alignment - 1) & ~(uintptr_t)(alignment - 1)) : address;
+	*offset = aligned - address;
+	*mapped_size = total;
+	int iregion = atomic_fetch_add(&heap_config_region_count, 1);
+	if (iregion < HEAP_CONFIG_REGION_MAX) {
+		heap_config_region[iregion][0] = address;
+		heap_config_region[iregion][1] = address + total;
+	}
+	atomic_fetch_add(&heap_config_map_count, 1);
+	return (void*)aligned;
+}
+
+static void
+heap_config_unmap(void* address, size_t offset, size_t mapped_size) {
+	uintptr_t start = (uintptr_t)address - offset;
+	// The kernel can map the range again for other heaps, it is no longer a region of the interface
+	int count = atomic_load(&heap_config_region_count);
+	for (int iregion = 0; (iregion < count) && (iregion < HEAP_CONFIG_REGION_MAX); ++iregion) {
+		if (heap_config_region[iregion][0] == start)
+			heap_config_region[iregion][0] = heap_config_region[iregion][1] = 0;
+	}
+	munmap((void*)start, mapped_size);
+	atomic_fetch_add(&heap_config_unmap_count, 1);
+}
+
+static atomic_int heap_config_commit_count;
+static atomic_int heap_config_decommit_count;
+
+static int
+heap_config_commit(void* address, size_t size) {
+	(void)sizeof(address);
+	(void)sizeof(size);
+	atomic_fetch_add(&heap_config_commit_count, 1);
+	return 0;
+}
+
+static int
+heap_config_decommit(void* address, size_t size) {
+	atomic_fetch_add(&heap_config_decommit_count, 1);
+	// Keeps the content readable, as a custom interface may
+	return madvise(address, size, MADV_FREE) ? 1 : 0;
+}
+
+//! Whether the block was mapped by the counting memory interface
+static int
+heap_config_inside(void* block) {
+	int count = atomic_load(&heap_config_region_count);
+	for (int iregion = 0; (iregion < count) && (iregion < HEAP_CONFIG_REGION_MAX); ++iregion) {
+		if (((uintptr_t)block >= heap_config_region[iregion][0]) && ((uintptr_t)block < heap_config_region[iregion][1]))
+			return 1;
+	}
+	return 0;
+}
+
+static atomic_int heap_config_thread_inside;
+
+static void
+heap_config_thread(void* argp) {
+	(void)sizeof(argp);
+	rpmalloc_thread_initialize();
+	static const size_t size[] = {16, 1000, 20000, 200000};
+	for (int iloop = 0; iloop < 64; ++iloop) {
+		for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+			void* block = rpmalloc(size[isize]);
+			if (!block || heap_config_inside(block))
+				atomic_store(&heap_config_thread_inside, 1);
+			rpfree(block);
+		}
+	}
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+//! Find the mapping holding the address in the process memory maps, its permissions and name
+//! Count the mappings of the process
+static int
+test_maps_count(void) {
+	FILE* file = fopen("/proc/self/maps", "r");
+	if (!file)
+		return 0;
+	int count = 0;
+	char line[512];
+	while (fgets(line, sizeof(line), file))
+		++count;
+	fclose(file);
+	return count;
+}
+
+static int
+test_maps_find(uintptr_t address, uintptr_t* start, uintptr_t* end, char* perms, char* name, size_t name_capacity) {
+	FILE* file = fopen("/proc/self/maps", "r");
+	if (!file)
+		return 0;
+	char line[512];
+	int found = 0;
+	while (fgets(line, sizeof(line), file)) {
+		unsigned long from = 0, to = 0;
+		char mode[8] = {0};
+		int consumed = 0;
+		if (sscanf(line, "%lx-%lx %7s %*s %*s %*s%n", &from, &to, mode, &consumed) < 3)
+			continue;
+		if ((address < from) || (address >= to))
+			continue;
+		const char* label = line + consumed;
+		while (*label == ' ')
+			++label;
+		strncpy(name, label, name_capacity - 1);
+		name[name_capacity - 1] = 0;
+		char* newline = strchr(name, '\n');
+		if (newline)
+			*newline = 0;
+		strcpy(perms, mode);
+		*start = from;
+		*end = to;
+		found = 1;
+		break;
+	}
+	fclose(file);
+	return found;
+}
+
+//! Whether the kernel names anonymous mappings
+static int
+test_anon_names_supported(void) {
+	size_t size = 4096;
+	void* ptr = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ptr == MAP_FAILED)
+		return 0;
+	int ok = (prctl(0x53564d41, 0, (uintptr_t)ptr, size, (uintptr_t)"rpmalloc-probe") == 0);
+	munmap(ptr, size);
+	return ok;
+}
+#endif
+
+static int
+test_heap_config(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// A heap acquired with a memory interface maps its spans and huge blocks with it, other heaps never take its
+	// memory, its huge blocks bypass the huge block cache, and a released heap still holding memory is never handed
+	// to a thread and is unmapped with its interface at finalize
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	atomic_store(&heap_config_thread_inside, 0);
+
+	rpmalloc_interface_t partial = {0};
+	partial.memory_map = heap_config_map;
+	rpmalloc_heap_config_t heap_config = {&partial, 0};
+	errno = 0;
+	if (rpmalloc_heap_acquire_ex(&heap_config) || (errno != EINVAL))
+		return test_fail("Heap acquired with a memory interface without memory_unmap");
+
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_unmap = heap_config_unmap;
+	heap_config.memory_interface = &memory_interface;
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	if (!heap)
+		return test_fail("Heap acquire with configuration failed");
+	const size_t mib = 1024 * 1024;
+	static const size_t size[] = {16, 1000, 20000, 200000, 3 * 1024 * 1024, 64 * 1024 * 1024};
+	void* block[sizeof(size) / sizeof(size[0])];
+	for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+		block[isize] = rpmalloc_heap_alloc(heap, size[isize]);
+		if (!block[isize])
+			return test_fail("Allocation from configured heap failed");
+		memset(block[isize], 0x5a, size[isize]);
+		if (!heap_config_inside(block[isize]))
+			return test_fail("Block of configured heap not mapped by its memory interface");
+	}
+	void* plain = rpmalloc(1000);
+	if (!plain || heap_config_inside(plain))
+		return test_fail("Thread heap block mapped by the memory interface of a configured heap");
+	rpfree(plain);
+
+	// A huge block is unmapped when freed, not kept in the huge block cache, and grows within the interface
+	int unmapped = atomic_load(&heap_config_unmap_count);
+	rpmalloc_heap_free(heap, block[5]);
+	if (atomic_load(&heap_config_unmap_count) != unmapped + 1)
+		return test_fail("Huge block of configured heap not unmapped with its memory interface");
+	block[5] = rpmalloc_heap_alloc(heap, 32 * mib);
+	if (!block[5] || !heap_config_inside(block[5]))
+		return test_fail("Huge block of configured heap not mapped by its memory interface");
+	memset(block[5], 0x11, 32 * mib);
+	block[5] = rpmalloc_heap_realloc(heap, block[5], 160 * mib, 0);
+	if (!block[5] || !heap_config_inside(block[5]) || (((unsigned char*)block[5])[32 * mib - 1] != 0x11))
+		return test_fail("Huge block of configured heap not grown within its memory interface");
+	void* other = rpmalloc(32 * mib);
+	if (!other || heap_config_inside(other))
+		return test_fail("Huge block mapped by the memory interface of a configured heap reused");
+	rpfree(other);
+
+	rpmalloc_heap_free_all(heap);
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of configured heap not unmapped by free all");
+	rpmalloc_heap_release(heap);
+
+	// A released configured heap holding no memory is reused as a heap without configuration
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	void* reused_block = rpmalloc_heap_alloc(reused, 1000);
+	if (!reused_block || heap_config_inside(reused_block))
+		return test_fail("Heap reused after configured heap mapped by its memory interface");
+	rpmalloc_heap_free_all(reused);
+	rpmalloc_heap_release(reused);
+
+	// A configured heap whose blocks were all freed unmaps its memory with its interface on release, and its
+	// configuration entry is recycled
+	for (int iheap = 0; iheap < 50; ++iheap) {
+		heap = rpmalloc_heap_acquire_ex(&heap_config);
+		if (!heap)
+			return test_fail("Heap acquire with configuration failed");
+		void* freed[3] = {rpmalloc_heap_alloc(heap, 1000), rpmalloc_heap_alloc(heap, 200000),
+		                  rpmalloc_heap_alloc(heap, 4 * mib)};
+		for (int ifreed = 0; ifreed < 3; ++ifreed) {
+			if (!freed[ifreed] || !heap_config_inside(freed[ifreed]))
+				return test_fail("Allocation from configured heap failed");
+			rpmalloc_heap_free(heap, freed[ifreed]);
+		}
+		rpmalloc_heap_release(heap);
+		if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+			return test_fail("Memory of released configured heap without blocks not unmapped on release");
+	}
+
+	// A heap with an interface that commits and decommits commits its pages with it as they are used, decommits them
+	// with it on trim, and does not take decommitted pages as zero filled
+	{
+		rpmalloc_interface_t commit_interface = memory_interface;
+		commit_interface.memory_commit = heap_config_commit;
+		commit_interface.memory_decommit = heap_config_decommit;
+		rpmalloc_heap_config_t commit_config = {&commit_interface, 0};
+		rpmalloc_heap_t* commit_heap = rpmalloc_heap_acquire_ex(&commit_config);
+		if (!commit_heap)
+			return test_fail("Heap acquire with configuration failed");
+		int commits = atomic_load(&heap_config_commit_count);
+		void* blocks[64];
+		for (int iblock = 0; iblock < 64; ++iblock) {
+			blocks[iblock] = rpmalloc_heap_alloc(commit_heap, 200000);
+			if (!blocks[iblock] || !heap_config_inside(blocks[iblock]))
+				return test_fail("Allocation from configured heap failed");
+			memset(blocks[iblock], 0x77, 200000);
+		}
+		if (atomic_load(&heap_config_commit_count) == commits)
+			return test_fail("Pages of configured heap not committed with its memory interface");
+		for (int iblock = 0; iblock < 64; ++iblock)
+			rpmalloc_heap_free(commit_heap, blocks[iblock]);
+		int decommits = atomic_load(&heap_config_decommit_count);
+		rpmalloc_heap_trim(commit_heap);
+		if (atomic_load(&heap_config_decommit_count) == decommits)
+			return test_fail("Pages of configured heap not decommitted with its memory interface");
+		for (int iblock = 0; iblock < 64; ++iblock) {
+			unsigned char* zeroed = rpmalloc_heap_calloc(commit_heap, 1, 200000);
+			if (!zeroed)
+				return test_fail("Allocation from configured heap failed");
+			for (size_t ibyte = 0; ibyte < 200000; ibyte += 4093) {
+				if (zeroed[ibyte])
+					return test_fail("Zeroed block of configured heap holds old content");
+			}
+			blocks[iblock] = zeroed;
+		}
+		rpmalloc_heap_free_all(commit_heap);
+		rpmalloc_heap_release(commit_heap);
+	}
+
+	// A released configured heap holding memory is never handed to a thread
+	heap = rpmalloc_heap_acquire_ex(&heap_config);
+	void* kept = rpmalloc_heap_alloc(heap, 1000);
+	void* kept_huge = rpmalloc_heap_alloc(heap, 16 * mib);
+	if (!kept || !kept_huge || !heap_config_inside(kept) || !heap_config_inside(kept_huge))
+		return test_fail("Allocation from configured heap failed");
+	rpmalloc_heap_release(heap);
+	thread_arg targ;
+	targ.fn = heap_config_thread;
+	targ.arg = 0;
+	uintptr_t thread[8];
+	for (int ithread = 0; ithread < 8; ++ithread)
+		thread[ithread] = thread_run(&targ);
+	for (int ithread = 0; ithread < 8; ++ithread)
+		thread_join(thread[ithread]);
+	if (atomic_load(&heap_config_thread_inside))
+		return test_fail("Released configured heap handed to a thread");
+	// The huge block freed after its heap is released is still unmapped with the interface
+	unmapped = atomic_load(&heap_config_unmap_count);
+	rpfree(kept_huge);
+	if (atomic_load(&heap_config_unmap_count) != unmapped + 1)
+		return test_fail("Huge block of released configured heap not unmapped with its memory interface");
+	rpfree(kept);
+	rpmalloc_finalize();
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of released configured heap not unmapped at finalize");
+
+	// A heap with a page name names its mappings, the other heaps keep the global name
+	if (test_anon_names_supported()) {
+		rpmalloc_initialize(0);
+		rpmalloc_heap_config_t name_config = {0, "rpmalloc-heap-config-test"};
+		heap = rpmalloc_heap_acquire_ex(&name_config);
+		void* named[2] = {rpmalloc_heap_alloc(heap, 1000), rpmalloc_heap_alloc(heap, 16 * mib)};
+		plain = rpmalloc(1000);
+		uintptr_t start, end;
+		char perms[8], name[256];
+		for (int inamed = 0; inamed < 2; ++inamed) {
+			if (!named[inamed] ||
+			    !test_maps_find((uintptr_t)named[inamed], &start, &end, perms, name, sizeof(name)))
+				return test_fail("Mapping of named heap block not found");
+			if (!strstr(name, "rpmalloc-heap-config-test"))
+				return test_fail("Mapping of configured heap not named");
+		}
+		if (!plain || !test_maps_find((uintptr_t)plain, &start, &end, perms, name, sizeof(name)))
+			return test_fail("Mapping of thread heap block not found");
+		if (strstr(name, "rpmalloc-heap-config-test"))
+			return test_fail("Mapping of thread heap named by configured heap");
+		rpfree(plain);
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+		rpmalloc_finalize();
+	}
+	printf("Heap config tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_reserve_only(void) {
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// With reserve_only spans are mapped without access and pages are made accessible as they are committed, so the
+	// uncommitted part of a span cannot be touched. Decommitted pages keep their access, so a heap with free pages
+	// between used ones does not split its mappings
+	rpmalloc_config_t config = {0};
+	config.reserve_only = 1;
+	rpmalloc_initialize_config(0, &config);
+	if (!rpmalloc_config()->reserve_only) {
+		rpmalloc_finalize();
+		printf("Reserve only test skipped\n");
+		return 0;
+	}
+	enum { BLOCK_COUNT = 4096 };
+	static void* block[BLOCK_COUNT];
+	uint32_t seed = 0x12345;
+	void* first = rpmalloc(1000);
+	if (!first)
+		return test_fail("Allocation failed");
+	uintptr_t start, end;
+	char perms[8], name[256];
+	if (!test_maps_find((uintptr_t)first, &start, &end, perms, name, sizeof(name)) || (perms[0] != 'r'))
+		return test_fail("Committed page of reserve only span not accessible");
+	if (!test_maps_find(end, &start, &end, perms, name, sizeof(name)) || strncmp(perms, "---", 3))
+		return test_fail("Uncommitted part of reserve only span accessible");
+	for (int ipass = 0; ipass < 4; ++ipass) {
+		for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+			seed = seed * 1103515245 + 12345;
+			size_t size = (size_t)16 << ((seed >> 16) % 15);
+			block[iblock] = rpmalloc(size);
+			if (!block[iblock])
+				return test_fail("Allocation failed");
+			memset(block[iblock], (int)iblock, size);
+		}
+		for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock)
+			rpfree(block[iblock]);
+		rpmalloc_thread_trim();
+	}
+	// Every other small page of about a span freed and trimmed, decommitting the free pages between used ones, adds
+	// no mapping per page
+	{
+		enum { FRAG_COUNT = 60000 };
+		static void* frag[FRAG_COUNT];
+		for (int iblock = 0; iblock < FRAG_COUNT; ++iblock) {
+			frag[iblock] = rpmalloc(4000);
+			if (!frag[iblock])
+				return test_fail("Allocation failed");
+			memset(frag[iblock], 0x44, 4000);
+		}
+		int maps_before = test_maps_count();
+		for (int iblock = 0; iblock < FRAG_COUNT; ++iblock) {
+			if (((uintptr_t)frag[iblock] >> 16) & 1) {
+				rpfree(frag[iblock]);
+				frag[iblock] = 0;
+			}
+		}
+		rpmalloc_thread_trim();
+		int maps_after = test_maps_count();
+		if (maps_after > maps_before + 64)
+			return test_fail("Decommitted pages of reserve only spans split their mappings");
+		for (int iblock = 0; iblock < FRAG_COUNT; ++iblock)
+			rpfree(frag[iblock]);
+	}
+	// A huge block is committed as it grows in place
+	const size_t mib = 1024 * 1024;
+	unsigned char* huge = rpmalloc(64 * mib);
+	if (!huge)
+		return test_fail("Allocation failed");
+	memset(huge, 0x22, 64 * mib);
+	huge = rprealloc(huge, 200 * mib);
+	if (!huge || (huge[64 * mib - 1] != 0x22))
+		return test_fail("Reallocation failed");
+	memset(huge, 0x33, 200 * mib);
+	rpfree(huge);
+	rpfree(first);
+	rpmalloc_finalize();
+	// Spans mapped reserve-only are kept across the finalize, a configuration without reserve_only still commits
+	// their pages accessible
+	rpmalloc_initialize(0);
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		seed = seed * 1103515245 + 12345;
+		size_t size = (size_t)16 << ((seed >> 16) % 15);
+		block[iblock] = rpmalloc(size);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], (int)iblock, size);
+	}
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock)
+		rpfree(block[iblock]);
+	rpmalloc_finalize();
+	printf("Reserve only tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_heap_reset(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// A reset frees every block of a first class heap and keeps its pages committed, the next working set of the same
+	// shape is allocated from them without mapping memory or faulting in pages. Blocks of the reused pages do not
+	// overlap, and the heap is still freed and released as before
+	enum { BLOCK_COUNT = 2048 };
+	static unsigned char* block[BLOCK_COUNT];
+	static size_t block_size[BLOCK_COUNT];
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_global_statistics_t stats;
+	size_t mapped = 0;
+	long faults_first = 0;
+	for (int iteration = 0; iteration < 4; ++iteration) {
+		long faults = test_reset_faults();
+		uint32_t seed = 0x1234567U;
+		for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+			seed = seed * 1103515245U + 12345U;
+			// Sizes of every page type, a few aligned blocks and one huge block
+			size_t size = (size_t)16 << ((seed >> 16) % 14);
+			size += (seed >> 8) % size;
+			if (iblock == 7)
+				size = 8 * 1024 * 1024;
+			// Change the shape slightly between iterations, the pages are reused for other size classes
+			size += (size_t)iteration * 16;
+			block_size[iblock] = size;
+			if ((iblock % 64) == 3)
+				block[iblock] = rpmalloc_heap_aligned_alloc(heap, 256, size);
+			else
+				block[iblock] = rpmalloc_heap_alloc(heap, size);
+			if (!block[iblock])
+				return test_fail("Allocation failed");
+			memset(block[iblock], (iblock + iteration) & 0xFF, size);
+			if (iblock & 1)
+				rpmalloc_heap_free(heap, block[iblock - 1]);
+		}
+		for (int iblock = 1; iblock < BLOCK_COUNT; iblock += 2) {
+			unsigned char pattern = (unsigned char)((iblock + iteration) & 0xFF);
+			for (size_t ofs = 0; ofs < block_size[iblock]; ofs += 61) {
+				if (block[iblock][ofs] != pattern)
+					return test_fail("Blocks allocated after a heap reset overlap");
+			}
+		}
+		faults = test_reset_faults() - faults;
+		rpmalloc_heap_reset(heap);
+		rpmalloc_global_statistics(&stats);
+		if (!iteration) {
+			faults_first = faults;
+			mapped = stats.mapped;
+		} else {
+			// Statistics are only gathered with ENABLE_STATISTICS
+			if (stats.mapped > mapped)
+				return test_fail("Allocations after a heap reset mapped memory");
+			if (faults > (faults_first / 8))
+				return test_fail("Allocations after a heap reset faulted in pages");
+		}
+	}
+#if RPMALLOC_HEAP_STATISTICS
+	if (rpmalloc_heap_statistics(heap).allocated_size)
+		return test_fail("Allocated size not zero after heap reset");
+#endif
+#if RPMALLOC_HEAP_STATISTICS
+	// The pages a large working set left are decommitted once later, smaller working sets have not used them
+	// through a decommit window, the pages the small working set reuses stay committed
+	rpmalloc_heap_free_all(heap);
+	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
+		block[iblock] = rpmalloc_heap_alloc(heap, 16000);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		memset(block[iblock], 1, 16000);
+	}
+	rpmalloc_heap_reset(heap);
+	size_t committed_large = rpmalloc_heap_statistics(heap).committed_size;
+	for (int iteration = 0; iteration < 12; ++iteration) {
+		for (int iblock = 0; iblock < 32; ++iblock) {
+			block[iblock] = rpmalloc_heap_alloc(heap, 16000);
+			if (!block[iblock])
+				return test_fail("Allocation failed");
+			memset(block[iblock], 2, 16000);
+		}
+		rpmalloc_heap_reset(heap);
+		thread_sleep(100);
+	}
+	size_t committed_small = rpmalloc_heap_statistics(heap).committed_size;
+	// Pages are only decommitted with decommit enabled
+	if (!rpmalloc_config()->disable_decommit && ((committed_small + ((BLOCK_COUNT * 16000) / 2)) > committed_large))
+		return test_fail("Pages left by a large working set kept committed across heap resets");
+#endif
+
+	// Freed and released as before, and a reset heap holding spans is not handed to a first class request as empty
+	void* last = rpmalloc_heap_alloc(heap, 100);
+	if (!last)
+		return test_fail("Allocation failed");
+	rpmalloc_heap_reset(heap);
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+	printf("Heap reset tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && RPMALLOC_HEAP_STATISTICS
+typedef struct heap_statistics_arg_t {
+	void* block[64];
+	void* huge;
+} heap_statistics_arg_t;
+
+static void
+heap_statistics_free_thread(void* argp) {
+	heap_statistics_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	for (unsigned int iblock = 0; iblock < 64; ++iblock)
+		rpfree(arg->block[iblock]);
+	rpfree(arg->huge);
+	rpmalloc_thread_finalize();
+}
+#endif
+
+static int
+test_heap_statistics(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS && RPMALLOC_HEAP_STATISTICS
+	// Heap statistics count every allocated block once, including blocks freed by other threads once the owner
+	// collects them and huge blocks freed by any thread, and return to zero once the heap holds nothing
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	struct rpmalloc_heap_statistics_t stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size)
+		return test_fail("Allocated size not zero for new heap");
+
+	heap_statistics_arg_t arg;
+	for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+		arg.block[iblock] = rpmalloc_heap_alloc(heap, 64);
+		if (!arg.block[iblock])
+			return test_fail("Allocation failed");
+	}
+	void* local = rpmalloc_heap_alloc(heap, 1000);
+	arg.huge = rpmalloc_heap_alloc(heap, 8 * 1024 * 1024);
+	if (!local || !arg.huge)
+		return test_fail("Allocation failed");
+	size_t local_size = rpmalloc_usable_size(local);
+	size_t huge_size = rpmalloc_usable_size(arg.huge);
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size < (64 * 64) + local_size + huge_size)
+		return test_fail("Allocated size does not count all blocks");
+	if (stats.allocated_size > (64 * 64) + local_size + huge_size + 65536)
+		return test_fail("Allocated size counts more than the blocks");
+	if ((stats.committed_size < stats.allocated_size) || (stats.mapped_size < stats.committed_size))
+		return test_fail("Committed or mapped size smaller than allocated size");
+
+	thread_arg targ;
+	targ.fn = heap_statistics_free_thread;
+	targ.arg = &arg;
+	uintptr_t thread = thread_run(&targ);
+	thread_join(thread);
+
+	// The huge block is uncounted at once, the blocks freed to the heap pages when the owner collects them
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size >= (64 * 64) + local_size + huge_size)
+		return test_fail("Huge block freed by other thread still counted");
+	rpmalloc_heap_free(heap, local);
+	for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+		arg.block[iblock] = rpmalloc_heap_alloc(heap, 64);
+		if (!arg.block[iblock])
+			return test_fail("Allocation failed");
+	}
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size != 64 * 64)
+		return test_fail("Blocks freed by other thread not uncounted when collected");
+	for (unsigned int iblock = 0; iblock < 64; ++iblock)
+		rpmalloc_heap_free(heap, arg.block[iblock]);
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size)
+		return test_fail("Allocated size not zero with all blocks freed");
+
+	if (!rpmalloc_heap_alloc(heap, 64) || !rpmalloc_heap_alloc(heap, 4 * 1024 * 1024))
+		return test_fail("Allocation failed");
+	rpmalloc_heap_free_all(heap);
+	stats = rpmalloc_heap_statistics(heap);
+	if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+		return test_fail("Statistics not zero after free all");
+	rpmalloc_heap_release(heap);
+
+	// A reused heap starts from zero
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	if (!reused)
+		return test_fail("Heap acquire failed");
+	stats = rpmalloc_heap_statistics(reused);
+	if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+		return test_fail("Statistics not zero for reused heap");
+	rpmalloc_heap_release(reused);
+
+	// A heap released with a live huge block is handed to the next first class request, the block is no longer
+	// counted by it, also when it grows and is freed. Repeated, the cycle keeps reusing the same heap
+	for (int icycle = 0; icycle < 8; ++icycle) {
+		rpmalloc_heap_t* holder = rpmalloc_heap_acquire();
+		if (!holder)
+			return test_fail("Heap acquire failed");
+		if (icycle && (holder != reused))
+			return test_fail("Heap released with a live huge block not reused by a first class request");
+		reused = holder;
+		void* outlive = rpmalloc_heap_alloc(holder, 8 * 1024 * 1024);
+		if (!outlive)
+			return test_fail("Allocation failed");
+		rpmalloc_heap_release(holder);
+		rpmalloc_heap_t* next = rpmalloc_heap_acquire();
+		if (next != holder)
+			return test_fail("Heap released with a live huge block not reused by a first class request");
+		outlive = rprealloc(outlive, 12 * 1024 * 1024);
+		if (!outlive)
+			return test_fail("Reallocation failed");
+		stats = rpmalloc_heap_statistics(next);
+		if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+			return test_fail("Huge block of released heap counted by the heap reusing it");
+		rpfree(outlive);
+		stats = rpmalloc_heap_statistics(next);
+		if (stats.allocated_size || stats.committed_size || stats.mapped_size)
+			return test_fail("Free of huge block of released heap uncounted from the heap reusing it");
+		rpmalloc_heap_release(next);
+	}
+
+	// Blocks of a thread heap freed by another thread are counted until the owner collects them, then uncounted once
+	rpmalloc_heap_t* thread_heap = rpmalloc_get_heap_for_ptr(local = rpmalloc(16));
+	rpfree(local);
+	stats = rpmalloc_heap_statistics(thread_heap);
+	size_t baseline = stats.allocated_size;
+	static const size_t thread_size[4] = {64, 3000, 40000, 300000};
+	for (unsigned int isize = 0; isize < 4; ++isize) {
+		for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+			arg.block[iblock] = rpmalloc(thread_size[isize]);
+			if (!arg.block[iblock])
+				return test_fail("Allocation failed");
+		}
+		arg.huge = 0;
+		thread = thread_run(&targ);
+		thread_join(thread);
+		// Allocating again collects the blocks freed by the other thread
+		for (unsigned int iblock = 0; iblock < 64; ++iblock) {
+			arg.block[iblock] = rpmalloc(thread_size[isize]);
+			if (!arg.block[iblock])
+				return test_fail("Allocation failed");
+		}
+		for (unsigned int iblock = 0; iblock < 64; ++iblock)
+			rpfree(arg.block[iblock]);
+		stats = rpmalloc_heap_statistics(thread_heap);
+		if (stats.allocated_size != baseline)
+			return test_fail("Thread heap blocks freed by other thread not uncounted exactly once");
+	}
+	rpmalloc_finalize();
+	printf("Heap statistics tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_aligned_realloc_huge(void) {
+	// Aligned reallocation of a huge block with an alignment the huge block start satisfies takes the in place
+	// paths of unaligned reallocation, and accepts every alignment aligned allocation accepts
+	rpmalloc_initialize(0);
+	const size_t mib = 1024 * 1024;
+	const size_t span_size = 256 * mib;
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	unsigned char* block = rpaligned_alloc(64, 20 * mib);
+	if (!block || ((uintptr_t)block & 63))
+		return test_fail("Aligned huge allocation failed");
+	rpmalloc_global_statistics(&after);
+	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
+	// memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
+	int reserved = (after.mapped >= (before.mapped + span_size));
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
+		block[ofs] = (unsigned char)(ofs >> 12);
+
+	unsigned char* grown = rpaligned_realloc(block, 64, 40 * mib, 0, 0);
+	if (!grown || ((uintptr_t)grown & 63))
+		return test_fail("Aligned huge reallocation failed");
+	if (reserved && (grown != block))
+		return test_fail("Aligned huge block not grown in place within its mapping");
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096) {
+		if (grown[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned huge reallocation");
+	}
+
+	// Saves more than half and stays huge, shrinks in place
+	unsigned char* shrunk = rpaligned_realloc(grown, 256, 8 * mib, 0, 0);
+	if (shrunk != grown)
+		return test_fail("Aligned huge block not shrunk in place");
+	if (rpmalloc_usable_size(shrunk) >= 20 * mib)
+		return test_fail("Aligned huge block shrink kept its size");
+	for (size_t ofs = 0; ofs < 8 * mib; ofs += 4096) {
+		if (shrunk[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned huge shrink");
+	}
+
+	// The same size, and grow-or-fail to a size it fits, keep the block without copying
+	size_t usable = rpmalloc_usable_size(shrunk);
+	if (rpaligned_realloc(shrunk, 64, usable, 0, 0) != shrunk)
+		return test_fail("Aligned huge reallocation to the same size moved the block");
+	if (rpaligned_realloc(shrunk, 64, usable, 0, RPMALLOC_GROW_OR_FAIL) != shrunk)
+		return test_fail("Aligned huge grow-or-fail reallocation to the same size failed");
+	if (rprealloc(shrunk, usable) != shrunk)
+		return test_fail("Huge reallocation to the same size moved the block");
+	// A block realigned within its mapping is kept by grow-or-fail to a smaller size it fits
+	unsigned char* offset_block = rpaligned_alloc(4096, 20 * mib);
+	if (!offset_block || (rpaligned_realloc(offset_block, 64, 4 * mib, 0, RPMALLOC_GROW_OR_FAIL) != offset_block))
+		return test_fail("Aligned grow-or-fail shrink of a realigned huge block failed");
+	rpfree(offset_block);
+
+	// An alignment the huge block start does not satisfy moves the block
+	unsigned char* moved = rpaligned_realloc(shrunk, 64 * 1024, 16 * mib, 0, 0);
+	if (!moved || ((uintptr_t)moved & (64 * 1024 - 1)))
+		return test_fail("Aligned huge reallocation with large alignment failed");
+	for (size_t ofs = 0; ofs < 8 * mib; ofs += 4096) {
+		if (moved[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned huge reallocation with large alignment");
+	}
+	// Reallocated with a small alignment, the block moves to the huge block start
+	unsigned char* realigned = rpaligned_realloc(moved, 64, 12 * mib, 0, 0);
+	if (!realigned || ((uintptr_t)realigned & 63))
+		return test_fail("Aligned huge reallocation to small alignment failed");
+	for (size_t ofs = 0; ofs < 8 * mib; ofs += 4096) {
+		if (realigned[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned huge reallocation to small alignment");
+	}
+	rpfree(realigned);
+
+	// Grow-or-fail of a normal block to a huge size fails without touching the block
+	void* small = rpaligned_alloc(64, 1000);
+	if (rpaligned_realloc(small, 64, 8 * mib, 0, RPMALLOC_GROW_OR_FAIL))
+		return test_fail("Aligned grow-or-fail reallocation to huge size did not fail");
+	rpfree(small);
+
+	// Every alignment accepted by aligned allocation is accepted by aligned reallocation
+	const size_t alignment = 128 * 1024;
+	void* aligned = rpaligned_alloc(alignment, 1000);
+	if (!aligned || ((uintptr_t)aligned & (alignment - 1)))
+		return test_fail("Aligned allocation with 128KiB alignment failed");
+	void* realloced = rpaligned_realloc(aligned, alignment, 300 * 1024, 0, 0);
+	if (!realloced || ((uintptr_t)realloced & (alignment - 1)))
+		return test_fail("Aligned reallocation with 128KiB alignment failed");
+	errno = 0;
+	if (rpaligned_realloc(realloced, RPMALLOC_MAX_ALIGNMENT, 1000, 0, 0) || (errno != EINVAL))
+		return test_fail("Aligned reallocation with alignment beyond the limit did not fail");
+	rpfree(realloced);
+	rpmalloc_finalize();
+	printf("Aligned huge reallocation tests passed\n");
+	return 0;
+}
+
+static void
+heap_block_share_free_thread(void* arg) {
+	void** blocks = arg;
+	for (unsigned int i = 0; i < 64; ++i)
+		rpfree(blocks[i]);
+	thread_exit(0);
+}
+
+static int
+test_heap_block_share(void) {
+	// Without statistics two heaps are carved from each 4KiB heap block. Heaps sharing a block must stay apart: blocks
+	// written through one, frees from other threads into it and its free all and release leave the other untouched
+	rpmalloc_initialize(0);
+	enum { HEAPS = 6, BLOCKS = 64 };
+	static const size_t sizes[4] = {16, 1000, 20000, 200000};
+	rpmalloc_heap_t* heap[HEAPS];
+	static void* block[HEAPS][BLOCKS];
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		heap[iheap] = rpmalloc_heap_acquire();
+		if (!heap[iheap])
+			return test_fail("Failed to acquire heap");
+	}
+	unsigned int ia = HEAPS, ib = HEAPS;
+	for (unsigned int i = 0; (i < HEAPS) && (ia == HEAPS); ++i) {
+		for (unsigned int j = i + 1; j < HEAPS; ++j) {
+			if (((uintptr_t)heap[i] >> 12) == ((uintptr_t)heap[j] >> 12)) {
+				ia = i;
+				ib = j;
+				break;
+			}
+		}
+	}
+#if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
+	if (ia == HEAPS)
+		return test_fail("No two heaps share a heap block");
+	uintptr_t distance = (uintptr_t)heap[ia] > (uintptr_t)heap[ib] ? (uintptr_t)heap[ia] - (uintptr_t)heap[ib] :
+	                                                                 (uintptr_t)heap[ib] - (uintptr_t)heap[ia];
+	if (distance != 2048)
+		return test_fail("Heaps sharing a heap block are not 2KiB apart");
+#endif
+	if (ia == HEAPS) {
+		// Heaps with statistics take a block each, the remaining checks still hold for two heaps
+		ia = 0;
+		ib = 1;
+	}
+
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		for (unsigned int i = 0; i < BLOCKS; ++i) {
+			size_t size = sizes[i % 4];
+			block[iheap][i] = rpmalloc_heap_alloc(heap[iheap], size);
+			if (!block[iheap][i])
+				return test_fail("Failed to allocate from heap");
+			memset(block[iheap][i], (int)(0x10 + iheap), size);
+		}
+	}
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		for (unsigned int j = 0; j < BLOCKS; ++j) {
+			if (((uintptr_t)block[ia][i] >> 16) == ((uintptr_t)block[ib][j] >> 16))
+				return test_fail("Heaps sharing a heap block allocated from the same page");
+		}
+	}
+
+	// Another thread frees every block of the first heap into its thread free lists
+	thread_arg targ;
+	targ.fn = heap_block_share_free_thread;
+	targ.arg = block[ia];
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Free thread failed");
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		const unsigned char* ptr = block[ib][i];
+		for (size_t ibyte = 0; ibyte < sizes[i % 4]; ++ibyte) {
+			if (ptr[ibyte] != (unsigned char)(0x10 + ib))
+				return test_fail("Block of a heap sharing a heap block overwritten by cross-thread frees");
+		}
+	}
+	// The first heap reuses its blocks, the second keeps allocating new ones
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		size_t size = sizes[i % 4];
+		block[ia][i] = rpmalloc_heap_alloc(heap[ia], size);
+		void* extra = rpmalloc_heap_alloc(heap[ib], size);
+		if (!block[ia][i] || !extra)
+			return test_fail("Failed to allocate from heap");
+		memset(block[ia][i], 0x5a, size);
+		memset(extra, 0xa5, size);
+	}
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		const unsigned char* ptr = block[ib][i];
+		for (size_t ibyte = 0; ibyte < sizes[i % 4]; ++ibyte) {
+			if (ptr[ibyte] != (unsigned char)(0x10 + ib))
+				return test_fail("Block of a heap sharing a heap block overwritten by the other heap");
+		}
+	}
+
+	// Free all and release the first heap, a heap acquired after it takes its place
+	rpmalloc_heap_free_all(heap[ia]);
+	rpmalloc_heap_release(heap[ia]);
+	heap[ia] = rpmalloc_heap_acquire();
+	if (!heap[ia])
+		return test_fail("Failed to acquire heap");
+	for (unsigned int i = 0; i < BLOCKS; ++i) {
+		size_t size = sizes[i % 4];
+		void* ptr = rpmalloc_heap_alloc(heap[ia], size);
+		if (!ptr)
+			return test_fail("Failed to allocate from heap");
+		memset(ptr, 0x77, size);
+	}
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		if (iheap == ia)
+			continue;
+		for (unsigned int i = 0; i < BLOCKS; ++i) {
+			const unsigned char* ptr = block[iheap][i];
+			for (size_t ibyte = 0; ibyte < sizes[i % 4]; ++ibyte) {
+				if (ptr[ibyte] != (unsigned char)(0x10 + iheap))
+					return test_fail("Block of a heap overwritten after the release of a heap sharing its heap block");
+			}
+		}
+	}
+	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
+		rpmalloc_heap_free_all(heap[iheap]);
+		rpmalloc_heap_release(heap[iheap]);
+	}
+
+	rpmalloc_finalize();
+	printf("Heap block share tests passed\n");
+	return 0;
+}
+
+static int
 test_heapless_free(void) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	// Blocks freed by a thread without a heap must take the generic cross-thread path. The free fast path
@@ -1655,13 +2907,51 @@ test_huge_pages_alloc(void) {
 }
 
 static int
+test_initialize_already(void) {
+	// rpmalloc_initialize_config tells a configuration it applied from one it did not, because the allocator was
+	// already initialized, and copies back the configuration in effect either way
+	rpmalloc_initialize(0);
+	rpmalloc_config_t config = {0};
+	config.disable_decommit = !rpmalloc_config()->disable_decommit;
+	int result = rpmalloc_initialize_config(0, &config);
+	if (result != RPMALLOC_ALREADY_INITIALIZED)
+		return test_fail("Initialize of an initialized allocator did not report it");
+	if (config.disable_decommit != rpmalloc_config()->disable_decommit)
+		return test_fail("Initialize did not copy back the configuration in effect");
+	if (rpmalloc_initialize(0) != 0)
+		return test_fail("Initialize without a configuration of an initialized allocator did not return zero");
+	rpmalloc_finalize();
+#if !RPMALLOC_TEST_OVERRIDE
+	// Applied once the allocator is finalized
+	memset(&config, 0, sizeof(config));
+	config.disable_decommit = 1;
+	result = rpmalloc_initialize_config(0, &config);
+	if (result != 0)
+		return test_fail("Initialize of a finalized allocator did not apply the configuration");
+	if (!config.disable_decommit || !rpmalloc_config()->disable_decommit)
+		return test_fail("Initialize did not apply the configuration");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#endif
+	printf("Initialize already initialized tests passed\n");
+	return 0;
+}
+
+static int
 test_huge_pages(void) {
 	rpmalloc_config_t config = {0};
 	config.enable_huge_pages = 1;
 
 	// Explicit huge pages now fail initialization when no huge pages are available on the
 	// system, rather than silently falling back to normal pages behind a huge page size.
-	if (rpmalloc_initialize_config(0, &config) != 0) {
+	int init_result = rpmalloc_initialize_config(0, &config);
+	if (init_result == RPMALLOC_ALREADY_INITIALIZED) {
+		printf("Huge pages test skipped (allocator already initialized)\n");
+		return 0;
+	}
+	if (init_result != 0) {
 		printf("Huge pages test skipped (huge pages not supported)\n");
 		return 0;
 	}
@@ -2968,6 +4258,232 @@ test_map_fail_thread(void* argp) {
 }
 #endif
 
+#if !defined(_WIN32) && !RPMALLOC_TEST_OVERRIDE
+// Memory interface counting the decommit calls and bytes
+static size_t test_count_decommit_calls;
+static size_t test_count_decommit_bytes;
+
+static int
+test_count_decommit(void* address, size_t size) {
+	++test_count_decommit_calls;
+	test_count_decommit_bytes += size;
+	return madvise(address, size, MADV_DONTNEED);
+}
+
+static int
+test_decommit_burst(rpmalloc_heap_t* heap, size_t block_count) {
+	enum { BLOCK_MAX = 32768 };
+	static void* block[BLOCK_MAX];
+	for (size_t iblock = 0; iblock < block_count; ++iblock) {
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, 1000) : rpmalloc(1000);
+		if (!block[iblock])
+			return test_fail("Allocation failed");
+		*(volatile char*)block[iblock] = 1;
+	}
+	for (size_t iblock = 0; iblock < block_count; ++iblock) {
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
+	return 0;
+}
+#endif
+
+static int
+test_decommit_policy(void) {
+#if !defined(_WIN32) && !RPMALLOC_TEST_OVERRIDE
+	// Contiguous free pages are decommitted with one call. A heap with the off policy decommits no free page until a
+	// collect, also past the decommit delay, and a heap with the immediate policy decommits free pages beyond the
+	// retain count as they are freed. Skipped when the interface is not in use
+	rpmalloc_interface_t iface = {0};
+	iface.memory_map = test_keep_map;
+	iface.memory_unmap = test_map_fail_unmap;
+	iface.memory_commit = test_map_fail_commit;
+	iface.memory_decommit = test_count_decommit;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	rpmalloc_initialize_config(&iface, &config);
+	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+		rpmalloc_finalize();
+		printf("Decommit policy test skipped\n");
+		return 0;
+	}
+	// 32 MiB of 1000 byte blocks in 64KiB pages
+	const size_t block_count = 32768;
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_OFF);
+	test_count_decommit_calls = 0;
+	if (test_decommit_burst(heap, block_count))
+		return -1;
+	thread_sleep(400);
+	if (test_decommit_burst(heap, 1024))
+		return -1;
+	if (test_count_decommit_calls)
+		return test_fail("Heap with decommit policy off decommitted free pages");
+	// Nor are they traded for a new page of another page type
+	void* other_type = rpmalloc_heap_alloc(heap, 100000);
+	if (!other_type)
+		return test_fail("Allocation failed");
+	if (test_count_decommit_calls)
+		return test_fail("Heap with decommit policy off decommitted free pages for a page of another type");
+	rpmalloc_heap_free(heap, other_type);
+	// Setting the policy the heap has changes nothing
+	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_OFF);
+	if (test_count_decommit_calls)
+		return test_fail("Setting the same decommit policy decommitted free pages");
+
+	// A trim decommits the free pages beyond the retain count, contiguous pages with one call
+	test_count_decommit_bytes = 0;
+	rpmalloc_heap_trim(heap);
+	if (test_count_decommit_bytes < (16 * 1024 * 1024))
+		return test_fail("Trim did not decommit the free pages");
+	if ((test_count_decommit_bytes / test_count_decommit_calls) < (4 * 65536))
+		return test_fail("Contiguous free pages not decommitted together");
+
+	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_IMMEDIATE);
+	test_count_decommit_calls = 0;
+	test_count_decommit_bytes = 0;
+	if (test_decommit_burst(heap, block_count))
+		return -1;
+	if (test_count_decommit_bytes < (16 * 1024 * 1024))
+		return test_fail("Heap with immediate decommit policy kept free pages committed");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+#endif
+
+	// The thread heap policy
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_OFF);
+	test_count_decommit_calls = 0;
+	if (test_decommit_burst(0, block_count))
+		return -1;
+	if (test_count_decommit_calls)
+		return test_fail("Thread heap with decommit policy off decommitted free pages");
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_DEFAULT);
+	test_count_decommit_calls = 0;
+	test_count_decommit_bytes = 0;
+	rpmalloc_thread_collect();
+	if (test_count_decommit_bytes < (16 * 1024 * 1024))
+		return test_fail("Collect did not decommit the free pages of the thread heap");
+	if ((test_count_decommit_bytes / test_count_decommit_calls) < (4 * 65536))
+		return test_fail("Contiguous free pages of the thread heap not decommitted together");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Decommit policy tests passed\n");
+#endif
+	return 0;
+}
+
+#if defined(__linux__) && ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+#include <sys/wait.h>
+// Memory interface blocking a map while test_overlap_map_block is set, until the process exits
+static atomic_int test_overlap_map_block;
+static atomic_int test_overlap_map_reached;
+
+static void*
+test_overlap_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	if (atomic_load(&test_overlap_map_block)) {
+		atomic_store(&test_overlap_map_reached, 1);
+		for (;;)
+			thread_sleep(1000);
+	}
+	return test_keep_map(size, alignment, offset, mapped_size);
+}
+
+static void
+test_overlap_thread(void* argp) {
+	// Holds the heap in use while the map of the huge block blocks
+	rpmalloc_heap_alloc(argp, 64 * 1024 * 1024);
+}
+
+typedef struct test_turns_arg_t {
+	rpmalloc_heap_t* heap;
+	void* block[16];
+	int free;
+} test_turns_arg_t;
+
+static void
+test_turns_thread(void* argp) {
+	test_turns_arg_t* arg = argp;
+	for (int iblock = 0; iblock < 16; ++iblock) {
+		if (arg->free)
+			rpfree(arg->block[iblock]);
+		else
+			arg->block[iblock] = rpmalloc_heap_alloc(arg->heap, 64 + (size_t)iblock * 1000);
+	}
+	rpmalloc_thread_finalize();
+}
+#endif
+
+static int
+test_heap_overlap_assert(void) {
+#if defined(__linux__) && ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+	// A first class heap used by two threads at once asserts in asserts builds, while threads taking turns on a heap
+	// and freeing its blocks through rpfree do not
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	test_turns_arg_t arg;
+	arg.heap = heap;
+	arg.free = 0;
+	thread_arg targ;
+	targ.fn = test_turns_thread;
+	targ.arg = &arg;
+	thread_join(thread_run(&targ));
+	arg.free = 1;
+	thread_join(thread_run(&targ));
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid < 0)
+		return test_fail("Fork failed");
+	if (!pid) {
+		// Quiet the expected assert message
+		int null_fd = open("/dev/null", O_WRONLY);
+		if (null_fd >= 0)
+			dup2(null_fd, 2);
+		rpmalloc_interface_t iface = {0};
+		iface.memory_map = test_overlap_map;
+		iface.memory_unmap = test_map_fail_unmap;
+		iface.memory_commit = test_map_fail_commit;
+		iface.memory_decommit = test_map_fail_decommit;
+		rpmalloc_initialize(&iface);
+		rpmalloc_heap_t* shared = rpmalloc_heap_acquire();
+		// The span of the small block is mapped before maps block, the overlapping allocation needs no map
+		void* first = rpmalloc_heap_alloc(shared, 16);
+		if (!shared || !first)
+			_exit(2);
+		atomic_store(&test_overlap_map_block, 1);
+		targ.fn = test_overlap_thread;
+		targ.arg = shared;
+		thread_run(&targ);
+		while (!atomic_load(&test_overlap_map_reached))
+			thread_sleep(1);
+		rpmalloc_heap_alloc(shared, 16);
+		_exit(0);
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) != pid)
+		return test_fail("Wait for child failed");
+	if (!WIFSIGNALED(status) || (WTERMSIG(status) != SIGABRT))
+		return test_fail("First class heap used by two threads at once did not assert");
+	printf("Heap overlap assert tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_heap_map_fail(void) {
 #if !defined(_WIN32) && RPMALLOC_FIRST_CLASS_HEAPS
@@ -3033,6 +4549,230 @@ test_heap_map_fail(void) {
 	rpmalloc_finalize();
 #endif
 	printf("Heap map fail tests passed\n");
+	return 0;
+}
+
+#if defined(__linux__)
+#include <sys/resource.h>
+static size_t test_remap_fail_calls;
+
+static int
+test_remap_fail_callback(size_t size) {
+	(void)sizeof(size);
+	++test_remap_fail_calls;
+	return 0;
+}
+#endif
+
+static int
+test_huge_remap_fail(void) {
+// The fallback reuses a cached mapping, which needs the huge block cache
+#if defined(__linux__) && !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+	// A huge block growing through mremap maps its target first. When that map fails the reallocation falls back to
+	// allocate, copy and free, which reuses a cached mapping here, so the map fail callback must not be called for the
+	// failed target map of a reallocation that succeeds. Decommit is disabled so the block has no reserved range to
+	// grow into in place. Skipped when the configuration is not in use (the allocator was initialized by another
+	// allocation, as with the standard library override)
+	rpmalloc_interface_t iface = {0};
+	iface.map_fail_callback = test_remap_fail_callback;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	config.disable_decommit = 1;
+	config.disable_thp = 0;
+	rpmalloc_initialize_config(&iface, &config);
+	if (!rpmalloc_config()->disable_decommit || rpmalloc_config()->enable_huge_pages) {
+		rpmalloc_finalize();
+		printf("Huge remap fail test skipped\n");
+		return 0;
+	}
+	const size_t mib = 1024 * 1024;
+	unsigned char* block = rpmalloc(64 * mib);
+	void* cached = rpmalloc(128 * mib);
+	if (!block || !cached)
+		return test_fail("Allocation failed");
+	for (size_t ofs = 0; ofs < 64 * mib; ofs += 4096)
+		block[ofs] = (unsigned char)(ofs >> 12);
+	rpfree(cached);
+
+	// Leave room for the cached mapping only, not for the remap target of the span size alignment
+	struct rlimit saved;
+	getrlimit(RLIMIT_AS, &saved);
+	char statm[128] = {0};
+	int fd = open("/proc/self/statm", O_RDONLY);
+	if (fd < 0)
+		return test_fail("Failed to read address space size");
+	ssize_t got = read(fd, statm, sizeof(statm) - 1);
+	close(fd);
+	if (got <= 0)
+		return test_fail("Failed to read address space size");
+	struct rlimit limit = saved;
+	limit.rlim_cur = (rlim_t)(strtoull(statm, 0, 10) * (unsigned long long)sysconf(_SC_PAGESIZE)) + 128 * mib;
+	if ((saved.rlim_cur != RLIM_INFINITY) && (limit.rlim_cur > saved.rlim_cur))
+		limit.rlim_cur = saved.rlim_cur;
+	setrlimit(RLIMIT_AS, &limit);
+	test_remap_fail_calls = 0;
+	unsigned char* grown = rprealloc(block, 100 * mib);
+	setrlimit(RLIMIT_AS, &saved);
+	if (!grown)
+		return test_fail("Reallocation failed with a cached mapping to reuse");
+	for (size_t ofs = 0; ofs < 64 * mib; ofs += 4096) {
+		if (grown[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Reallocation lost the block content");
+	}
+	if (test_remap_fail_calls)
+		return test_fail("Map fail callback called for the remap target of a reallocation that succeeded");
+	rpfree(grown);
+	rpmalloc_finalize();
+	// The configuration is kept for the next initialization without one, restore the default
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#endif
+	printf("Huge remap fail tests passed\n");
+	return 0;
+}
+
+#if defined(__linux__)
+static long
+test_minor_faults(void) {
+	struct rusage usage;
+	getrusage(RUSAGE_SELF, &usage);
+	return usage.ru_minflt;
+}
+
+static void
+test_fill_pages(unsigned char* block, size_t size, unsigned char seed) {
+	for (size_t ofs = 0; ofs < size; ofs += 4096)
+		block[ofs] = (unsigned char)((ofs >> 12) + seed);
+}
+
+static int
+test_check_pages(const unsigned char* block, size_t size, unsigned char seed) {
+	for (size_t ofs = 0; ofs < size; ofs += 4096) {
+		if (block[ofs] != (unsigned char)((ofs >> 12) + seed))
+			return 0;
+	}
+	return 1;
+}
+#endif
+
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS
+static unsigned char* huge_grow_thread_block;
+static rpmalloc_heap_t* huge_grow_thread_owner;
+
+static void
+huge_grow_thread(void* arg) {
+	(void)sizeof(arg);
+	// The first call of the thread, which has no heap of its own yet, grows a block of another thread by its size
+	// while a fitting cached mapping is free. It skips the cache and grows the block with a remap, or allocates it on
+	// the regular path, which gives the thread a heap
+	const size_t mib = 1024 * 1024;
+	unsigned char* grown = rprealloc(huge_grow_thread_block, 420 * mib);
+	if (!grown || !test_check_pages(grown, 200 * mib, 5))
+		thread_exit(1);
+	test_fill_pages(grown + 200 * mib, 220 * mib, 6);
+	// The block grows in place, keeping its heap, or is allocated by the heap the thread was given, never by the
+	// fallback heap of a thread without a heap
+	void* small = rpmalloc(16);
+	rpmalloc_heap_t* owner = rpmalloc_get_heap_for_ptr(grown);
+	int owned = small && ((owner == huge_grow_thread_owner) || (owner == rpmalloc_get_heap_for_ptr(small)));
+	rpfree(small);
+	huge_grow_thread_block = grown;
+	if (!owned)
+		thread_exit(2);
+	thread_exit(0);
+}
+#endif
+
+static int
+test_huge_grow(void) {
+#if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS
+	// A huge block of a first class heap that cannot grow in place within its mapping grows with mremap like a block
+	// of a thread heap, staying in the huge span list the heap frees. A block of any heap grows into a cached mapping
+	// that fits, already committed, before mapping a new one
+	const size_t mib = 1024 * 1024;
+	rpmalloc_config_t config = {0};
+	if (rpmalloc_initialize_config(0, &config) != 0) {
+		printf("Huge grow test skipped\n");
+		return 0;
+	}
+	if (config.enable_huge_pages) {
+		rpmalloc_finalize();
+		printf("Huge grow test skipped\n");
+		return 0;
+	}
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	unsigned char* other = rpmalloc_heap_alloc(heap, 8 * mib);
+	unsigned char* block = rpmalloc_heap_alloc(heap, 250 * mib);
+	unsigned char* last = rpmalloc_heap_alloc(heap, 8 * mib);
+	if (!other || !block || !last)
+		return test_fail("Huge allocation failed");
+	test_fill_pages(block, 250 * mib, 1);
+	// Beyond the span size reserved for the block, the block cannot grow in place
+	long faults = test_minor_faults();
+	unsigned char* grown = rpmalloc_heap_realloc(heap, block, 300 * mib, 0);
+	faults = test_minor_faults() - faults;
+	if (!grown)
+		return test_fail("Huge reallocation failed");
+	if (!test_check_pages(grown, 250 * mib, 1))
+		return test_fail("Data not preserved by huge block growth");
+	// Copying faults in every page of the new mapping, a remap none of the moved pages
+	if (faults > 4096)
+		return test_fail("First class heap huge block not grown with mremap");
+	test_fill_pages(grown + 250 * mib, 50 * mib, 2);
+	// The heap frees the grown block, the list links of the moved span and its neighbors are fixed up
+	rpmalloc_heap_free(heap, other);
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+
+	// A freed, cached mapping that fits the grown size is used instead of a remap. The block grows by its size, so
+	// the cache is preferred with transparent huge pages too
+	unsigned char* cached = rpmalloc(500 * mib);
+	block = rpmalloc(200 * mib);
+	if (!cached || !block)
+		return test_fail("Huge allocation failed");
+	test_fill_pages(cached, 500 * mib, 3);
+	test_fill_pages(block, 200 * mib, 4);
+	rpfree(cached);
+	faults = test_minor_faults();
+	grown = rprealloc(block, 420 * mib);
+	faults = test_minor_faults() - faults;
+	if (!grown)
+		return test_fail("Huge reallocation failed");
+	if (!test_check_pages(grown, 200 * mib, 4))
+		return test_fail("Data not preserved by huge block growth into cached mapping");
+	if (grown != cached)
+		return test_fail("Huge block not grown into a fitting cached mapping");
+	if (faults > 4096)
+		return test_fail("Huge block growth into a cached mapping faulted in pages");
+	rpfree(grown);
+
+	// A thread without a heap of its own does not grow a block into a cached mapping on the fallback heap
+	cached = rpmalloc(500 * mib);
+	block = rpmalloc(200 * mib);
+	if (!cached || !block)
+		return test_fail("Huge allocation failed");
+	test_fill_pages(cached, 500 * mib, 3);
+	test_fill_pages(block, 200 * mib, 5);
+	rpfree(cached);
+	huge_grow_thread_block = block;
+	huge_grow_thread_owner = rpmalloc_get_heap_for_ptr(block);
+	thread_arg targ;
+	targ.fn = huge_grow_thread;
+	targ.arg = 0;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Huge block growth from a thread without a heap failed");
+	grown = huge_grow_thread_block;
+	if (!test_check_pages(grown, 200 * mib, 5) || !test_check_pages(grown + 200 * mib, 220 * mib, 6))
+		return test_fail("Data not preserved by huge block growth from a thread without a heap");
+	rpfree(grown);
+	rpmalloc_finalize();
+	printf("Huge grow tests passed\n");
+#endif
 	return 0;
 }
 
@@ -5231,6 +6971,102 @@ orphan_delay_end(void) {
 }
 #endif
 
+#if RPMALLOC_TEST_YIELD_POINTS
+// Test builds count the released heaps the orphan passes walk
+extern atomic_uint rpmalloc_test_orphan_pass_walked;
+#endif
+
+static int
+test_orphan_pass_first_class(void) {
+#if RPMALLOC_TEST_YIELD_POINTS
+	// First class heaps are never orphaned. A heap release must not walk the released first class heaps in its orphan
+	// pass, the pass of every release and thread exit would otherwise take time linear in the first class heaps
+	// released before it
+	rpmalloc_initialize(0);
+	orphan_delay_begin(0);
+	enum { CYCLES = 1000 };
+	static void* kept[CYCLES];
+	for (unsigned int icycle = 0; icycle < CYCLES; ++icycle) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		if (!heap)
+			return test_fail("Heap acquire failed");
+		// The heap is released holding a live block, so it is kept in the queue of released first class heaps
+		void* block = rpmalloc_heap_alloc(heap, 64);
+		if (!block)
+			return test_fail("Allocation failed");
+		kept[icycle] = block;
+		rpmalloc_heap_release(heap);
+	}
+	unsigned int walked_before = atomic_load(&rpmalloc_test_orphan_pass_walked);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	rpmalloc_heap_release(heap);
+	unsigned int walked = atomic_load(&rpmalloc_test_orphan_pass_walked) - walked_before;
+	orphan_delay_end();
+	for (unsigned int icycle = 0; icycle < CYCLES; ++icycle)
+		rpfree(kept[icycle]);
+	// The queue holds the released thread heaps of earlier tests, orphaned in batches as the pass advances
+	if (walked >= (CYCLES / 4)) {
+		printf("Orphan pass walked %u released heaps\n", walked);
+		return test_fail("Heap release walked the released first class heaps");
+	}
+	rpmalloc_finalize();
+#endif
+	printf("Orphan pass first class heap tests passed\n");
+	return 0;
+}
+
+#if RPMALLOC_TEST_YIELD_POINTS
+static atomic_uint orphan_burst_ready;
+static atomic_uint orphan_burst_go;
+
+static void
+orphan_burst_thread(void* argp) {
+	(void)sizeof(argp);
+	void* block = rpmalloc(64);
+	atomic_fetch_add(&orphan_burst_ready, 1);
+	while (!atomic_load(&orphan_burst_go))
+		thread_yield();
+	rpfree(block);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+#endif
+
+static int
+test_orphan_pass_burst(void) {
+#if RPMALLOC_TEST_YIELD_POINTS
+	// A burst of thread exits releases heaps all within the orphan delay. The orphan pass of each release must stop at
+	// the first heap released within the delay instead of walking every queued heap, which made a burst take time
+	// quadratic in the number of exiting threads under the heap lock
+	rpmalloc_initialize(0);
+	orphan_delay_begin(100000);
+	enum { THREADS = 64 };
+	uintptr_t thread[THREADS];
+	thread_arg targ;
+	targ.fn = orphan_burst_thread;
+	targ.arg = 0;
+	atomic_store(&orphan_burst_ready, 0);
+	atomic_store(&orphan_burst_go, 0);
+	for (unsigned int ithread = 0; ithread < THREADS; ++ithread)
+		thread[ithread] = thread_run(&targ);
+	while (atomic_load(&orphan_burst_ready) < THREADS)
+		thread_yield();
+	unsigned int walked_before = atomic_load(&rpmalloc_test_orphan_pass_walked);
+	atomic_store(&orphan_burst_go, 1);
+	for (unsigned int ithread = 0; ithread < THREADS; ++ithread)
+		thread_join(thread[ithread]);
+	unsigned int walked = atomic_load(&rpmalloc_test_orphan_pass_walked) - walked_before;
+	orphan_delay_end();
+	if (walked > (THREADS * 2)) {
+		printf("Orphan passes of %u thread exits walked %u released heaps\n", (unsigned int)THREADS, walked);
+		return test_fail("Orphan pass walked the heaps released within the orphan delay");
+	}
+	rpmalloc_finalize();
+#endif
+	printf("Orphan pass burst tests passed\n");
+	return 0;
+}
+
 #if !RPMALLOC_TEST_OVERRIDE
 enum { ORPHAN_PAGES = 40, ORPHAN_BLOCKS_PER_PAGE = 18, ORPHAN_BLOCKS = ORPHAN_PAGES * ORPHAN_BLOCKS_PER_PAGE };
 static void* orphan_block[ORPHAN_BLOCKS];
@@ -5272,9 +7108,24 @@ static void
 orphan_hold_thread(void* arg) {
 	(void)sizeof(arg);
 	rpfree(rpmalloc(16));
+	atomic_store(&orphan_hold, 2);
 	while (atomic_load(&orphan_hold))
 		thread_sleep(1);
 	thread_exit(0);
+}
+
+//! Start a thread holding a heap until orphan_hold is cleared. Returns once it has the heap, or it could start late
+//  and take over the heap another thread released
+static uintptr_t
+orphan_hold_begin(void) {
+	atomic_store(&orphan_hold, 1);
+	thread_arg hold_arg;
+	hold_arg.fn = orphan_hold_thread;
+	hold_arg.arg = 0;
+	uintptr_t hold = thread_run(&hold_arg);
+	while (atomic_load(&orphan_hold) != 2)
+		thread_sleep(1);
+	return hold;
 }
 
 static void
@@ -5326,13 +7177,9 @@ test_orphan_pages(void) {
 	test_initialize_unmapped();
 	unsigned int orphan_wait = orphan_delay_begin(20);
 	orphan_reused = 0;
-	atomic_store(&orphan_hold, 1);
 	// A second thread holds a heap until the allocating thread has released its heap, then releases its heap on
 	// top of it, so the heap of the allocating thread stays below in the queue
-	thread_arg hold_arg;
-	hold_arg.fn = orphan_hold_thread;
-	hold_arg.arg = 0;
-	uintptr_t hold = thread_run(&hold_arg);
+	uintptr_t hold = orphan_hold_begin();
 	thread_arg targ;
 	targ.fn = orphan_alloc_thread;
 	targ.arg = 0;
@@ -5367,6 +7214,158 @@ test_orphan_pages(void) {
 
 	rpmalloc_finalize();
 	printf("Orphan page tests passed\n");
+	return 0;
+}
+
+static int orphan_refill_own_first;
+
+static void
+orphan_refill_thread(void* arg) {
+	(void)sizeof(arg);
+	static void* block[ORPHAN_BLOCKS];
+	// Free pages of the small page type through blocks of another size class, so the heap has free pages of its
+	// own when it first needs a page for the size class of the orphan pages
+	enum { FILL_BLOCKS = 3 * 32 };
+	static void* fill[FILL_BLOCKS];
+	for (unsigned int i = 0; i < FILL_BLOCKS; ++i) {
+		fill[i] = rpmalloc(2000);
+		if (!fill[i])
+			thread_exit(1);
+	}
+	for (unsigned int i = 0; i < FILL_BLOCKS; ++i)
+		rpfree(fill[i]);
+	for (unsigned int i = 0; i < ORPHAN_BLOCKS; ++i) {
+		block[i] = rpmalloc(3500);
+		if (!block[i])
+			thread_exit(1);
+		uintptr_t page = (uintptr_t)block[i] & ~(uintptr_t)(64 * 1024 - 1);
+		int in_orphan = 0;
+		for (unsigned int iorphan = 1; iorphan < ORPHAN_BLOCKS; iorphan += 2)
+			in_orphan |= (((uintptr_t)orphan_block[iorphan] & ~(uintptr_t)(64 * 1024 - 1)) == page);
+		if (!i)
+			orphan_refill_own_first = !in_orphan;
+		orphan_reused |= in_orphan;
+	}
+	for (unsigned int i = 0; i < ORPHAN_BLOCKS; ++i)
+		rpfree(block[i]);
+	thread_exit(0);
+}
+
+static int
+test_orphan_refill_order(void) {
+	// A heap needing a page takes its own free page before a partly used orphan page, which takes the orphan lock
+	// and pulls in page structures other threads wrote. It takes the orphan pages once it has no free page
+	test_initialize_unmapped();
+	unsigned int orphan_wait = orphan_delay_begin(20);
+	orphan_reused = 0;
+	orphan_refill_own_first = 0;
+	uintptr_t hold = orphan_hold_begin();
+	thread_arg targ;
+	targ.fn = orphan_alloc_thread;
+	targ.arg = 0;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Allocation thread failed");
+	atomic_store(&orphan_hold, 0);
+	if (thread_join(hold) != 0)
+		return test_fail("Hold thread failed");
+	thread_sleep(orphan_wait);
+	targ.fn = orphan_release_thread;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Release thread failed");
+	targ.fn = orphan_refill_thread;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Refill thread failed");
+	for (unsigned int i = 1; i < ORPHAN_BLOCKS; i += 2)
+		rpfree(orphan_block[i]);
+	orphan_delay_end();
+	if (!orphan_reused)
+		return test_fail("Partly used pages of a released heap not reused by another thread");
+	if (!orphan_refill_own_first)
+		return test_fail("Heap took an orphan page before its own free page");
+
+	rpmalloc_finalize();
+	printf("Orphan refill order tests passed\n");
+	return 0;
+}
+
+static void* orphan_region_block[2];
+static atomic_int orphan_region_step;
+
+static void
+orphan_region_first_thread(void* arg) {
+	(void)sizeof(arg);
+	orphan_region_block[0] = rpmalloc(3500);
+	atomic_store(&orphan_region_step, 1);
+	while (atomic_load(&orphan_region_step) != 2)
+		thread_sleep(1);
+	rpfree(orphan_region_block[0]);
+	thread_exit(orphan_region_block[0] ? 0 : 1);
+}
+
+static void
+orphan_region_second_thread(void* arg) {
+	(void)sizeof(arg);
+	orphan_region_block[1] = rpmalloc(3500);
+	rpfree(orphan_region_block[1]);
+	thread_exit(orphan_region_block[1] ? 0 : 1);
+}
+
+//! Get the orphan page of the given block, or zero if the block is in none of the orphan pages
+static uintptr_t
+orphan_region_page(void* block) {
+	uintptr_t page = (uintptr_t)block & ~(uintptr_t)(64 * 1024 - 1);
+	for (unsigned int iorphan = 1; iorphan < ORPHAN_BLOCKS; iorphan += 2) {
+		if (((uintptr_t)orphan_block[iorphan] & ~(uintptr_t)(64 * 1024 - 1)) == page)
+			return page;
+	}
+	return 0;
+}
+
+static int
+test_orphan_region(void) {
+	// A heap taking an orphan page takes the other orphan pages of its span region along, so the orphan pages of a
+	// released heap are not spread one at a time over the heaps of the running threads. The 40 orphan pages of the
+	// allocating thread are consecutive pages of its span, in one region, and a second thread running at the same
+	// time as the first one takes none of them
+	test_initialize_unmapped();
+	unsigned int orphan_wait = orphan_delay_begin(20);
+	atomic_store(&orphan_region_step, 0);
+	uintptr_t hold = orphan_hold_begin();
+	thread_arg targ;
+	targ.fn = orphan_alloc_thread;
+	targ.arg = 0;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Allocation thread failed");
+	atomic_store(&orphan_hold, 0);
+	if (thread_join(hold) != 0)
+		return test_fail("Hold thread failed");
+	thread_sleep(orphan_wait);
+	targ.fn = orphan_release_thread;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Release thread failed");
+	thread_arg first_arg;
+	first_arg.fn = orphan_region_first_thread;
+	first_arg.arg = 0;
+	uintptr_t first = thread_run(&first_arg);
+	while (!atomic_load(&orphan_region_step))
+		thread_sleep(1);
+	targ.fn = orphan_region_second_thread;
+	int second_failed = (thread_join(thread_run(&targ)) != 0);
+	atomic_store(&orphan_region_step, 2);
+	if ((thread_join(first) != 0) || second_failed)
+		return test_fail("Region thread failed");
+	uintptr_t first_page = orphan_region_page(orphan_region_block[0]);
+	uintptr_t second_page = orphan_region_page(orphan_region_block[1]);
+	for (unsigned int i = 1; i < ORPHAN_BLOCKS; i += 2)
+		rpfree(orphan_block[i]);
+	orphan_delay_end();
+	if (!first_page)
+		return test_fail("Thread did not take an orphan page");
+	if (second_page)
+		return test_fail("Orphan pages of one region taken by heaps of two threads");
+
+	rpmalloc_finalize();
+	printf("Orphan region tests passed\n");
 	return 0;
 }
 
@@ -5788,6 +7787,10 @@ test_run(int argc, char** argv) {
 #if !RPMALLOC_TEST_OVERRIDE
 	if (test_orphan_pages())
 		return -1;
+	if (test_orphan_refill_order())
+		return -1;
+	if (test_orphan_region())
+		return -1;
 	if (test_orphan_free_pages())
 		return -1;
 #if RPMALLOC_TEST_YIELD_POINTS
@@ -5808,6 +7811,8 @@ test_run(int argc, char** argv) {
 	if (test_mul_overflow())
 		return -1;
 	if (test_superalign())
+		return -1;
+	if (test_aligned_realloc_huge())
 		return -1;
 	if (test_crossthread())
 		return -1;
@@ -5843,11 +7848,31 @@ test_run(int argc, char** argv) {
 		return -1;
 	if (test_large_pages())
 		return -1;
+	if (test_initialize_already())
+		return -1;
 	if (test_huge_pages())
 		return -1;
 	if (test_transparent_huge_pages())
 		return -1;
 	if (test_first_class_heaps())
+		return -1;
+	if (test_first_class_heap_reuse())
+		return -1;
+	if (test_heap_statistics())
+		return -1;
+	if (test_heap_reset())
+		return -1;
+	if (test_heap_huge_pages())
+		return -1;
+	if (test_heap_config())
+		return -1;
+	if (test_reserve_only())
+		return -1;
+	if (test_trim())
+		return -1;
+	if (test_decommit_policy())
+		return -1;
+	if (test_heap_block_share())
 		return -1;
 	if (test_heapless_free())
 		return -1;
@@ -5870,6 +7895,16 @@ test_run(int argc, char** argv) {
 	if (test_custom_decommit_zero())
 		return -1;
 	if (test_heap_map_fail())
+		return -1;
+	if (test_heap_overlap_assert())
+		return -1;
+	if (test_huge_remap_fail())
+		return -1;
+	if (test_huge_grow())
+		return -1;
+	if (test_orphan_pass_first_class())
+		return -1;
+	if (test_orphan_pass_burst())
 		return -1;
 	if (test_huge_cache())
 		return -1;
