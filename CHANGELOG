@@ -122,6 +122,15 @@ The heap structure is 2KiB again without statistics, two heaps per 4KiB heap map
 mappings of a burst of heap creations. Fields other threads access or that are rarely written fill
 the cache line other threads write, which was mostly padding.
 
+Thread heaps take their own free pages before orphan pages, pages emptied by other threads are
+retired when the heap needs a new page instead of on every allocation slow path, and the orphan pass
+of a heap release no longer walks every heap released within the orphan delay. A burst of thread
+exits took time quadratic in the number of threads under the heap lock. A thread start and a thread
+exit take the heap lock once each instead of twice, waiting threads spin on a load, and the lock and
+the heap lists are in cache lines of their own, which shortens a burst of thread starts and exits.
+The cross-thread free and allocation slow path functions are aligned to cache lines, which removes
+speed swings of up to 15% caused by code placement.
+
 
 2.0.1
 
