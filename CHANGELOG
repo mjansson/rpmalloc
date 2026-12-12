@@ -114,6 +114,10 @@ Released first class heaps are kept apart from the queue of released thread heap
 pass of a heap release no longer walks every released first class heap. A release and a thread exit
 took time linear in the number of first class heaps released before.
 
+rpmalloc_heap_acquire reuses a released first class heap that holds no live block, as after
+rpmalloc_heap_free_all or once every block is freed, instead of mapping a new heap for every
+acquire and release cycle.
+
 
 2.0.1
 
