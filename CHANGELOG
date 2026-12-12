@@ -149,6 +149,12 @@ instead of always allocating, copying and freeing. Aligned reallocation accepts 
 below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments above 64KiB
 with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
 
+A huge block of a first class heap grows with mremap like a block of a thread heap, relinking it in
+the huge block list of the heap. A huge block that cannot grow in place grows into a fitting cached
+mapping, already committed, before a remap faults in the grown range of a new mapping, unless
+transparent huge pages back huge blocks and the block grows by less than its size, where the remap
+costs less than the copy.
+
 
 2.0.1
 

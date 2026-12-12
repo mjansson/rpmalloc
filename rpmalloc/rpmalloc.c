@@ -3104,8 +3104,9 @@ huge_cache_push(span_t* span) {
 //! while it holds mappings too large for it takes the committed bytes it maps out of the cache, trimming or
 //! unmapping the least recently freed mappings by them, as a program allocating smaller blocks after freeing
 //! larger ones would otherwise keep the larger mappings cached on top of the smaller blocks until they are idle.
+//! With hit_only set a miss returns 0 without accounting for a request, the caller maps no new block.
 static span_t*
-huge_cache_pop(size_t alloc_size, size_t* commit_size) {
+huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only) {
 	size_t slack_limit = (alloc_size <= (SIZE_MAX / 2)) ? (alloc_size * 2) : SIZE_MAX;
 	size_t reuse_limit = (alloc_size <= (SIZE_MAX / 5)) ? ((alloc_size * 5) / 2) : SIZE_MAX;
 	span_t* best = 0;
@@ -3114,6 +3115,22 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size) {
 	uint32_t best_decommit = 0;
 	uint64_t now = monotonic_time_ms();
 	huge_cache_lock_acquire();
+	if (hit_only) {
+		// Only a fitting mapping is taken, look for one before the request is counted towards the demand peak, a
+		// miss falls back to a remap where the old and new block are not live together
+		int fits = 0;
+		for (uint32_t islot = 0; !fits && (islot < global_huge_cache.count); ++islot) {
+			const huge_cache_slot_t* slot = global_huge_cache.slot + islot;
+			if (slot->decommit)
+				fits = (slot->range >= alloc_size) && (slot->committed <= reuse_limit);
+			else
+				fits = (slot->committed >= alloc_size) && (slot->committed <= slack_limit);
+		}
+		if (!fits) {
+			huge_cache_lock_release();
+			return 0;
+		}
+	}
 	global_huge_cache.live_request += alloc_size;
 	huge_cache_epoch(now);
 	size_t used = global_huge_cache.live + global_huge_cache.cached;
@@ -3143,6 +3160,11 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size) {
 			best_cost = cost;
 			best_committed = committed;
 		}
+	}
+	if (hit_only && (best_slot == count)) {
+		global_huge_cache.live_request -= alloc_size;
+		huge_cache_lock_release();
+		return 0;
 	}
 	size_t commit = alloc_size;
 	size_t spare = 0;
@@ -4633,18 +4655,10 @@ heap_allocate_block_small_to_large(heap_t* heap, uint32_t size_class, size_t zer
 	return 0;
 }
 
-//! Generic allocation path from heap pages, spans or new mapping
+//! Allocate a huge block from a cached mapping or a new mapping. With cache_only set only a cached mapping is
+//  used, returning 0 if none fits
 static NOINLINE RPMALLOC_ALLOCATOR void*
-heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
-	if (global_thread.chain_count != 0)
-		thread_free_chain_flush(&global_thread);
-	if (heap->id == 0) {
-		// Thread has not yet initialized, assign heap and try again, or fail if the heap block could not be mapped
-		rpmalloc_initialize(0);
-		heap = get_thread_heap();
-		if (UNEXPECTED(heap->id == 0))
-			return 0;
-	}
+heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only) {
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE);
 	size_t commit_size = alloc_size;
 	size_t clear_size = zero_size;
@@ -4653,7 +4667,7 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 #if HUGE_CACHE_SLOT_COUNT
 	// Reuse a recently freed huge mapping if one fits (the cached span keeps its own offset, mapped size and
 	// commit model), committing or decommitting its tail to the committed size the cache gave it
-	span = huge_cache_pop(alloc_size, &commit_size);
+	span = huge_cache_pop(alloc_size, &commit_size, cache_only);
 	if (span) {
 		from_cache = 1;
 #if OS_DECOMMIT_ZEROES
@@ -4675,6 +4689,10 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 				span = 0;
 				from_cache = 0;
 				clear_size = zero_size;
+				if (cache_only) {
+					huge_cache_live_sub(alloc_size, alloc_size);
+					return 0;
+				}
 			}
 		} else if (commit_size < committed) {
 			void* tail = pointer_offset(span, commit_size);
@@ -4687,6 +4705,8 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 	}
 #endif
 	if (!span) {
+		if (cache_only)
+			return 0;
 		size_t offset = 0;
 		size_t mapped_size = 0;
 		int commit_on_demand = os_commit_on_demand();
@@ -4748,6 +4768,21 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 	if (clear_size && (from_cache || (global_memory_interface->memory_map != os_mmap)))
 		memset(ptr, 0, clear_size);
 	return ptr;
+}
+
+//! Huge block allocation path
+static NOINLINE RPMALLOC_ALLOCATOR void*
+heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
+	if (global_thread.chain_count != 0)
+		thread_free_chain_flush(&global_thread);
+	if (heap->id == 0) {
+		// Thread has not yet initialized, assign heap and try again, or fail if the heap block could not be mapped
+		rpmalloc_initialize(0);
+		heap = get_thread_heap();
+		if (UNEXPECTED(heap->id == 0))
+			return 0;
+	}
+	return heap_map_block_huge(heap, size, zero_size, 0);
 }
 
 static RPMALLOC_ALLOCATOR NOINLINE ENTRY_ALIGNED void*
@@ -4936,9 +4971,8 @@ span_huge_shrink(span_t* span, size_t size) {
 static void*
 span_huge_remap(span_t* span, size_t size) {
 	// Only plain mappings from the default OS interface can be moved: huge page (hugetlb) mappings have
-	// stricter remap rules, and spans tracked in a first class heap span list cannot change address
-	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset ||
-	    span_get_huge_page(span)->is_tracked)
+	// stricter remap rules
+	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset)
 		return 0;
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE);
 	size_t old_mapped_size = span->mapped_size;
@@ -4959,8 +4993,19 @@ span_huge_remap(span_t* span, size_t size) {
 	}
 	span = target;
 	// The slot table entries and the page hold addresses in the old mapping
-	span_get_huge_page(span)->block_start = pointer_offset(span, HUGE_HEADER_SIZE);
+	page_t* page = span_get_huge_page(span);
+	page->block_start = pointer_offset(span, HUGE_HEADER_SIZE);
 	span_set_huge_slots(span);
+	if (page->is_tracked) {
+		// Relink the moved span in the huge span list of its first class heap, the list is only changed by the
+		// heap owner like the block itself
+		if (page->prev)
+			page_get_span(page->prev)->next = span;
+		else
+			span->heap->span_huge = span;
+		if (span->next)
+			span_get_huge_page(span->next)->prev = page;
+	}
 #if ENABLE_DECOMMIT
 	if (os_commit_on_demand())
 		global_memory_interface->memory_commit(span, alloc_size);
@@ -5053,14 +5098,30 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 	// and deallocate the old. Avoid hysteresis by overallocating if increase is small (below 37%)
 	size_t lower_bound = old_size + (old_size >> 2) + (old_size >> 3);
 	size_t new_size = (size > lower_bound) ? size : ((size > old_size) ? lower_bound : size);
+	void* new_block = 0;
 	if (block && (new_size > old_size) && (new_size > LARGE_BLOCK_SIZE_LIMIT)) {
 		span_t* span = block_get_span(block);
 		if ((span->page_type == PAGE_HUGE) && (block == pointer_offset(span, HUGE_HEADER_SIZE))) {
 			void* grown_block = span_huge_grow(span, new_size);
 			if (!grown_block && (size < new_size))
 				grown_block = span_huge_grow(span, size);
+#if HUGE_CACHE_SLOT_COUNT
+			// A cached mapping that fits is committed already, copying into it faults in no page while a remap
+			// faults in the grown range of a new mapping. With small pages the faults cost several times the copy
+			// of the old block for any growth, with transparent huge pages about as much as the copy only when the
+			// block grows by at least its size
+			int prefer_cache = 1;
 #if ENABLE_HUGE_REMAP
-			if (!grown_block)
+			if ((global_thp_mask & (1U << PAGE_HUGE)) && ((new_size - old_size) < old_size))
+				prefer_cache = 0;
+#endif
+			// A thread without a heap of its own holds the fallback heap, its block is allocated below after the
+			// thread is initialized
+			if (!grown_block && prefer_cache && heap->id)
+				new_block = heap_map_block_huge(heap, new_size, 0, 1);
+#endif
+#if ENABLE_HUGE_REMAP
+			if (!grown_block && !new_block)
 				grown_block = span_huge_remap(span, new_size);
 #endif
 			if (grown_block)
@@ -5068,7 +5129,7 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 		}
 	}
 	void* old_block = block;
-	block = heap_allocate_block(heap, new_size, 0);
+	block = new_block ? new_block : heap_allocate_block(heap, new_size, 0);
 	if (block && old_block) {
 		if (!(flags & RPMALLOC_NO_PRESERVE))
 			memcpy(block, old_block, old_size < new_size ? old_size : new_size);
