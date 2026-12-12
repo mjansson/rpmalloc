@@ -3461,6 +3461,108 @@ test_map_fail_thread(void* argp) {
 }
 #endif
 
+#if defined(__linux__) && ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+#include <sys/wait.h>
+// Memory interface blocking a map while test_overlap_map_block is set, until the process exits
+static atomic_int test_overlap_map_block;
+static atomic_int test_overlap_map_reached;
+
+static void*
+test_overlap_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	if (atomic_load(&test_overlap_map_block)) {
+		atomic_store(&test_overlap_map_reached, 1);
+		for (;;)
+			thread_sleep(1000);
+	}
+	return test_keep_map(size, alignment, offset, mapped_size);
+}
+
+static void
+test_overlap_thread(void* argp) {
+	// Holds the heap in use while the map of the huge block blocks
+	rpmalloc_heap_alloc(argp, 64 * 1024 * 1024);
+}
+
+typedef struct test_turns_arg_t {
+	rpmalloc_heap_t* heap;
+	void* block[16];
+	int free;
+} test_turns_arg_t;
+
+static void
+test_turns_thread(void* argp) {
+	test_turns_arg_t* arg = argp;
+	for (int iblock = 0; iblock < 16; ++iblock) {
+		if (arg->free)
+			rpfree(arg->block[iblock]);
+		else
+			arg->block[iblock] = rpmalloc_heap_alloc(arg->heap, 64 + (size_t)iblock * 1000);
+	}
+	rpmalloc_thread_finalize();
+}
+#endif
+
+static int
+test_heap_overlap_assert(void) {
+#if defined(__linux__) && ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
+	// A first class heap used by two threads at once asserts in asserts builds, while threads taking turns on a heap
+	// and freeing its blocks through rpfree do not
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	test_turns_arg_t arg;
+	arg.heap = heap;
+	arg.free = 0;
+	thread_arg targ;
+	targ.fn = test_turns_thread;
+	targ.arg = &arg;
+	thread_join(thread_run(&targ));
+	arg.free = 1;
+	thread_join(thread_run(&targ));
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid < 0)
+		return test_fail("Fork failed");
+	if (!pid) {
+		// Quiet the expected assert message
+		int null_fd = open("/dev/null", O_WRONLY);
+		if (null_fd >= 0)
+			dup2(null_fd, 2);
+		rpmalloc_interface_t iface = {0};
+		iface.memory_map = test_overlap_map;
+		iface.memory_unmap = test_map_fail_unmap;
+		iface.memory_commit = test_map_fail_commit;
+		iface.memory_decommit = test_map_fail_decommit;
+		rpmalloc_initialize(&iface);
+		rpmalloc_heap_t* shared = rpmalloc_heap_acquire();
+		// The span of the small block is mapped before maps block, the overlapping allocation needs no map
+		void* first = rpmalloc_heap_alloc(shared, 16);
+		if (!shared || !first)
+			_exit(2);
+		atomic_store(&test_overlap_map_block, 1);
+		targ.fn = test_overlap_thread;
+		targ.arg = shared;
+		thread_run(&targ);
+		while (!atomic_load(&test_overlap_map_reached))
+			thread_sleep(1);
+		rpmalloc_heap_alloc(shared, 16);
+		_exit(0);
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) != pid)
+		return test_fail("Wait for child failed");
+	if (!WIFSIGNALED(status) || (WTERMSIG(status) != SIGABRT))
+		return test_fail("First class heap used by two threads at once did not assert");
+	printf("Heap overlap assert tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_heap_map_fail(void) {
 #if !defined(_WIN32) && RPMALLOC_FIRST_CLASS_HEAPS
@@ -6770,6 +6872,8 @@ test_run(int argc, char** argv) {
 	if (test_custom_decommit_zero())
 		return -1;
 	if (test_heap_map_fail())
+		return -1;
+	if (test_heap_overlap_assert())
 		return -1;
 	if (test_huge_remap_fail())
 		return -1;
