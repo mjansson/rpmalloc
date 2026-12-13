@@ -4644,6 +4644,53 @@ test_heap_map_fail(void) {
 	return 0;
 }
 
+#if ENABLE_ASSERTS && !RPMALLOC_TEST_OVERRIDE && (UINTPTR_MAX > 0xFFFFFFFFu)
+static unsigned int test_error_count;
+static const char* test_error_message;
+
+//! Error callback counting the failed asserts and keeping the first message, a string literal
+static void
+test_error_report(const char* message) {
+	if (!test_error_count++)
+		test_error_message = message;
+}
+#endif
+
+static int
+test_error_callback(void) {
+#if ENABLE_ASSERTS && !RPMALLOC_TEST_OVERRIDE && (UINTPTR_MAX > 0xFFFFFFFFu)
+	// A failed assert calls the error callback of the memory interface instead of the standard assert(), and the
+	// library continues past the check: a petabyte allocation, which no system can map, fails its map without a map
+	// fail callback, asserts once and returns null. 64-bit only, a 32-bit size cannot hold it
+	rpmalloc_finalize();
+	rpmalloc_interface_t iface = {0};
+	iface.error_callback = test_error_report;
+	test_error_count = 0;
+	test_error_message = 0;
+	if (rpmalloc_initialize_config(&iface, 0) != 0)
+		return test_fail("Initialization with an error callback failed");
+	void* block = rpmalloc((size_t)1 << 50);
+	unsigned int count = test_error_count;
+	const char* message = test_error_message;
+	rpfree(block);
+	rpmalloc_finalize();
+	if (block)
+		return test_fail("Allocation the system cannot map succeeded");
+	if (count != 1)
+		return test_fail("Error callback not called once for the failed map");
+	if (test_error_count != count)
+		return test_fail("Error callback called by finalize");
+	const char* expected = "Failed to map more virtual memory (ptr != 0) at ";
+	if (strncmp(message, expected, strlen(expected)))
+		return test_fail("Error callback message lacks the assert message or condition");
+	const char* location = strstr(message, "rpmalloc.c:");
+	if (!location || (location[11] < '0') || (location[11] > '9'))
+		return test_fail("Error callback message lacks the source location");
+	printf("Error callback tests passed\n");
+#endif
+	return 0;
+}
+
 #if defined(__linux__)
 #include <sys/resource.h>
 static size_t test_remap_fail_calls;
@@ -7989,6 +8036,8 @@ test_run(int argc, char** argv) {
 	if (test_custom_decommit_zero())
 		return -1;
 	if (test_heap_map_fail())
+		return -1;
+	if (test_error_callback())
 		return -1;
 	if (test_heap_overlap_assert())
 		return -1;

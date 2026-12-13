@@ -83,7 +83,7 @@ Detection of allocations still outstanding at `rpmalloc_finalize` is enabled if 
 
 Integer safety checks on all calls are enabled if __ENABLE_VALIDATE_ARGS__ is defined to 1 (default is 0, or disabled), either on compile command line or by setting the value in `rpmalloc.c`. If enabled, size arguments to the global entry points are verified not to cause integer overflows in calculations, and alignments to be powers of two. The size multiplication of the calloc style functions is checked for overflow in every build.
 
-Asserts are enabled if __ENABLE_ASSERTS__ is defined to 1 (default is 0, or disabled), either on compile command line or by setting the value in `rpmalloc.c`.
+Asserts are enabled if __ENABLE_ASSERTS__ is defined to 1 (default is 0, or disabled), either on compile command line or by setting the value in `rpmalloc.c`. A failed assert calls the `error_callback` of the memory interface passed at initialization if it is set, with the assert message, the failed condition and the source file and line, and otherwise the standard `assert()`. The callback can be called inside the allocator with locks held, so it must not call into rpmalloc (with the standard library override, nothing that allocates), and if it returns, execution continues past the failed check.
 
 The overrides of standard library malloc entry points in __malloc.c__ are enabled if __ENABLE_OVERRIDE__ is defined to 1 (this is the default). With the override the `unmap_on_finalize` configuration option is ignored, as rpmalloc then backs memory the C runtime still uses after finalize. With glibc the override needs GCC, Clang or TinyCC: glibc defines `__attribute__` away for other compilers, which drops the aliases the override is made of, and the program keeps the glibc allocator.
 

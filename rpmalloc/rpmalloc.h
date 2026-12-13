@@ -206,7 +206,12 @@ typedef struct rpmalloc_interface_t {
 	//  map whose failure the library recovers from, as the target of a huge block reallocation moved with mremap,
 	//  which then falls back to a map that is reported. If it is not set, a failed map asserts with ENABLE_ASSERTS.
 	int (*map_fail_callback)(size_t size);
-	//! Not called by the library, failed asserts (ENABLE_ASSERTS) call the standard assert() whether or not this is set
+	//! Called when an assert fails in a build with ENABLE_ASSERTS, in place of the standard assert(), with the assert
+	//  message, the failed condition and the source file and line. If it returns, the library continues past the
+	//  failed check as a build without asserts would. It can be called inside the allocator, holding locks or while
+	//  mapping memory, so it must not call into rpmalloc, which with the standard library override includes anything
+	//  that allocates, such as printf. Only the callback of the global memory interface is called, asserts failing
+	//  before the allocator is initialized call the standard assert()
 	void (*error_callback)(const char* message);
 } rpmalloc_interface_t;
 

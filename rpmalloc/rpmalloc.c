@@ -291,11 +291,18 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #include <assert.h>
 #define RPMALLOC_TOSTRING_M(x) #x
 #define RPMALLOC_TOSTRING(x) RPMALLOC_TOSTRING_M(x)
-#define rpmalloc_assert(truth, message) \
-	do {                                \
-		if (!(truth)) {                 \
-			assert((truth) && message); \
-		}                               \
+//! A failed assert calls the error callback of the global memory interface if set, with the message, the condition
+//  and the source location in one string literal, else the standard assert() with the message and the condition. The
+//  condition is evaluated once, and if the callback returns, execution continues past the check
+#define rpmalloc_assert(truth, message)                                                      \
+	do {                                                                                     \
+		if (!(truth)) {                                                                      \
+			if (global_memory_interface && global_memory_interface->error_callback)          \
+				global_memory_interface->error_callback(message " (" #truth ") at " __FILE__ \
+				                                        ":" RPMALLOC_TOSTRING(__LINE__));    \
+			else                                                                             \
+				assert(0 && (message " (" #truth ")"));                                      \
+		}                                                                                    \
 	} while (0)
 #else
 #define rpmalloc_assert(truth, message) \
