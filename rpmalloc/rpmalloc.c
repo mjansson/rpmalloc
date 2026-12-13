@@ -7589,9 +7589,12 @@ heap_untrack_huge_spans(heap_t* heap, int release) {
 	heap->span_huge = 0;
 }
 
+//! The heap calls return early for the internal heaps (id 0), the fallback heap and the orphan heap, which
+//  rpmalloc_get_heap_for_ptr returns for a block of an exited thread whose pages are orphaned. Released, the orphan
+//  heap would become the heap of the next thread, which then fails every allocation
 void
 rpmalloc_heap_release(rpmalloc_heap_t* heap) {
-	if (heap) {
+	if (heap && heap->id) {
 		HEAP_USE_ENTER(heap);
 		heap_untrack_huge_spans(heap, 1);
 		HEAP_USE_LEAVE(heap);
@@ -7720,6 +7723,8 @@ rpmalloc_heap_free(rpmalloc_heap_t* heap, void* ptr) {
 
 void
 rpmalloc_heap_free_all(rpmalloc_heap_t* heap) {
+	if (!heap || !heap->id)
+		return;
 	HEAP_USE_ENTER(heap);
 	heap_free_all(heap);
 	HEAP_USE_LEAVE(heap);
@@ -7754,7 +7759,7 @@ rpmalloc_heap_trim(rpmalloc_heap_t* heap) {
 
 void
 rpmalloc_heap_reset(rpmalloc_heap_t* heap) {
-	if (!heap)
+	if (!heap || !heap->id)
 		return;
 	rpmalloc_assert(!heap->owner_thread, "Heap reset of the heap of a thread");
 	HEAP_USE_ENTER(heap);
@@ -7785,6 +7790,8 @@ rpmalloc_heap_statistics(rpmalloc_heap_t* heap) {
 //  allocation takes a thread heap. The switch is a flush point of the free chain
 extern inline void
 rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap) {
+	if (heap && !heap->id)
+		return;
 	if (global_thread.idle_heap)
 		heap_idle_attach(global_thread.idle_heap);
 	heap_t* next_heap = heap ? heap : global_heap_default;

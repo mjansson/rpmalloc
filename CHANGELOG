@@ -276,6 +276,12 @@ yet, so its next allocation takes a thread heap. The thread was left with a null
 every allocation, rpmalloc_thread_finalize, rpmalloc_finalize and the thread collect, trim and
 decommit policy calls crashed and rpmalloc_thread_initialize did nothing.
 
+rpmalloc_heap_release, rpmalloc_heap_free_all, rpmalloc_heap_reset and
+rpmalloc_heap_thread_set_current ignore the internal heap that rpmalloc_get_heap_for_ptr returns for
+a block of an exited thread whose pages are orphaned, as the other heap calls do. Released, it
+became the heap of the next thread, whose allocations all failed. The documentation of
+rpmalloc_get_heap_for_ptr says the heap it returns is for comparison only.
+
 
 2.0.1
 

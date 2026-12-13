@@ -642,7 +642,9 @@ rpmalloc_heap_statistics(rpmalloc_heap_t* heap);
 RPMALLOC_EXPORT void
 rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap);
 
-//! Returns which heap owns the given block, null for a null pointer
+//! Returns which heap owns the given block, null for a null pointer. For comparison only: the heap can be the heap
+//  of another thread, a released heap or the internal heap holding the pages of exited threads, which
+//  rpmalloc_heap_release, rpmalloc_heap_free_all, rpmalloc_heap_reset and rpmalloc_heap_thread_set_current ignore
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_get_heap_for_ptr(void* ptr);
 

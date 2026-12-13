@@ -8467,6 +8467,71 @@ test_orphan_pages(void) {
 	return 0;
 }
 
+#if RPMALLOC_FIRST_CLASS_HEAPS
+static void
+orphan_heap_alloc_thread(void* arg) {
+	void* block = rpmalloc(64);
+	int failed = !block || (rpmalloc_get_heap_for_ptr(block) == arg);
+	rpfree(block);
+	thread_exit(failed ? 1 : 0);
+}
+#endif
+
+static int
+test_orphan_heap_calls(void) {
+	// rpmalloc_get_heap_for_ptr returns the internal orphan heap for a block of an exited thread whose pages are
+	// orphaned. The heap calls ignore it: released, it became the heap of the next thread, whose allocations all
+	// failed. The blocks left in the orphan pages stay intact
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	test_initialize_unmapped();
+	unsigned int orphan_wait = orphan_delay_begin(20);
+	uintptr_t hold = orphan_hold_begin();
+	thread_arg targ;
+	targ.fn = orphan_alloc_thread;
+	targ.arg = 0;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Allocation thread failed");
+	rpmalloc_heap_t* released = rpmalloc_get_heap_for_ptr(orphan_block[1]);
+	atomic_store(&orphan_hold, 0);
+	if (thread_join(hold) != 0)
+		return test_fail("Hold thread failed");
+	thread_sleep(orphan_wait);
+	targ.fn = orphan_release_thread;
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Release thread failed");
+	rpmalloc_heap_t* orphan = rpmalloc_get_heap_for_ptr(orphan_block[1]);
+	if (!orphan || (orphan == released))
+		return test_fail("Pages of an exited thread not orphaned");
+
+	targ.fn = orphan_heap_alloc_thread;
+	targ.arg = orphan;
+	rpmalloc_heap_release(orphan);
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Thread allocation failed after releasing the orphan heap");
+	rpmalloc_heap_free_all(orphan);
+	rpmalloc_heap_reset(orphan);
+	rpmalloc_heap_thread_set_current(orphan);
+	void* block = rpmalloc(64);
+	if (!block || (rpmalloc_get_heap_for_ptr(block) == orphan))
+		return test_fail("Orphan heap set as the heap of a thread");
+	rpfree(block);
+	if (thread_join(thread_run(&targ)) != 0)
+		return test_fail("Thread allocation failed after heap calls on the orphan heap");
+	for (unsigned int i = 1; i < ORPHAN_BLOCKS; i += 2) {
+		unsigned char* ptr = orphan_block[i];
+		for (size_t ibyte = 0; ibyte < 3500; ibyte += 7) {
+			if (ptr[ibyte] != 0xcd)
+				return test_fail("Block of an orphan page overwritten");
+		}
+		rpfree(ptr);
+	}
+	orphan_delay_end();
+	rpmalloc_finalize();
+	printf("Orphan heap call tests passed\n");
+#endif
+	return 0;
+}
+
 static int orphan_refill_own_first;
 
 static void
@@ -9040,6 +9105,8 @@ test_run(int argc, char** argv) {
 		return -1;
 #if !RPMALLOC_TEST_OVERRIDE
 	if (test_orphan_pages())
+		return -1;
+	if (test_orphan_heap_calls())
 		return -1;
 	if (test_orphan_refill_order())
 		return -1;
