@@ -248,7 +248,7 @@ __attribute__ ((section("__DATA, __interpose"))) = {
 	MAC_INTERPOSE_PAIR(rpfree_size_aligned, _ZdaPvmSt11align_val_t),
 	//libc entry points
 	MAC_INTERPOSE_PAIR(rpmalloc, malloc),
-	MAC_INTERPOSE_PAIR(rpmalloc, calloc),
+	MAC_INTERPOSE_PAIR(rpcalloc, calloc),
 	MAC_INTERPOSE_PAIR(rprealloc, realloc),
 	MAC_INTERPOSE_PAIR(rprealloc, reallocf),
 	MAC_INTERPOSE_PAIR(rpvalloc, valloc),

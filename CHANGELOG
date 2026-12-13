@@ -337,6 +337,10 @@ the last page of the block made up to 2MiB resident past what the statistics, it
 block cache budget counted, and a shrink decommitted from inside a huge page, splitting it. Mappings
 of a custom memory interface, which are not advised for huge pages, keep the rounded size.
 
+On macOS and iOS the standard library override interposes calloc with rpcalloc. The interpose table
+paired it with rpmalloc, so a calloc(count, size) the interposing redirected allocated count bytes,
+not zeroed.
+
 
 2.0.1
 
