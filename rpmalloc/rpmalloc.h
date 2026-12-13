@@ -68,6 +68,8 @@ extern "C" {
 #define RPMALLOC_CDECL
 #endif
 
+//! Alignment limit of the aligned allocation and reallocation functions, which fail and set errno to EINVAL for an
+//  alignment of this value or larger
 #define RPMALLOC_MAX_ALIGNMENT (256 * 1024)
 
 //! Define RPMALLOC_FIRST_CLASS_HEAPS to non-zero to enable heap based API (rpmalloc_heap_* functions).
@@ -75,25 +77,28 @@ extern "C" {
 #define RPMALLOC_FIRST_CLASS_HEAPS 0
 #endif
 
-//! Define RPMALLOC_HEAP_STATISTICS to non-zero to enable first class heap statistics gathering.
+//! Define RPMALLOC_HEAP_STATISTICS to non-zero to enable heap statistics gathering, see rpmalloc_heap_statistics
+//  (which needs RPMALLOC_FIRST_CLASS_HEAPS).
 #ifndef RPMALLOC_HEAP_STATISTICS
 #define RPMALLOC_HEAP_STATISTICS 0
 #endif
 
-//! Flag to rpaligned_realloc to not preserve content in reallocation
+//! Flag to rpaligned_realloc, rpmalloc_heap_realloc and rpmalloc_heap_aligned_realloc to not preserve content in
+//  reallocation
 #define RPMALLOC_NO_PRESERVE 1
-//! Flag to rpaligned_realloc to fail and return null pointer if grow cannot be done in-place,
-//  in which case the original pointer is still valid (just like a call to realloc which failes to allocate
-//  a new block).
+//! Flag to the same functions to fail and return null pointer where the reallocation would need a new block, as when
+//  the new size does not fit the block, in which case the original pointer is still valid (just like a call to
+//  realloc which fails to allocate a new block). A huge block is not grown within its mapping either.
 #define RPMALLOC_GROW_OR_FAIL 2
 
-//! Decommit policies of the free pages of a heap, see rpmalloc_heap_set_decommit_policy. Default: free pages beyond a
-//  few kept for reuse are decommitted once unused through the decommit delay, or right away beyond a hard limit
+//! Decommit policies of the free pages of a heap, see rpmalloc_thread_set_decommit_policy and
+//  rpmalloc_heap_set_decommit_policy. Default: free pages beyond a few kept for reuse are decommitted once unused
+//  through the decommit delay, or right away beyond a hard limit
 #define RPMALLOC_DECOMMIT_DEFAULT 0
-//! Free pages are kept committed, until a collect or trim call
+//! Free pages are kept committed, until a collect, trim or reap of the heap or its release
 #define RPMALLOC_DECOMMIT_OFF 1
 //! Free pages beyond the few kept for reuse are decommitted as they are freed, with one decommit call per
-//! freed page. Lowest memory use, highest system call cost for heaps with frequent page churn
+//  freed page. Lowest memory use, highest system call cost for heaps with frequent page churn
 #define RPMALLOC_DECOMMIT_IMMEDIATE 2
 
 //! Huge page modes of the huge blocks of a heap, see rpmalloc_heap_set_huge_pages. Default: as the process
@@ -104,9 +109,12 @@ extern "C" {
 //! Huge blocks are not backed by transparent huge pages, advised against them if the system mode is "always"
 #define RPMALLOC_HUGE_PAGES_OFF 2
 
+//! Global statistics, see rpmalloc_global_statistics. The counters of mapped, committed, decommitted and active memory
+//  count the memory of the default memory interface only. Committed and active memory is counted as the library
+//  commits it, so the memory of mappings committed in full when mapped (disable_decommit) is not counted
 typedef struct rpmalloc_global_statistics_t {
 	//! Current amount of virtual memory mapped, all of which might not have been committed (only if
-	//! ENABLE_STATISTICS=1)
+	//  ENABLE_STATISTICS=1)
 	size_t mapped;
 	//! Peak amount of virtual memory mapped, all of which might not have been committed (only if ENABLE_STATISTICS=1)
 	size_t mapped_peak;
@@ -119,30 +127,32 @@ typedef struct rpmalloc_global_statistics_t {
 	//! Peak amount of virtual memory active and committed (only if ENABLE_STATISTICS=1)
 	size_t active_peak;
 	//! Current amount of memory allocated in huge block allocations, i.e blocks above the
-	//! largest size class (only if ENABLE_STATISTICS=1)
+	//  largest size class (only if ENABLE_STATISTICS=1)
 	size_t huge_alloc;
 	//! Peak amount of memory allocated in huge block allocations, i.e blocks above the
-	//! largest size class (only if ENABLE_STATISTICS=1)
+	//  largest size class (only if ENABLE_STATISTICS=1)
 	size_t huge_alloc_peak;
-	//! Current heap count (only if ENABLE_STATISTICS=1)
+	//! Current number of heaps in use, thread and first class heaps (only if ENABLE_STATISTICS=1)
 	size_t heap_count;
 } rpmalloc_global_statistics_t;
 
+//! Statistics of the heap of the calling thread, see rpmalloc_thread_statistics
 typedef struct rpmalloc_thread_statistics_t {
 	//! Current number of bytes available in thread size class caches (only if ENABLE_STATISTICS=1)
 	size_t sizecache;
-	//! Current number of bytes available in thread page caches (only if ENABLE_STATISTICS=1)
+	//! Current number of bytes in free pages the thread heap keeps committed (only if ENABLE_STATISTICS=1)
 	size_t spancache;
 	//! Per page type span statistics, indexed by page type (small, medium-small, medium-large,
-	//! large, huge)
+	//  large, huge) (only if ENABLE_STATISTICS=1)
 	struct {
-		//! Currently mapped number of spans of this page type
+		//! Number of spans of this page type the thread heap holds, always zero for huge blocks, which the heap
+		//  of a thread does not track
 		size_t current;
-		//! Number of raw memory map calls for this page type resulting in actual OS mmap calls
-		//! (only if ENABLE_STATISTICS=1)
+		//! Number of spans of this page type the thread heap mapped, not counting huge blocks reusing a mapping
+		//  from the huge block cache
 		size_t map_calls;
 	} span_use[5];
-	//! Per size class statistics (only if ENABLE_STATISTICS=1)
+	//! Per size class statistics of the thread heap, indexed by size class (only if ENABLE_STATISTICS=1)
 	struct {
 		//! Current number of allocations
 		size_t alloc_current;
@@ -157,49 +167,58 @@ typedef struct rpmalloc_thread_statistics_t {
 
 typedef struct rpmalloc_interface_t {
 	//! Map memory pages for the given number of bytes. The returned address MUST be aligned to the given alignment,
-	//! which will always be either 0 or the span size. The function can store an alignment offset in the offset
-	//! variable in case it performs alignment and the returned pointer is offset from the actual start of the memory
-	//! region due to this alignment. This alignment offset will be passed to the memory unmap function. The function
-	//! must store the size of the mapped region in the mapped_size variable: the region starts offset bytes before the
-	//! returned pointer and spans at least offset plus size bytes. The whole region must be usable, as huge block
-	//! mappings are reused and grown in place within it, committing pages with the memory commit function. The mapped
-	//! size will also be passed to the memory unmap function as the release parameter once the entire mapped region is
-	//! ready to be released. The mapped memory must read as zero, as freshly mapped pages do, since the library keeps
-	//! its own structures in it. If you set a memory_map function, you must also
-	//! set a memory_unmap function or else the default implementation will be used for both. This function must be
-	//! thread safe, it can be called by multiple threads simultaneously.
+	//  which will always be either 0 or the span size (256MiB). The function can store an alignment offset in the
+	//  offset variable in case it performs alignment and the returned pointer is offset from the actual start of the
+	//  memory region due to this alignment. This alignment offset will be passed to the memory unmap function. The
+	//  function must store the size of the mapped region in the mapped_size variable: the region starts offset bytes
+	//  before the returned pointer and spans at least offset plus size bytes. The whole region must be usable, as huge
+	//  block mappings are reused and grown in place within it, committing pages with the memory commit function. The
+	//  mapped size will also be passed to the memory unmap function once the entire mapped region is ready to be
+	//  released. The mapped memory must read as zero, as freshly mapped pages do, since the library keeps its own
+	//  structures in it. If you set a memory_map function, you must also set a memory_unmap function or else the
+	//  default implementation will be used for both and for the commit functions. This function must be thread safe,
+	//  it can be called by multiple threads simultaneously.
 	void* (*memory_map)(size_t size, size_t alignment, size_t* offset, size_t* mapped_size);
-	//! Commit a range of memory pages. Return non-zero if the operation failed and the address range could not be committed.
+	//! Commit a range of memory pages. Return non-zero if the operation failed and the address range could not be
+	//  committed. Must be set in the global memory interface unless decommit is disabled, as the library commits the
+	//  memory of its heap structures with it. Unless both memory_commit and memory_decommit are set, spans and huge
+	//  blocks are used as mapped and never decommitted.
 	int (*memory_commit)(void* address, size_t size);
-	//! Decommit a range of memory pages. Return non-zero if the operation failed and the address range could not be decommitted.
-	//! The pages may keep their content, zeroed allocations take recommitted pages as zero only with the default
-	//! implementation.
+	//! Decommit a range of memory pages. Return non-zero if the operation failed and the address range could not be
+	//  decommitted. The pages may keep their content, zeroed allocations take recommitted pages as zero only with the
+	//  default implementation.
 	int (*memory_decommit)(void* address, size_t size);
-	//! Unmap the memory pages starting at address and spanning the given number of bytes. If you set a memory_unmap
-	//! function, you must also set a memory_map function or else the default implementation will be used for both. This
-	//! function must be thread safe, it can be called by multiple threads simultaneously.
+	//! Unmap a whole region mapped by memory_map, given the pointer memory_map returned and the offset and mapped size
+	//  it stored: the region starts offset bytes before address and spans mapped_size bytes. If you set a memory_unmap
+	//  function, you must also set a memory_map function or else the default implementation will be used for both and
+	//  for the commit functions. This function must be thread safe, it can be called by multiple threads
+	//  simultaneously.
 	void (*memory_unmap)(void* address, size_t offset, size_t mapped_size);
 	//! Called when a call to map memory pages fails (out of memory). If this callback is not set or returns zero the
-	//! library will return a null pointer in the allocation call. If this callback returns non-zero the map call will
-	//! be retried. The argument passed is the number of bytes that was requested in the map call. Only used if the
-	//! default system memory map function is used (memory_map callback is not set). Not called for a map whose failure
-	//! the library recovers from, as the target of a huge block reallocation moved with mremap, which then falls back
-	//! to a map that is reported.
+	//  library will return a null pointer in the allocation call. If this callback returns non-zero the map call will
+	//  be retried. The argument passed is the number of bytes that was requested in the map call, including the
+	//  padding of a mapping over-allocated for its alignment. Only used if the default system memory map function is
+	//  used (memory_map callback is not set), which also calls it when a commit fails (on Windows, and on Linux with
+	//  reserve_only), with the number of bytes to commit, retrying the commit if it returns non-zero. Not called for a
+	//  map whose failure the library recovers from, as the target of a huge block reallocation moved with mremap,
+	//  which then falls back to a map that is reported. If it is not set, a failed map asserts with ENABLE_ASSERTS.
 	int (*map_fail_callback)(size_t size);
-	//! Called when an assert fails, if asserts are enabled. Will use the standard assert() if this is not set.
+	//! Not called by the library, failed asserts (ENABLE_ASSERTS) call the standard assert() whether or not this is set
 	void (*error_callback)(const char* message);
 } rpmalloc_interface_t;
 
 typedef struct rpmalloc_config_t {
 	//! Size of memory pages. The page size MUST be a power of two. All memory mapping
 	//  requests to memory_map will be made with size set to a multiple of the page size.
-	//  Set to 0 to use the OS default page size.
+	//  Only used when a memory interface is passed and if not smaller than the OS page size,
+	//  otherwise, as when set to 0, the OS page size is used (the huge page size if huge
+	//  pages are used). After initialization the config value reflects the page size in use.
 	size_t page_size;
-	//! Enable use of large/huge pages. If this flag is set to non-zero and page size is
-	//  zero, the allocator will try to enable huge pages and auto detect the configuration.
-	//  If this is set to non-zero and page_size is also non-zero, the allocator will
-	//  assume huge pages have been configured and enabled prior to initializing the
-	//  allocator.
+	//! Enable use of large/huge pages. If this flag is set to non-zero the allocator detects
+	//  the huge page support and huge page size of the system, and initialization fails if
+	//  huge pages are not available. The page size is then the huge page size, see page_size.
+	//  On Windows huge pages cannot be decommitted and disable_decommit is set. After
+	//  initialization the config value reflects if huge pages are used.
 	//  For Windows, see https://docs.microsoft.com/en-us/windows/desktop/memory/large-page-support
 	//  For Linux, see https://www.kernel.org/doc/Documentation/vm/hugetlbpage.txt
 	int enable_huge_pages;
@@ -212,14 +231,19 @@ typedef struct rpmalloc_config_t {
 	//  partially used memory resident not to be backed by them. Use disable_thp to opt
 	//  out. Ignored if enable_huge_pages is in effect or if the platform has no
 	//  transparent huge page support (currently implemented for Linux and Android only).
+	//  Set by the build option ENABLE_THP (default 0) when no configuration is passed.
 	//  After initialization the config value reflects if transparent huge pages are used.
 	int enable_thp;
-	//! Disable decommitting unused pages when allocator determines the memory pressure
-	//  is low and there is enough active pages cached. If set to 1, keep all pages committed.
+	//! Disable decommitting unused pages. If set to non-zero, mappings are committed in full
+	//  when mapped and free pages are kept committed (rpmalloc_thread_trim can still release
+	//  their physical memory), and reserve_only is ignored. Set by the allocator when huge
+	//  pages cannot be decommitted (Windows, older Linux kernels).
 	int disable_decommit;
-	//! Allocated pages names for systems supporting it to be able to distinguish among anonymous regions.
+	//! Name of the memory mappings for systems supporting it (Linux), to be able to distinguish
+	//  among anonymous regions. Default memory interface only, the string must stay valid
+	//  while the allocator maps memory.
 	const char* page_name;
-	//! Allocated huge pages names for systems supporting it to be able to distinguish among anonymous regions.
+	//! Name of the memory mappings instead of page_name when huge pages are used.
 	const char* huge_page_name;
 	//! Unmap all memory on finalize if set to 1. Normally you can let the OS unmap all pages
 	//  when process exits, but if using rpmalloc in a dynamic library you might want to unmap
@@ -230,10 +254,11 @@ typedef struct rpmalloc_config_t {
 	//  running would unmap memory the runtime still uses. Only honored without the override.
 	int unmap_on_finalize;
 #if defined(__linux__) || defined(__ANDROID__)
-	///! Disable transparent huge pages for the process on Linux, rather than system wide (done
-	///  via /sys/kernel/mm/transparent_hugepage/enabled), including in mode "always" where the
-	///  allocator otherwise uses and manages them. Huge pages trade memory, as partially used
-	///  huge pages stay resident, and page fault latency for fewer page faults and TLB misses.
+	//! Disable transparent huge pages for the process on Linux, rather than system wide (done
+	//  via /sys/kernel/mm/transparent_hugepage/enabled), including in mode "always" where the
+	//  allocator otherwise uses and manages them. Child processes inherit the setting. Huge pages
+	//  trade memory, as partially used huge pages stay resident, and page fault latency for fewer
+	//  page faults and TLB misses.
 	int disable_thp;
 #endif
 	//! Map the address range of spans and huge blocks reserve-only, without access, and commit their pages as they
@@ -247,8 +272,10 @@ typedef struct rpmalloc_config_t {
 	int reserve_only;
 } rpmalloc_config_t;
 
-//! Initialize allocator. Returns 0 once the allocator is initialized. The heap of the calling thread is created on
-//  demand: if its memory cannot be mapped, the allocations of the thread return null, each retrying to get a heap
+//! Initialize allocator and the calling thread, as rpmalloc_initialize_config with a null configuration. Returns 0
+//  once the allocator is initialized, also if it already was (the memory interface is then not applied), and -1 if
+//  initialization failed. The heap of the calling thread is created here or on demand: if its memory cannot be
+//  mapped, the allocations of the thread return null, each retrying to get a heap
 RPMALLOC_EXPORT int
 rpmalloc_initialize(rpmalloc_interface_t* memory_interface);
 
@@ -256,18 +283,24 @@ rpmalloc_initialize(rpmalloc_interface_t* memory_interface);
 //  configuration passed were not applied
 #define RPMALLOC_ALREADY_INITIALIZED 1
 
-//! Initialize allocator with the given memory interface and configuration, either can be null to use the defaults.
-//  Returns 0 if the allocator was initialized with them, RPMALLOC_ALREADY_INITIALIZED if it was already initialized
-//  (by an earlier call or an allocation, also on another thread) and they were not applied, and -1 if initialization
-//  failed (huge pages requested but not available). The configuration in effect is copied back to config if not null
+//! Initialize allocator and the calling thread with the given memory interface and configuration. A null memory
+//  interface uses the default implementation, a null configuration the current one (the defaults, or the
+//  configuration in effect after an earlier initialization). The memory interface is used in place, not copied, and
+//  must stay valid while the allocator uses it. If it lacks memory_map or memory_unmap the default functions are
+//  written to it. Returns 0 if the allocator was initialized with them, RPMALLOC_ALREADY_INITIALIZED if it was
+//  already initialized (by an earlier call or an allocation, also on another thread) and they were not applied, and
+//  -1 if initialization failed (huge pages requested but not available), leaving the allocator uninitialized. The
+//  configuration in effect is copied back to config if not null
 RPMALLOC_EXPORT int
 rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config);
 
-//! Get allocator configuration
+//! Get allocator configuration in effect
 RPMALLOC_EXPORT const rpmalloc_config_t*
 rpmalloc_config(void);
 
-//! Finalize allocator
+//! Finalize allocator and the calling thread, and unmap the cached huge block mappings. Does nothing if the allocator
+//  is not initialized. The memory of the heaps is unmapped only with unmap_on_finalize, after which no block may be
+//  used. Huge blocks still allocated by the heap of a thread, or by a released first class heap, stay mapped
 RPMALLOC_EXPORT void
 rpmalloc_finalize(void);
 
@@ -275,7 +308,8 @@ rpmalloc_finalize(void);
 RPMALLOC_EXPORT void
 rpmalloc_thread_initialize(void);
 
-//! Finalize allocator for calling thread
+//! Finalize allocator for calling thread, releasing its heap for reuse by other threads. Done automatically at
+//  thread exit, except for the thread that initialized the allocator
 RPMALLOC_EXPORT void
 rpmalloc_thread_finalize(void);
 
@@ -287,8 +321,9 @@ rpmalloc_thread_collect(void);
 
 //! Collect all of the memory the calling thread heap holds without using it: the blocks other threads freed into its
 //  pages, the free blocks it keeps for its next allocations and the pages left without used blocks, including the
-//  last available page of each size class, and decommit its free pages beyond the few small pages it keeps for reuse.
-//  For a thread about to wait for work or stop allocating for a while, its next allocations initialize pages again
+//  last available page of each size class, and decommit its free pages beyond the few small and medium-small pages
+//  it keeps for reuse. For a thread about to wait for work or stop allocating for a while, its next allocations
+//  initialize pages again
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect_unused(void);
 
@@ -302,8 +337,9 @@ RPMALLOC_EXPORT void
 rpmalloc_thread_trim(void);
 
 //! Set the decommit policy of the free pages of the calling thread heap, RPMALLOC_DECOMMIT_DEFAULT, _OFF or
-//  _IMMEDIATE. A latency sensitive thread can keep its free pages committed while other threads give theirs back.
-//  The policy applies to the heap until the thread is finalized, it has no effect when decommit is disabled
+//  _IMMEDIATE, other values are ignored. Gives the thread a heap if it has none, or takes back the heap it left
+//  idle. A latency sensitive thread can keep its free pages committed while other threads give theirs back. The
+//  policy applies to the heap until the thread is finalized, it has no effect when decommit is disabled
 RPMALLOC_EXPORT void
 rpmalloc_thread_set_decommit_policy(int policy);
 
@@ -325,25 +361,26 @@ rpmalloc_thread_idle_end(void);
 //  each at most once per min_idle_ms: collect the memory they hold without using it, as
 //  rpmalloc_thread_collect_unused does for the calling thread. Reaps up to max_heaps heaps and at most 64 per call, 64
 //  if max_heaps is zero. Each heap is held only for its own reap, a thread taking it back waits for that reap at most.
-//  Also collects the calling thread heap as rpmalloc_thread_collect does, if used since its last reap and at most
-//  once per min_idle_ms. Returns the number of idle heaps reaped, a call returning its limit may have left others to
-//  reap. Can be called from any thread
+//  Also collects the calling thread heap as rpmalloc_thread_collect does, unless it is a first class heap, if used
+//  since its last reap and at most once per min_idle_ms. Returns the number of idle heaps reaped, a call returning
+//  its limit may have left others to reap. Can be called from any thread
 RPMALLOC_EXPORT size_t
 rpmalloc_reap_idle_heaps(unsigned int min_idle_ms, unsigned int max_heaps);
 
-//! Query if allocator is initialized for calling thread
+//! Query if allocator is initialized for calling thread (the thread has a heap, also one left idle)
 RPMALLOC_EXPORT int
 rpmalloc_is_thread_initialized(void);
 
-//! Get per-thread statistics
+//! Get per-thread statistics, of the heap of the calling thread (all zero unless ENABLE_STATISTICS=1, or for a thread
+//  without a heap or with its heap idle)
 RPMALLOC_EXPORT void
 rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats);
 
-//! Get global statistics
+//! Get global statistics (all zero unless ENABLE_STATISTICS=1)
 RPMALLOC_EXPORT void
 rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats);
 
-//! Dump all statistics in human readable format to file (should be a FILE*)
+//! Dump all statistics in human readable format to file (should be a FILE*), does nothing unless ENABLE_STATISTICS=1
 RPMALLOC_EXPORT void
 rpmalloc_dump_statistics(void* file);
 
@@ -366,42 +403,38 @@ RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rprealloc(void* ptr, size_t size) RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
 //! Reallocate the given block to at least the given size and alignment,
-//  with optional control flags (see RPMALLOC_NO_PRESERVE).
-//  Alignment must be a power of two and a multiple of sizeof(void*), less than RPMALLOC_MAX_ALIGNMENT,
-//  and should ideally be less than memory page size.
+//  with optional control flags (see RPMALLOC_NO_PRESERVE and RPMALLOC_GROW_OR_FAIL).
+//  oldsize is the number of bytes of the block to preserve, at most its usable size, or zero to preserve the whole
+//  usable size. Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpaligned_realloc(void* ptr, size_t alignment, size_t size, size_t oldsize, unsigned int flags)
     RPMALLOC_ATTRIB_ALLOC_SIZE(3);
 
 //! Allocate a memory block of at least the given size and alignment.
-//  Alignment must be a power of two and a multiple of sizeof(void*),
-//  and should ideally be less than memory page size.
+//  Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpaligned_alloc(size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
 //! Allocate a memory block of at least the given size and alignment with the requested size zero initialized, the
 //  bytes beyond it up to the usable size of the block are not.
-//  Alignment must be a power of two and a multiple of sizeof(void*),
-//  and should ideally be less than memory page size.
+//  Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpaligned_zalloc(size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
 //! Allocate a memory block of at least num times size bytes and the given alignment with the requested size zero
 //  initialized, the bytes beyond it up to the usable size of the block are not.
-//  Alignment must be a power of two and a multiple of sizeof(void*),
-//  and should ideally be less than memory page size.
+//  Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpaligned_calloc(size_t alignment, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE2(2, 3);
 
 //! Allocate a memory block of at least the given size and alignment.
-//  Alignment must be a power of two and a multiple of sizeof(void*),
-//  and should ideally be less than memory page size.
+//  Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmemalign(size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
-//! Allocate a memory block of at least the given size and alignment.
-//  Alignment must be a power of two and a multiple of sizeof(void*),
-//  and should ideally be less than memory page size.
+//! Allocate a memory block of at least the given size and alignment, stored in memptr. Returns 0 on success, EINVAL
+//  if memptr is null, and ENOMEM if the block could not be allocated, also for an alignment not accepted.
+//  Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT int
 rpposix_memalign(void** memptr, size_t alignment, size_t size);
 
@@ -422,38 +455,41 @@ rpmalloc_linker_reference(void);
 //! Heap type
 typedef struct heap_t rpmalloc_heap_t;
 
-//! Acquire a new heap. Will reuse existing released heaps or allocate memory for a new heap
-//  if none available. Returns null if the memory for a new heap cannot be mapped. Heap API is implemented with the
-//  strict assumption that only one single thread will call heap functions for a given heap at any given time, no
-//  functions are thread safe.
+//! Acquire a new heap. Will reuse a released first class heap holding no live block or a heap not used yet, or else
+//  map memory for new heaps. Returns null if the memory for a new heap cannot be mapped. Heap API is implemented with
+//  the strict assumption that only one single thread will call heap functions for a given heap at any given time,
+//  frees of its blocks with rpfree included, no functions are thread safe.
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire(void);
 
 //! Configuration of a first class heap, see rpmalloc_heap_acquire_ex
 typedef struct rpmalloc_heap_config_t {
 	//! Memory interface mapping the spans and huge blocks of the heap, null for the global interface. The memory_map
-	//  and memory_unmap functions must be set, without memory_commit and memory_decommit the memory is used as
-	//  mapped and never decommitted. The interface must stay valid while any block of the heap is allocated
+	//  and memory_unmap functions must be set. Unless both memory_commit and memory_decommit are set, the memory is
+	//  used as mapped and never decommitted. The interface must stay valid until the memory of the heap is unmapped,
+	//  see rpmalloc_heap_acquire_ex
 	const rpmalloc_interface_t* memory_interface;
 	//! Name of the mappings of the heap for systems supporting it, null for the global page name. Applied to
-	//  mappings of the default memory interface only, the string must stay valid while the heap has memory mapped
+	//  mappings of the default memory interface only, the string must stay valid until the heap is released
 	const char* page_name;
 } rpmalloc_heap_config_t;
 
 //! Acquire a first class heap with its own memory interface and page name, so a heap can be backed by memory the
 //  program provides while the other heaps use the global interface, and heaps can be told apart in the process
-//  memory maps. A heap with a memory interface or page name is never handed to a thread as its heap, its pages are
-//  never adopted by other heaps, and its huge blocks bypass the huge block cache. A released heap holding no live
-//  block unmaps its memory through its interface on release, one still holding blocks is kept until finalize. The
-//  memory interface must stay valid until every block of the heap is freed and its spans are unmapped, on release
-//  or at finalize. A null config, or one without interface and page name, acquires a heap as
-//  rpmalloc_heap_acquire does. Returns null if the heap cannot be created
+//  memory maps. The memory of a heap with a memory interface or page name is never handed to another heap or a
+//  thread, and its huge blocks bypass the huge block cache. A released heap holding no live block, huge blocks aside,
+//  unmaps its memory through its interface on release, one still holding blocks is never reused and keeps its memory
+//  until a finalize with unmap_on_finalize. The memory interface must stay valid until every span and huge block of
+//  the heap is unmapped. A null config, or one without interface and page name, acquires a heap as
+//  rpmalloc_heap_acquire does. Returns null if the heap cannot be created, with errno EINVAL if the memory interface
+//  lacks memory_map or memory_unmap
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config);
 
-//! Release a heap (does NOT free the memory allocated by the heap, use rpmalloc_heap_free_all before destroying the
-//! heap).
-//  Releasing a heap will enable it to be reused by other threads. Safe to pass a null pointer.
+//! Release a heap (does NOT free the memory allocated by the heap, use rpmalloc_heap_free_all before releasing the
+//  heap). Releasing a heap will enable it to be reused by other threads, a heap still holding blocks other than huge
+//  blocks only as the heap of a thread, and not at all if it has its own memory interface or page name. Huge blocks
+//  still allocated can then be freed by any thread. Safe to pass a null pointer.
 RPMALLOC_EXPORT void
 rpmalloc_heap_release(rpmalloc_heap_t* heap);
 
@@ -462,16 +498,14 @@ RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_alloc(rpmalloc_heap_t* heap, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
 //! Allocate a memory block of at least the given size using the given heap. The returned
-//  block will have the requested alignment. Alignment must be a power of two and a multiple of sizeof(void*),
-//  and should ideally be less than memory page size.
+//  block will have the requested alignment. Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_alloc(rpmalloc_heap_t* heap, size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE(3);
 
 //! Allocate a memory block of at least the given size using the given heap with the requested size zero initialized,
 //  the bytes beyond it up to the usable size of the block are not. The returned block will have the requested
-//  alignment. Alignment must be a power of two and a multiple of sizeof(void*), and should ideally be less than
-//  memory page size.
+//  alignment. Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_zalloc(rpmalloc_heap_t* heap, size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE(3);
@@ -484,22 +518,20 @@ rpmalloc_heap_calloc(rpmalloc_heap_t* heap, size_t num, size_t size) RPMALLOC_AT
 
 //! Allocate a memory block of at least num times size bytes using the given heap with the requested size zero
 //  initialized, the bytes beyond it up to the usable size of the block are not. The returned block will have the
-//  requested alignment. Alignment must either be zero, or a power of two and a multiple of sizeof(void*), and
-//  should ideally be less than memory page size.
+//  requested alignment. Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_calloc(rpmalloc_heap_t* heap, size_t alignment, size_t num, size_t size) RPMALLOC_ATTRIB_MALLOC
     RPMALLOC_ATTRIB_ALLOC_SIZE2(3, 4);
 
-//! Reallocate the given block to at least the given size. The memory block MUST be allocated
-//  by the same heap given to this function.
+//! Reallocate the given block to at least the given size, with optional control flags (see RPMALLOC_NO_PRESERVE and
+//  RPMALLOC_GROW_OR_FAIL). The memory block MUST be allocated by the same heap given to this function.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned int flags)
     RPMALLOC_ATTRIB_ALLOC_SIZE(3);
 
-//! Reallocate the given block to at least the given size. The memory block MUST be allocated
-//  by the same heap given to this function. The returned block will have the requested alignment.
-//  Alignment must be either zero, or a power of two and a multiple of sizeof(void*), less than
-//  RPMALLOC_MAX_ALIGNMENT, and should ideally be less than memory page size.
+//! Reallocate the given block to at least the given size, with optional control flags (see RPMALLOC_NO_PRESERVE and
+//  RPMALLOC_GROW_OR_FAIL). The memory block MUST be allocated by the same heap given to this function. The returned
+//  block will have the requested alignment. Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment, size_t size,
                               unsigned int flags) RPMALLOC_ATTRIB_ALLOC_SIZE(4);
@@ -509,15 +541,16 @@ rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment
 RPMALLOC_EXPORT void
 rpmalloc_heap_free(rpmalloc_heap_t* heap, void* ptr);
 
-//! Free all memory allocated by the heap
+//! Free all memory allocated by the heap, unmapping the memory of the heap. The heap can then allocate again
 RPMALLOC_EXPORT void
 rpmalloc_heap_free_all(rpmalloc_heap_t* heap);
 
 //! Free all memory allocated by the heap, keeping the memory of its pages mapped and committed for its next
 //  allocations, which then reuse it without mapping new memory or page faults. The huge blocks of the heap are freed
-//  as by rpfree. The heap MUST be a first class heap acquired with rpmalloc_heap_acquire, not the current heap of a
-//  thread. Free pages not reused through a decommit window are decommitted as pages freed one by one are, so pages
-//  a larger working set left behind do not stay committed. Use rpmalloc_heap_free_all to unmap the memory of the heap
+//  as by rpfree. The heap MUST be a first class heap acquired with rpmalloc_heap_acquire or rpmalloc_heap_acquire_ex,
+//  not the current heap of a thread. Free pages not reused through a decommit window are decommitted as pages freed
+//  one by one are, so pages a larger working set left behind do not stay committed. Use rpmalloc_heap_free_all to
+//  unmap the memory of the heap
 RPMALLOC_EXPORT void
 rpmalloc_heap_reset(rpmalloc_heap_t* heap);
 
@@ -531,37 +564,42 @@ rpmalloc_heap_trim(rpmalloc_heap_t* heap);
 RPMALLOC_EXPORT void
 rpmalloc_heap_set_decommit_policy(rpmalloc_heap_t* heap, int policy);
 
-//! Set the huge page mode of the huge blocks the heap allocates, RPMALLOC_HUGE_PAGES_DEFAULT, _ON or _OFF, applied
-//  when a huge block is mapped, so a program can have huge pages for a few large buffers without changing the
-//  process configuration. A cached huge block mapping keeps its advice and is only reused for a huge block of a heap
-//  with the same effective mode. Transparent huge pages only (Linux), ignored for a custom memory interface. The
-//  mode applies to the heap until it is released. First class heaps only, thread heaps use the process configuration
+//! Set the huge page mode of the huge blocks the heap allocates, RPMALLOC_HUGE_PAGES_DEFAULT, _ON or _OFF (other
+//  values are ignored), applied when a huge block is mapped, so a program can have huge pages for a few large
+//  buffers without changing the process configuration. A cached huge block mapping keeps its advice and is only
+//  reused for a huge block of a heap with the same effective mode. Transparent huge pages only (Linux), ignored for
+//  a custom memory interface. The mode applies to the heap until it is released. First class heaps only, thread
+//  heaps use the process configuration
 RPMALLOC_EXPORT void
 rpmalloc_heap_set_huge_pages(rpmalloc_heap_t* heap, int mode);
 
+//! Heap statistics, see rpmalloc_heap_statistics
 struct rpmalloc_heap_statistics_t {
-	// Number of bytes allocated
+	//! Number of bytes allocated, counted by block size rather than requested size
 	size_t allocated_size;
-	// Number of bytes committed
+	//! Number of bytes committed
 	size_t committed_size;
-	// Number of bytes mapped
+	//! Number of bytes mapped
 	size_t mapped_size;
 };
 
-//! Get heap statistics (if enabled in build). A block of a thread heap freed by another thread stays counted until
-//  the owner thread collects it, on its next refill or collect call; blocks of a first class heap and huge blocks are
-//  uncounted when freed. The counters are updated by the owner without synchronization, call this from the owner
-//  thread or while the heap is not in use
+//! Get heap statistics, all zero unless RPMALLOC_HEAP_STATISTICS is non-zero. A block of a thread heap freed by
+//  another thread stays counted until the owner thread collects it, on its next refill or collect call; blocks of a
+//  first class heap and huge blocks are uncounted when freed. The counters are updated by the owner without
+//  synchronization, call this from the owner thread or while the heap is not in use
 RPMALLOC_EXPORT struct rpmalloc_heap_statistics_t
 rpmalloc_heap_statistics(rpmalloc_heap_t* heap);
 
 //! Set the given heap as the current heap for the calling thread. A heap MUST only be current heap
 //  for a single thread, a heap can never be shared between multiple threads. The previous
-//  current heap for the calling thread is released to be reused by other threads.
+//  current heap for the calling thread is released to be reused by other threads. From then on
+//  rpmalloc_heap_free_all does not free the huge blocks of the heap, which any thread can free.
+//  A null heap leaves the thread without a heap, it can free blocks but must not allocate or
+//  call rpmalloc_thread_finalize until it sets a heap again.
 RPMALLOC_EXPORT void
 rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap);
 
-//! Returns which heap the given pointer is allocated on
+//! Returns which heap owns the given block, null for a null pointer
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_get_heap_for_ptr(void* ptr);
 
