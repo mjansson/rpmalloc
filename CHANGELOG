@@ -197,6 +197,18 @@ On systems with 64KiB pages, and with a huge page or custom page size equal to a
 the free pages of that page type are decommitted as the free pages of the larger page types are.
 Their first memory page held the page header, so they were never decommitted in 2.0.1.
 
+Fixed rpmalloc.h not defining RPMALLOC_CACHE_ALIGNED and RPMALLOC_RESTRICT for compilers that
+define none of __clang__, __GNUC__ and _MSC_VER, on which rpmalloc.c failed to compile at the first
+cache aligned global. rpmalloc.c still needs the GNU C builtins and inline assembly on such a
+compiler, and with glibc the standard library override needs GCC, Clang or TinyCC, as glibc defines
+__attribute__ away for other compilers, which drops the aliases of the override.
+
+Builds with ENABLE_ASSERTS call the error_callback of the memory interface when an assert fails,
+with the assert message, the condition and the source location, and the standard assert() only when
+it is not set, as 1.4.2 to 1.4.5 did with the callback of the configuration. Since the 2.0 rewrite
+the field was ignored. The callback must not call into rpmalloc, and execution continues past the
+failed check if it returns.
+
 
 2.0.1
 
