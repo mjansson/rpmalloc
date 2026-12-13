@@ -255,10 +255,8 @@ huge blocks. The heap counts the blocks it allocated until any thread frees them
 rpmalloc_dump_statistics with leak detection no longer crashes while other threads free blocks into
 full pages: it followed the links of the freed blocks waiting for their heap, which the owner collects
 and hands back to the program. Each heap counts these blocks, and the dump reads the count inside the
-heap lock. It must not be called concurrently with rpmalloc_heap_free_all, or with the release of a
-first class heap with its own memory interface or page name that holds no block other than huge
-blocks, by rpmalloc_heap_release or by the finalize or exit of the thread it is the heap of, which
-unmap spans the dump reads.
+heap lock. It must not be called concurrently with rpmalloc_heap_free_all, which unmaps spans the
+dump reads.
 
 Blocks a first class heap still holds when it is released are freed through the cross-thread
 path, by any thread. Such a free was taken as local and raced with a new thread taking the released

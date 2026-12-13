@@ -4489,7 +4489,8 @@ heap_retired_collect(void) {
 //  towards the queue top, the latest kept apart so a release reads no line of another heap. The pass, not the
 //  release, links the heaps released since it last ran up to the heap above. A retired configured heap is swept first,
 //  see heap_retired_sweep, so each release, by rpmalloc_heap_release, a heap switch, a thread finalize or a thread
-//  exit, sweeps one
+//  exit, sweeps one. An empty configured heap is freed under the lock as a swept heap left without used blocks is, its
+//  spans unmapped once the lock is dropped (see heap_free_all_take_spans)
 static inline void
 heap_release(heap_t* heap, uint64_t now, int empty) {
 	if (heap == global_heap_default)
@@ -4502,6 +4503,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 	heap_retired_work_t sweep = {0, 0, 0};
 	if (global_heap_configured)
 		heap_retired_sweep(&sweep);
+	span_t* unmap = 0;
 #endif
 	if (heap->prev)
 		heap->prev->next = heap->next;
@@ -4529,6 +4531,8 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 		heap->owner_thread = RELEASED_HEAP_OWNER;
 #if RPMALLOC_FIRST_CLASS_HEAPS
 		if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED)) {
+			if (empty)
+				unmap = heap_free_all_take_spans(heap);
 			if (heap_has_spans(heap)) {
 				heap->prev = 0;
 				heap->next = global_heap_configured;
@@ -4602,6 +4606,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 	page_orphan_sweep(now);
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	heap_retired_sweep_finish(&sweep);
+	span_chain_unmap(unmap);
 #endif
 }
 
@@ -5354,10 +5359,10 @@ heap_release_free_pages(heap_t* heap) {
 //  shortly, so the trim is left to the adopter rather than delaying the release while threads wait for a heap. The
 //  queued hint is read without the heap lock, which the release takes once: a heap released meanwhile only changes
 //  whether this one is trimmed now or by its adopter. A first class heap holding no live block is queued to be handed
-//  out as a pristine heap is, and one with its own memory interface first unmaps its spans through it, as it would
-//  otherwise be retired with them. One still holding live blocks counts them for the sweeps of retired heaps and
-//  decommits its free pages. A heap with its own memory interface is always trimmed now, no adopter would trim it. The
-//  releasing thread marks the heap used until it is queued, where another thread can take it
+//  out as a pristine heap is, and one with its own memory interface has its spans unmapped through it by the release,
+//  as it would otherwise be retired with them. One still holding live blocks counts them for the sweeps of retired
+//  heaps, decommits its free pages and is always trimmed now, no adopter would trim it. The releasing thread marks the
+//  heap used until it is queued, where another thread can take it
 static void
 heap_release_trim(heap_t* heap) {
 	uint64_t now = monotonic_time_ms();
@@ -5368,19 +5373,15 @@ heap_release_trim(heap_t* heap) {
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
 	int empty = heap->first_class ? !heap_has_live_blocks(heap) : 0;
-#if RPMALLOC_FIRST_CLASS_HEAPS
-	if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED)) {
-		if (empty)
-			heap_free_all(heap);
-		else
-			heap->retired_used = heap_retire_pages(heap);
-	}
-#endif
 	unsigned int queued_mask = heap->first_class ? 3U : 1U;
 	int queued = (atomic_load_explicit(&global_heap_queued, memory_order_relaxed) & queued_mask) != 0;
 #if RPMALLOC_FIRST_CLASS_HEAPS
-	if (heap->first_class & HEAP_CONFIGURED)
-		queued = 1;
+	if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED)) {
+		if (!empty) {
+			heap->retired_used = heap_retire_pages(heap);
+			heap_release_free_pages(heap);
+		}
+	} else
 #endif
 	if (queued)
 		heap_release_free_pages(heap);
@@ -7208,8 +7209,8 @@ span_deferred_block_count(span_t* span) {
 //! Blocks other threads freed that still wait in the heap level lists of full pages or the page thread free lists.
 //  They stay counted in alloc_current until their heap collects them, so the outstanding count less these is the
 //  blocks not freed. Huge blocks are freed at once and never wait. The heap level lists are read from their count,
-//  the spans of a heap are walked and must not be unmapped meanwhile by rpmalloc_heap_free_all, or by
-//  heap_release_trim freeing all of a first class heap with its own memory interface or page name
+//  the spans of a heap are walked and must not be unmapped meanwhile by rpmalloc_heap_free_all. The other calls
+//  freeing all of a listed heap take its spans under the lock (see heap_free_all_take_spans)
 static long long
 statistics_pending_deferred_blocks(void) {
 	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,

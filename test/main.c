@@ -4697,43 +4697,56 @@ dump_unmap_dump_thread(void* argp) {
 	rpmalloc_thread_finalize();
 }
 
-//! Allocate and free blocks of each page type from the heap, leaving it with spans and no block
+//! Allocate and free blocks of each page type from the heap, or from the heap of the thread if null, leaving it with
+//  spans and no block
 static int
 dump_unmap_fill(rpmalloc_heap_t* heap) {
 	static const size_t size[4] = {100, 6000, 40000, 300000};
 	void* block[64];
 	for (int iblock = 0; iblock < 64; ++iblock) {
-		block[iblock] = rpmalloc_heap_alloc(heap, size[iblock & 3]);
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, size[iblock & 3]) : rpmalloc(size[iblock & 3]);
 		if (!block[iblock])
 			return 1;
 	}
-	for (int iblock = 0; iblock < 64; ++iblock)
-		rpmalloc_heap_free(heap, block[iblock]);
+	for (int iblock = 0; iblock < 64; ++iblock) {
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
 	return 0;
 }
 
 //! Free all of first class heaps while they are listed, as the statistics dump heap unmap test races
 static int
 dump_unmap_cycle(void) {
-	// A configured heap reusing a released heap that holds spans unmaps them
+	// A configured heap reusing a released heap that holds spans unmaps them, and so does a configured heap released
+	// holding spans and no block, by rpmalloc_heap_release or by a switch away from it as the heap of the thread
 	rpmalloc_heap_config_t named_config = {0, "rpmalloc-test-dump"};
 	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
 	if (!reused || dump_unmap_fill(reused))
 		return 1;
 	rpmalloc_heap_release(reused);
 	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&named_config);
-	if (!heap)
+	if (!heap || dump_unmap_fill(heap))
 		return 1;
 	rpmalloc_heap_release(heap);
-	return 0;
+	heap = rpmalloc_heap_acquire_ex(&named_config);
+	if (!heap)
+		return 1;
+	rpmalloc_heap_thread_set_current(heap);
+	int failed = dump_unmap_fill(0);
+	rpmalloc_heap_thread_set_current(0);
+	return failed;
 }
 #endif
 
 static int
 test_dump_statistics_heap_unmap(void) {
 	// rpmalloc_dump_statistics with leak detection walks the spans of every listed heap under the heap lock while
-	// another thread frees all of first class heaps: rpmalloc_heap_acquire_ex reusing a released heap that holds spans
-	// takes them under the lock and unmaps them after it. A dump reading spans unmapped meanwhile crashed
+	// another thread frees all of first class heaps: rpmalloc_heap_acquire_ex reusing a released heap that holds spans,
+	// and the release of a configured heap holding spans and no block, take them under the lock and unmap them after
+	// it. A dump reading spans unmapped meanwhile crashed
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	rpmalloc_initialize(0);
 	if (test_outstanding_blocks() < 0) {

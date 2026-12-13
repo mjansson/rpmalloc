@@ -423,9 +423,7 @@ rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats);
 //  With leak detection it reads the spans of every heap while holding the heap lock, so every call taking the lock
 //  waits meanwhile: threads starting or exiting, first class heaps acquired, released or made the heap of a thread,
 //  rpmalloc_reap_idle_heaps, and a first class heap with its own memory interface or page name mapping a span or a
-//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, or with the release of a first class heap
-//  with its own memory interface or page name that holds no block other than huge blocks (rpmalloc_heap_release, or
-//  rpmalloc_thread_finalize or the exit of the thread it is the heap of), which unmap spans the dump reads
+//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, which unmaps spans the dump reads
 RPMALLOC_EXPORT void
 rpmalloc_dump_statistics(void* file);
 
