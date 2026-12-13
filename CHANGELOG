@@ -264,6 +264,13 @@ Blocks a first class heap still holds when it is released are freed through the 
 path, by any thread. Such a free was taken as local and raced with a new thread taking the released
 heap as its thread heap, handing out blocks twice.
 
+rpmalloc_heap_thread_set_current releases the previous heap as rpmalloc_heap_release and thread exit
+do. A heap from rpmalloc_heap_acquire_ex switched away from with all its blocks freed unmaps its
+memory through its interface instead of keeping it until finalize, a first class heap switched away
+from with all its blocks freed is reused by rpmalloc_heap_acquire, and a thread heap is trimmed. A
+page whose last used block another thread is freeing keeps its heap from being taken as empty at
+release, also at the exit of a thread whose current heap is a first class heap.
+
 
 2.0.1
 

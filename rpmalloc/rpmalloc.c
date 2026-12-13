@@ -7063,9 +7063,11 @@ heap_collect_size_class(heap_t* heap, uint32_t size_class) {
 }
 
 //! Check if a released first class heap still holds a block not freed. After collecting the blocks freed by the owner
-//  and other threads, a page holds a live block if it counts more used blocks than its thread free list holds. Walks
-//  every initialized page of the heap, once per release. In heap statistics builds the untracked huge blocks it
-//  allocated as a thread heap, counted until freed, also keep it from being handed to a first class request as empty
+//  and other threads, a page holds a live block if it counts more used blocks than its thread free list holds, or if
+//  it is queued, as a free of its last used block queues it before pushing it to the pending list and still writes
+//  the page and reads its heap until then. Walks every initialized page of the heap, once per release. In heap
+//  statistics builds the untracked huge blocks it allocated as a thread heap, counted until freed, also keep it from
+//  being handed to a first class request as empty
 static int
 heap_has_live_blocks(heap_t* heap) {
 	if (heap->span_huge)
@@ -7086,7 +7088,7 @@ heap_has_live_blocks(heap_t* heap) {
 				page_t* page = span_get_page(span, ipage);
 				unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_acquire);
 				uint32_t deferred = (uint32_t)((token >> 32ULL) & THREAD_FREE_COUNT_MASK);
-				if (page->block_used > deferred)
+				if ((page->block_used > deferred) || (token & THREAD_FREE_QUEUED))
 					return 1;
 			}
 		}
@@ -7795,8 +7797,8 @@ rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap) {
 			HEAP_USE_LEAVE(heap);
 		}
 		set_thread_heap(heap);
-		if (prev_heap)
-			heap_release(prev_heap, monotonic_time_ms(), prev_heap->first_class && !heap_has_spans(prev_heap));
+		if (prev_heap && (prev_heap != global_heap_default))
+			heap_release_trim(prev_heap);
 	}
 }
 

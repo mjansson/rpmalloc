@@ -634,8 +634,9 @@ rpmalloc_heap_statistics(rpmalloc_heap_t* heap);
 
 //! Set the given heap as the current heap for the calling thread. A heap MUST only be current heap
 //  for a single thread, a heap can never be shared between multiple threads. The previous
-//  current heap for the calling thread is released to be reused by other threads. From then on
-//  rpmalloc_heap_free_all does not free the huge blocks of the heap, which any thread can free.
+//  current heap for the calling thread is released to be reused by other threads, as
+//  rpmalloc_heap_release releases a first class heap. From then on rpmalloc_heap_free_all does
+//  not free the huge blocks of the heap, which any thread can free.
 //  A null heap leaves the thread without a heap, it can free blocks but must not allocate or
 //  call rpmalloc_thread_finalize until it sets a heap again.
 RPMALLOC_EXPORT void

@@ -2031,6 +2031,156 @@ test_heap_config(void) {
 	return 0;
 }
 
+#if !RPMALLOC_TEST_OVERRIDE
+static void
+test_initialize_unmapped(void);
+#endif
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+typedef struct heap_switch_release_arg_t {
+	const rpmalloc_heap_config_t* config;
+	int finalize;
+	const char* failure;
+} heap_switch_release_arg_t;
+
+static void
+heap_switch_release_thread(void* argp) {
+	heap_switch_release_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	static const size_t size[] = {16, 1000, 20000, 200000};
+	enum { SWITCH_BLOCKS = 64 };
+	static void* block[sizeof(size) / sizeof(size[0])][SWITCH_BLOCKS];
+	for (int icycle = 0; arg->config && (icycle < 4); ++icycle) {
+		rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire_ex(arg->config));
+		for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+			for (int iblock = 0; iblock < SWITCH_BLOCKS; ++iblock) {
+				block[isize][iblock] = rpmalloc(size[isize]);
+				if (!block[isize][iblock] || !heap_config_inside(block[isize][iblock])) {
+					arg->failure = "Allocation from configured heap set as thread heap failed";
+					return;
+				}
+			}
+		}
+		for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+			for (int iblock = 0; iblock < SWITCH_BLOCKS; ++iblock)
+				rpfree(block[isize][iblock]);
+		}
+		rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire());
+		if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count)) {
+			arg->failure = "Memory of configured heap without blocks not unmapped when switched away from";
+			return;
+		}
+	}
+#endif
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	rpmalloc_heap_thread_set_current(heap);
+	rpfree(rpmalloc(1000));
+	rpfree(rpmalloc(20000));
+	rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire());
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	if (reused != heap)
+		arg->failure = "First class heap without blocks switched away from not reused by the next acquire";
+	// Released without spans, a configured heap acquired next takes it and must map its spans with its interface
+	rpmalloc_heap_free_all(reused);
+	rpmalloc_heap_release(reused);
+	rpmalloc_thread_finalize();
+}
+
+#if RPMALLOC_TEST_YIELD_POINTS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+extern atomic_uint rpmalloc_test_pending_push_delay_ms;
+
+static void
+heap_switch_window_free_thread(void* argp) {
+	rpfree(argp);
+}
+
+//! Another thread frees the only used block of a page of the configured heap set as the thread heap, and is held
+//  after it queued the page, before it pushes the page to the pending list of the heap. The thread then switches
+//  heap or finalizes, releasing the heap while the page counts no used block outside its thread free list
+static void
+heap_switch_window_thread(void* argp) {
+	heap_switch_release_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire_ex(arg->config));
+	void* block = rpmalloc(3000);
+	if (!block || !heap_config_inside(block)) {
+		arg->failure = "Allocation from configured heap set as thread heap failed";
+		return;
+	}
+	atomic_store(&rpmalloc_test_pending_push_delay_ms, 400);
+	thread_arg targ;
+	targ.fn = heap_switch_window_free_thread;
+	targ.arg = block;
+	uintptr_t thread = thread_run(&targ);
+	if (!thread) {
+		arg->failure = "Failed to start thread in heap switch release test";
+		return;
+	}
+	thread_sleep(100);
+	if (!arg->finalize)
+		rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire());
+	rpmalloc_thread_finalize();
+	thread_join(thread);
+}
+#endif
+#endif
+
+static int
+test_heap_switch_release(void) {
+	// A heap switched away from with rpmalloc_heap_thread_set_current is released as rpmalloc_heap_release does: a
+	// configured heap whose blocks are all freed unmaps its memory through its interface, and a first class heap whose
+	// blocks are all freed is reused by the next acquire. A page queued by a free of its last used block that is not
+	// yet pushed to the pending list of the heap is live, the freeing thread still writes the page and reads the heap
+#if RPMALLOC_FIRST_CLASS_HEAPS
+#if !RPMALLOC_TEST_OVERRIDE
+	test_initialize_unmapped();
+#else
+	rpmalloc_initialize(0);
+#endif
+	heap_switch_release_arg_t arg = {0, 0, 0};
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_unmap = heap_config_unmap;
+	rpmalloc_heap_config_t heap_config = {&memory_interface, 0};
+	arg.config = &heap_config;
+#endif
+	thread_arg targ;
+	targ.fn = heap_switch_release_thread;
+	targ.arg = &arg;
+	uintptr_t thread = thread_run(&targ);
+	if (!thread)
+		return test_fail("Failed to start thread in heap switch release test");
+	thread_join(thread);
+	if (arg.failure)
+		return test_fail(arg.failure);
+
+#if RPMALLOC_TEST_YIELD_POINTS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	for (int finalize = 0; finalize < 2; ++finalize) {
+		arg.finalize = finalize;
+		targ.fn = heap_switch_window_thread;
+		thread = thread_run(&targ);
+		if (!thread)
+			return test_fail("Failed to start thread in heap switch release test");
+		thread_join(thread);
+		if (arg.failure)
+			return test_fail(arg.failure);
+	}
+#endif
+	rpmalloc_finalize();
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of released configured heap not unmapped at finalize");
+#endif
+	printf("Heap switch release tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_reserve_only(void) {
 #if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
@@ -4114,11 +4264,6 @@ test_released_heap_batching(void) {
 #endif
 	return 0;
 }
-
-#if !RPMALLOC_TEST_OVERRIDE
-static void
-test_initialize_unmapped(void);
-#endif
 
 #if RPMALLOC_FIRST_CLASS_HEAPS
 
@@ -8926,6 +9071,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_huge_pages())
 		return -1;
 	if (test_heap_config())
+		return -1;
+	if (test_heap_switch_release())
 		return -1;
 	if (test_reserve_only())
 		return -1;
