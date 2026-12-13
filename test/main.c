@@ -2763,7 +2763,7 @@ static int
 test_heapless_free(void) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	// Blocks freed by a thread without a heap must take the generic cross-thread path. The free fast path
-	// compares the page key with a key made from the thread heap, which for a null heap must match no page,
+	// compares the page key with a key made from the thread heap, which for the fallback heap must match no page,
 	// neither the pages of other heaps nor the full and huge block pages taking the generic path. A block
 	// pushed as is to the local free list of a page of another heap would later be handed out twice, and a
 	// huge block would never be released
@@ -4495,8 +4495,6 @@ heap_switch_thread(void* argp) {
 		rpfree(arg->blocks[arg->count + iblock]);
 	atomic_store(&arg->state, 5);
 	chain_test_wait(&arg->state, 6);
-	// Finalizing needs a heap
-	rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire());
 	rpmalloc_thread_finalize();
 	thread_exit(0);
 }
@@ -4528,9 +4526,10 @@ first_class_owner_thread(void* argp) {
 
 static int
 test_heap_switch_flush(void) {
-	// A thread switching heap with rpmalloc_heap_thread_set_current pushes its free chain, and a thread with a
-	// null heap has no flush points and does not chain. Starts from unmapped heaps so the blocks the main
-	// thread allocates are in one page (the override build cannot unmap at finalize)
+	// A thread switching heap with rpmalloc_heap_thread_set_current pushes its free chain, and a thread switched to
+	// a null heap has the fallback heap and chains as a thread that has not allocated, pushing the chain when it is
+	// finalized. Starts from unmapped heaps so the blocks the main thread allocates are in one page (the override
+	// build cannot unmap at finalize)
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	rpmalloc_config_t config = {0};
 	config.unmap_on_finalize = 1;
@@ -4565,7 +4564,7 @@ test_heap_switch_flush(void) {
 	long long switched = test_outstanding_blocks();
 	atomic_store(&arg.state, 4);
 	chain_test_wait(&arg.state, 5);
-	long long unbatched = test_outstanding_blocks();
+	long long fallback = test_outstanding_blocks();
 	atomic_store(&arg.state, 6);
 	if (thread_join(thread) != 0)
 		return test_fail("Thread failed in heap switch test");
@@ -4575,8 +4574,8 @@ test_heap_switch_flush(void) {
 			return test_fail("Cross-thread frees into one page not held in the free chain");
 		if (switched != (baseline + RUN))
 			return test_fail("Free chain not pushed when switching the thread heap");
-		if (unbatched != baseline)
-			return test_fail("Cross-thread frees chained by a thread with a null heap");
+		if (fallback != (baseline + RUN - 1))
+			return test_fail("Cross-thread frees not chained by a thread switched to a null heap");
 	}
 	rpmalloc_finalize();
 	printf("Heap switch chain flush tests passed\n");
@@ -4843,6 +4842,63 @@ test_heap_set_current_unallocated(void) {
 	}
 	rpmalloc_finalize();
 	printf("Heap set current without allocation tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+static void
+set_current_null_thread(void* argp) {
+	const char** failure = argp;
+	void* block = rpmalloc(64);
+	rpmalloc_heap_thread_set_current(0);
+	if (rpmalloc_is_thread_initialized())
+		*failure = "Thread switched to a null heap still initialized";
+	rpfree(block);
+	rpmalloc_thread_collect();
+	rpmalloc_thread_collect_unused();
+	rpmalloc_thread_trim();
+	rpmalloc_thread_finalize();
+	rpmalloc_heap_thread_set_current(0);
+	rpmalloc_thread_initialize();
+	if (!rpmalloc_is_thread_initialized())
+		*failure = "Thread switched to a null heap not given a heap by thread initialize";
+	rpmalloc_heap_thread_set_current(0);
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_OFF);
+	if (!rpmalloc_is_thread_initialized())
+		*failure = "Thread switched to a null heap not given a heap by setting its decommit policy";
+	rpmalloc_heap_thread_set_current(0);
+	void* blocks[4] = {rpmalloc(64), rpmalloc(4096), rpaligned_alloc(4096, 1000), rpcalloc(16, 100)};
+	for (int iblock = 0; iblock < 4; ++iblock) {
+		if (!blocks[iblock])
+			*failure = "Allocation failed on a thread switched to a null heap";
+		rpfree(blocks[iblock]);
+	}
+	rpmalloc_heap_thread_set_current(0);
+	rpmalloc_thread_finalize();
+}
+#endif
+
+static int
+test_heap_set_current_null(void) {
+	// A thread switched to a null heap with rpmalloc_heap_thread_set_current is left as a thread that has not
+	// allocated: it is not initialized, its thread calls do nothing, and thread initialize, setting its decommit
+	// policy or allocating gives it a heap. A null heap made every allocation and finalize crash
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_initialize(0);
+	const char* failure = 0;
+	thread_arg targ;
+	targ.fn = set_current_null_thread;
+	targ.arg = &failure;
+	uintptr_t thread = thread_run(&targ);
+	if (!thread)
+		return test_fail("Failed to start thread in heap set current null test");
+	thread_join(thread);
+	if (failure)
+		return test_fail(failure);
+	rpmalloc_heap_thread_set_current(0);
+	rpmalloc_finalize();
+	printf("Heap set current null tests passed\n");
 #endif
 	return 0;
 }
@@ -9027,6 +9083,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_takeover_held_chain())
 		return -1;
 	if (test_heap_set_current_unallocated())
+		return -1;
+	if (test_heap_set_current_null())
 		return -1;
 	if (test_finalize_twice())
 		return -1;

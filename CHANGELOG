@@ -271,6 +271,11 @@ from with all its blocks freed is reused by rpmalloc_heap_acquire, and a thread 
 page whose last used block another thread is freeing keeps its heap from being taken as empty at
 release, also at the exit of a thread whose current heap is a first class heap.
 
+rpmalloc_heap_thread_set_current with a null heap leaves the thread as one that has not allocated
+yet, so its next allocation takes a thread heap. The thread was left with a null heap, on which
+every allocation, rpmalloc_thread_finalize, rpmalloc_finalize and the thread collect, trim and
+decommit policy calls crashed and rpmalloc_thread_initialize did nothing.
+
 
 2.0.1
 

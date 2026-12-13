@@ -1354,8 +1354,7 @@ os_huge_reserve_size(size_t alloc_size, int thp) {
 //  retired while the chain holds them. Heap and chain share one thread local object so the cross-thread free
 //  makes a single thread local access
 typedef struct thread_context_t {
-	//! Thread heap: the fallback heap (id 0) while the thread has none or has left it idle, null after
-	//  rpmalloc_heap_thread_set_current cleared it
+	//! Thread heap: the fallback heap (id 0) while the thread has none or has left it idle
 	heap_t* heap;
 	//! Page of the previous cross-thread free and of the chained blocks, kept after the chain is pushed. The
 	//  second free in a row into it begins a chain if the thread can batch frees into it, otherwise clears it
@@ -1547,12 +1546,12 @@ heap_use_leave(heap_t* heap, int taken) {
 #define SPAN_DEALLOCATE_BLOCK span_deallocate_block
 #endif
 
-//! Set the thread heap, owned by the calling thread unless it is the fallback heap or null. The heap is also the
-//  platform key value the thread exit destructor gets
+//! Set the thread heap, owned by the calling thread unless it is the fallback heap. The heap is also the platform
+//  key value the thread exit destructor gets
 static void
 set_thread_heap(heap_t* heap) {
 	global_thread.heap = heap;
-	if (heap && (heap->id != 0)) {
+	if (heap->id != 0) {
 		rpmalloc_assert(heap->id != 0, "Default heap being used");
 		heap->owner_thread = get_thread_id();
 	}
@@ -2722,13 +2721,12 @@ thread_free_chain_register(thread_context_t* thread) {
 
 //! Begin a chain with the second free in a row into the chain page, the first was pushed at once so a lone free is
 //  never delayed. Only small and medium small pages are batched, bounding the memory a thread holds back, and not
-//  pages of first class heaps. A thread with a null heap has no flush points and does not batch, nor does a thread
-//  with its heap idle, which has none until it takes the heap back and would hold the blocks back from the reaps
+//  pages of first class heaps. A thread with its heap idle does not batch, it has no flush points until it takes the
+//  heap back and would hold the blocks back from the reaps
 static NOINLINE void
 thread_free_chain_begin(page_t* page, block_t* block) {
 	thread_context_t* thread = &global_thread;
-	heap_t* heap = thread->heap;
-	int batch = (page->page_type <= PAGE_MEDIUM_SMALL) && heap && !thread->idle_heap;
+	int batch = (page->page_type <= PAGE_MEDIUM_SMALL) && !thread->idle_heap;
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	batch = batch && !page->heap_first_class;
 #endif
@@ -2736,7 +2734,7 @@ thread_free_chain_begin(page_t* page, block_t* block) {
 #if defined(__APPLE__)
 		int exit_push = (thread->chain_exit == CHAIN_EXIT_REGISTERED);
 #else
-		int exit_push = heap->id || (thread->chain_exit == CHAIN_EXIT_REGISTERED);
+		int exit_push = thread->heap->id || (thread->chain_exit == CHAIN_EXIT_REGISTERED);
 #endif
 		if (UNEXPECTED(!exit_push))
 			batch = thread_free_chain_register(thread);
@@ -6955,7 +6953,7 @@ extern void
 rpmalloc_thread_idle_begin(void) {
 	thread_free_chain_flush(&global_thread);
 	heap_t* heap = get_thread_heap();
-	if (!heap || (heap == global_heap_default) || heap->first_class)
+	if ((heap == global_heap_default) || heap->first_class)
 		return;
 	if (heap->activity != heap->idle_activity) {
 		heap->idle_activity = heap->activity;
@@ -7333,7 +7331,7 @@ rpmalloc_reap_idle_heaps(unsigned int min_idle_ms, unsigned int max_heaps) {
 	if ((max_heaps == 0) || (max_heaps > HEAP_REAP_LIMIT))
 		max_heaps = HEAP_REAP_LIMIT;
 	heap_t* self = get_thread_heap();
-	if (self && (self != global_heap_default) && !self->first_class &&
+	if ((self != global_heap_default) && !self->first_class &&
 	    (!self->reap_ms || ((now >= self->reap_ms) && ((now - self->reap_ms) >= min_idle_ms))) &&
 	    heap_reap_pending(self)) {
 		heap_collect(self, now);
@@ -7384,7 +7382,7 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 	memset(stats, 0, sizeof(rpmalloc_thread_statistics_t));
 #if ENABLE_STATISTICS
 	heap_t* heap = get_thread_heap();
-	if (!heap || (heap->id == 0))
+	if (heap->id == 0)
 		return;
 
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
@@ -7783,21 +7781,23 @@ rpmalloc_heap_statistics(rpmalloc_heap_t* heap) {
 	return stats;
 }
 
-//! The free chain is pushed before the switch, as a null new heap leaves the thread without flush points
+//! A null heap leaves the thread with the fallback heap, as a thread that has not allocated yet, so its next
+//  allocation takes a thread heap. The switch is a flush point of the free chain
 extern inline void
 rpmalloc_heap_thread_set_current(rpmalloc_heap_t* heap) {
 	if (global_thread.idle_heap)
 		heap_idle_attach(global_thread.idle_heap);
+	heap_t* next_heap = heap ? heap : global_heap_default;
 	heap_t* prev_heap = get_thread_heap();
-	if (prev_heap != heap) {
+	if (prev_heap != next_heap) {
 		thread_free_chain_release();
-		if (heap) {
-			HEAP_USE_ENTER(heap);
-			heap_untrack_huge_spans(heap, 0);
-			HEAP_USE_LEAVE(heap);
+		if (next_heap != global_heap_default) {
+			HEAP_USE_ENTER(next_heap);
+			heap_untrack_huge_spans(next_heap, 0);
+			HEAP_USE_LEAVE(next_heap);
 		}
-		set_thread_heap(heap);
-		if (prev_heap && (prev_heap != global_heap_default))
+		set_thread_heap(next_heap);
+		if (prev_heap != global_heap_default)
 			heap_release_trim(prev_heap);
 	}
 }
