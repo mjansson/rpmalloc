@@ -4918,9 +4918,9 @@ heap_page_commit_check(heap_t* heap, uint32_t page_type) {
 }
 
 
-//! Give a thread without a heap, not yet initialized or with its heap idle, its heap and retry. If the heap block
-//  cannot be mapped the thread keeps the fallback heap and the allocation fails. Out of line so the page path keeps
-//  no registers for it
+//! Give a thread without a heap, not yet initialized or with its heap idle, its heap and retry. If the initialization
+//  fails (huge pages of the configuration kept by a finalize not available) or the heap block cannot be mapped, the
+//  thread keeps the fallback heap and the allocation fails. Out of line so the page path keeps no registers for it
 static NOINLINE page_t*
 heap_get_page_thread_init(uint32_t size_class) {
 	rpmalloc_initialize(0);
@@ -5268,7 +5268,7 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 }
 
 //! Huge block allocation path. A thread without a heap, not yet initialized or with its heap idle, takes its heap
-//  first, the allocation fails if the heap block could not be mapped
+//  first, the allocation fails if the initialization failed or the heap block could not be mapped
 static NOINLINE RPMALLOC_ALLOCATOR void*
 heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 	if (global_thread.chain_count != 0)

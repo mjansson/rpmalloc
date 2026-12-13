@@ -298,12 +298,14 @@ rpmalloc_initialize(const rpmalloc_interface_t* memory_interface);
 //  memory_unmap the default functions are used for all four memory functions. Returns 0 if the allocator was
 //  initialized with them, RPMALLOC_ALREADY_INITIALIZED if it was already initialized (by an earlier call or an
 //  allocation, also on another thread) and they were not applied, and -1 if initialization failed (huge pages
-//  requested but not available), leaving the allocator uninitialized. The configuration in effect is copied back to
-//  config if not null. Memory mapped through the global memory interface, the default one or one passed to an
-//  initialization, that a finalize keeps (heap memory without unmap_on_finalize, huge blocks still allocated) is
-//  unmapped through the interface of the latest initialization, so initializing again with a different interface while
-//  such memory is live is not supported. The spans and huge blocks that the default functions mapped for a first class
-//  heap configured with only a page name are excepted, they are unmapped through the default functions
+//  requested but not available), leaving the allocator uninitialized and enable_huge_pages cleared in the
+//  configuration in effect, so the next initialization runs on normal pages. An allocation whose implicit
+//  initialization fails this way returns null. The configuration in effect is copied back to config if not null.
+//  Memory mapped through the global memory interface, the default one or one passed to an initialization, that a
+//  finalize keeps (heap memory without unmap_on_finalize, huge blocks still allocated) is unmapped through the
+//  interface of the latest initialization, so initializing again with a different interface while such memory is live
+//  is not supported. The spans and huge blocks that the default functions mapped for a first class heap configured with
+//  only a page name are excepted, they are unmapped through the default functions
 RPMALLOC_EXPORT int
 rpmalloc_initialize_config(const rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config);
 
@@ -317,7 +319,9 @@ rpmalloc_config(void);
 //  it keeps that was mapped through the global memory interface, the default one or one passed to the initialization,
 //  is unmapped through the interface of the latest initialization, except the spans and huge blocks that the default
 //  functions mapped for a first class heap configured with only a page name, which are unmapped through the default
-//  functions, see rpmalloc_initialize_config
+//  functions, see rpmalloc_initialize_config. The configuration in effect is kept for later initializations without a
+//  configuration, the implicit initialization of an allocation, a thread initialize or a heap acquire included, so one
+//  with huge pages in use requests them again
 RPMALLOC_EXPORT void
 rpmalloc_finalize(void);
 
