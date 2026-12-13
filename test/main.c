@@ -425,6 +425,12 @@ test_alloc(void) {
 extern void*
 rpreallocarray(void* ptr, size_t count, size_t size);
 
+extern void*
+rpreallocf(void* ptr, size_t size);
+
+extern void*
+reallocf(void* ptr, size_t size);
+
 extern int
 rpreallocarr(void* ptrp, size_t count, size_t size);
 
@@ -740,6 +746,55 @@ test_size_limit(void) {
 
 	printf("Size limit tests passed\n");
 
+	return 0;
+}
+
+static int
+test_reallocf(void) {
+#if RPMALLOC_TEST_OVERRIDE
+	// reallocf frees the block and returns null when the reallocation fails, where it kept the block as realloc does.
+	// A null block is an allocation and a size of zero keeps a block that fits. The free shows in the huge block
+	// statistics, which read zero without ENABLE_STATISTICS
+	void* (*volatile functions[2])(void*, size_t) = {rpreallocf, reallocf};
+	volatile size_t limit_size = SIZE_MAX;
+	const size_t huge_size = 8 * 1024 * 1024;
+	rpmalloc_initialize(0);
+	for (int ifunc = 0; ifunc < 2; ++ifunc) {
+		unsigned char* block = functions[ifunc](0, 100);
+		if (!block || (rpmalloc_usable_size(block) < 100))
+			return test_fail("reallocf of a null block did not allocate");
+		for (unsigned int ibyte = 0; ibyte < 100; ++ibyte)
+			block[ibyte] = (unsigned char)ibyte;
+		block = functions[ifunc](block, 5000);
+		if (!block || (rpmalloc_usable_size(block) < 5000))
+			return test_fail("reallocf did not reallocate");
+		for (unsigned int ibyte = 0; ibyte < 100; ++ibyte) {
+			if (block[ibyte] != (unsigned char)ibyte)
+				return test_fail("Data not preserved by reallocf");
+		}
+		if (functions[ifunc](block, 0) != block)
+			return test_fail("reallocf to a size of zero did not keep the block");
+		rpfree(block);
+
+		void* huge = rpmalloc(huge_size);
+		if (!huge)
+			return test_fail("Huge allocation failed");
+		rpmalloc_global_statistics_t before;
+		rpmalloc_global_statistics_t after;
+		rpmalloc_global_statistics(&before);
+		errno = 0;
+		if (functions[ifunc](huge, limit_size) || (errno != ENOMEM))
+			return test_fail("Failed reallocf did not return null with ENOMEM");
+		rpmalloc_global_statistics(&after);
+		if (before.huge_alloc && ((after.huge_alloc + huge_size) > before.huge_alloc))
+			return test_fail("Failed reallocf did not free the block");
+		errno = 0;
+		if (functions[ifunc](0, limit_size) || (errno != ENOMEM))
+			return test_fail("Failed reallocf of a null block did not return null with ENOMEM");
+	}
+	rpmalloc_finalize();
+	printf("reallocf tests passed\n");
+#endif
 	return 0;
 }
 
@@ -10531,6 +10586,8 @@ test_run(int argc, char** argv) {
 	if (test_mul_overflow())
 		return -1;
 	if (test_size_limit())
+		return -1;
+	if (test_reallocf())
 		return -1;
 	if (test_posix_memalign())
 		return -1;

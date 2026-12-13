@@ -341,6 +341,11 @@ On macOS and iOS the standard library override interposes calloc with rpcalloc. 
 paired it with rpmalloc, so a calloc(count, size) the interposing redirected allocated count bytes,
 not zeroed.
 
+The reallocf of the standard library override frees the block and returns null when the reallocation
+fails, as on the BSDs and macOS, on every platform. It was realloc, which keeps the block, so a
+caller assigning the result to its only pointer to the block leaked it. A null block is an
+allocation, and a size of zero reallocates as realloc does, keeping a block that fits.
+
 
 2.0.1
 

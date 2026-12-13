@@ -115,6 +115,40 @@ rpreallocarray(void* ptr, size_t count, size_t size) {
 	return rprealloc(ptr, total);
 }
 
+// Failure of reallocf, which frees the block keeping the errno of the failed reallocation. Out of line, so the
+// reallocation of reallocf saves no more registers than the call it makes
+static NOINLINE void*
+rpreallocf_fail(void* ptr) {
+	int error = errno;
+	rpfree(ptr);
+	errno = error;
+	return 0;
+}
+
+// Reallocation of reallocf for a block that does not fit, which frees the block when it fails. Out of line, so the fit
+// path of reallocf saves no registers
+static NOINLINE void*
+rpreallocf_move(void* ptr, size_t size) {
+	void* block = heap_reallocate_block(get_thread_heap(), ptr, size, 0, 0);
+	if (UNEXPECTED(!block && ptr))
+		return rpreallocf_fail(ptr);
+	return block;
+}
+
+// The reallocf of the BSDs and Apple platforms, a reallocation that frees the block and returns null when it fails, so
+// a caller assigning the result to its only pointer to the block does not leak it. A null block is an allocation, and
+// a size of zero reallocates as realloc does, keeping a block that fits, so the block is only freed on a failure. A
+// block that fits is returned as rprealloc returns it
+extern inline void* RPMALLOC_CDECL
+rpreallocf(void* ptr, size_t size) {
+	if (EXPECTED(ptr != 0)) {
+		page_t* page = block_get_page(ptr);
+		if (EXPECTED((page->page_type <= PAGE_LARGE) && ((size_t)page->block_size >= size)))
+			return ptr;
+	}
+	return rpreallocf_move(ptr, size);
+}
+
 extern inline size_t RPMALLOC_CDECL
 rpmalloc_good_size(size_t size) {
 	uint32_t size_class = get_size_class(size);
@@ -162,7 +196,7 @@ rpreallocarr(void* ptrp, size_t count, size_t size) {
 extern inline void* RPMALLOC_CDECL malloc(size_t size) { return rpmalloc(size); }
 extern inline void* RPMALLOC_CDECL calloc(size_t count, size_t size) { return rpcalloc(count, size); }
 extern inline void* RPMALLOC_CDECL realloc(void* ptr, size_t size) { return rprealloc(ptr, size); }
-extern inline void* RPMALLOC_CDECL reallocf(void* ptr, size_t size) { return rprealloc(ptr, size); }
+extern inline void* RPMALLOC_CDECL reallocf(void* ptr, size_t size) { return rpreallocf(ptr, size); }
 extern inline void* RPMALLOC_CDECL aligned_alloc(size_t alignment, size_t size) { return rpaligned_alloc(alignment, size); }
 extern inline void* RPMALLOC_CDECL memalign(size_t alignment, size_t size) { return rpmemalign(alignment, size); }
 extern inline int RPMALLOC_CDECL posix_memalign(void** memptr, size_t alignment, size_t size) { return rpposix_memalign(memptr, alignment, size); }
@@ -250,7 +284,7 @@ __attribute__ ((section("__DATA, __interpose"))) = {
 	MAC_INTERPOSE_PAIR(rpmalloc, malloc),
 	MAC_INTERPOSE_PAIR(rpcalloc, calloc),
 	MAC_INTERPOSE_PAIR(rprealloc, realloc),
-	MAC_INTERPOSE_PAIR(rprealloc, reallocf),
+	MAC_INTERPOSE_PAIR(rpreallocf, reallocf),
 	MAC_INTERPOSE_PAIR(rpvalloc, valloc),
 #if defined(__MAC_10_15) && __MAC_OS_X_VERSION_MIN_REQUIRED >= __MAC_10_15
 	MAC_INTERPOSE_PAIR(rpaligned_alloc, aligned_alloc),
@@ -329,7 +363,7 @@ void _ZdaPvjSt11align_val_t(void* p, size_t n, size_t a) RPALIAS(rpfree_size_ali
 void* malloc(size_t size) RPALIAS(rpmalloc)
 void* calloc(size_t count, size_t size) RPALIAS(rpcalloc)
 void* realloc(void* ptr, size_t size) RPALIAS(rprealloc)
-void* reallocf(void* ptr, size_t size) RPALIAS(rprealloc)
+void* reallocf(void* ptr, size_t size) RPALIAS(rpreallocf)
 void* aligned_alloc(size_t alignment, size_t size) RPALIAS(rpaligned_alloc)
 void* memalign(size_t alignment, size_t size) RPALIAS(rpmemalign)
 int posix_memalign(void** memptr, size_t alignment, size_t size) RPALIAS(rpposix_memalign)
