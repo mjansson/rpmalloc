@@ -744,6 +744,54 @@ test_size_limit(void) {
 }
 
 static int
+test_posix_memalign(void) {
+	// posix_memalign takes the alignments POSIX accepts, powers of two multiple of sizeof(void*), in every build. It
+	// returned blocks not aligned to an alignment of 12, 48 or 48KiB, and with ENABLE_ASSERTS asserted. Others return
+	// EINVAL with the result unchanged, also above RPMALLOC_MAX_ALIGNMENT, where powers of two return ENOMEM
+	const size_t invalid[] = {0, sizeof(void*) / 2, 12, 3 * sizeof(void*), 48, 48 * 1024,
+	                          RPMALLOC_MAX_ALIGNMENT + sizeof(void*)};
+	const size_t valid[] = {sizeof(void*), 16, 64, 4096, RPMALLOC_MAX_ALIGNMENT / 2};
+	const size_t unsupported[] = {RPMALLOC_MAX_ALIGNMENT, 2 * RPMALLOC_MAX_ALIGNMENT};
+	typedef int (*posix_memalign_fn)(void**, size_t, size_t);
+#if RPMALLOC_TEST_OVERRIDE && !defined(_WIN32)
+	const posix_memalign_fn functions[] = {rpposix_memalign, posix_memalign};
+#else
+	const posix_memalign_fn functions[] = {rpposix_memalign};
+#endif
+	const size_t size = 100;
+	char unchanged;
+
+	rpmalloc_initialize(0);
+	if (rpposix_memalign(0, 64, size) != EINVAL)
+		return test_fail("posix_memalign with a null result pointer did not return EINVAL");
+	for (size_t ifunc = 0; ifunc < sizeof(functions) / sizeof(functions[0]); ++ifunc) {
+		for (size_t ialign = 0; ialign < sizeof(invalid) / sizeof(invalid[0]); ++ialign) {
+			void* result = &unchanged;
+			if ((functions[ifunc](&result, invalid[ialign], size) != EINVAL) || (result != &unchanged))
+				return test_fail("posix_memalign with an invalid alignment did not return EINVAL");
+		}
+		for (size_t ialign = 0; ialign < sizeof(valid) / sizeof(valid[0]); ++ialign) {
+			void* result = &unchanged;
+			if ((functions[ifunc](&result, valid[ialign], size) != 0) || !result ||
+			    ((uintptr_t)result & (valid[ialign] - 1)) || (rpmalloc_usable_size(result) < size))
+				return test_fail("posix_memalign with a valid alignment did not return an aligned block");
+			memset(result, 0x5a, size);
+			rpfree(result);
+		}
+		for (size_t ialign = 0; ialign < sizeof(unsupported) / sizeof(unsupported[0]); ++ialign) {
+			void* result = &unchanged;
+			if ((functions[ifunc](&result, unsupported[ialign], size) != ENOMEM) || result)
+				return test_fail("posix_memalign with an alignment of RPMALLOC_MAX_ALIGNMENT or more did not fail");
+		}
+	}
+	rpmalloc_finalize();
+
+	printf("posix_memalign tests passed\n");
+
+	return 0;
+}
+
+static int
 test_realloc(void) {
 	srand((unsigned int)time(0));
 
@@ -10107,6 +10155,8 @@ test_run(int argc, char** argv) {
 	if (test_mul_overflow())
 		return -1;
 	if (test_size_limit())
+		return -1;
+	if (test_posix_memalign())
 		return -1;
 	if (test_superalign())
 		return -1;

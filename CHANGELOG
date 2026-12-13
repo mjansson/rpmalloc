@@ -312,6 +312,11 @@ With huge pages they aligned to the huge page size and always failed, aligned al
 alignments of 256KiB and more, and as the first allocation of a process pvalloc divided by a zero
 page size and valloc returned a block above 2MiB that was not page aligned.
 
+posix_memalign returns EINVAL for an alignment that is not a power of two multiple of sizeof(void*),
+zero included, as POSIX requires, in every build. It returned blocks that were not aligned to an
+alignment of 12, 48 or 48KiB, and asserted in builds with ENABLE_ASSERTS. Alignments of
+RPMALLOC_MAX_ALIGNMENT or more still return ENOMEM.
+
 
 2.0.1
 
