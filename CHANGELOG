@@ -330,6 +330,13 @@ its tail, also for a size of 2MiB or less. Moving a realigned block to its block
 without the flag, copies only the content up to the new size, so a shrink no longer copies and
 faults in the whole old block.
 
+With transparent huge pages a huge block of the OS memory interface grown or shrunk in place, or
+reusing a cached mapping, in a mapping whose address range holds the huge page of its new end, is
+committed up to the end of that huge page. Its committed size ended inside the huge page, so writing
+the last page of the block made up to 2MiB resident past what the statistics, its heap and the huge
+block cache budget counted, and a shrink decommitted from inside a huge page, splitting it. Mappings
+of a custom memory interface, which are not advised for huge pages, keep the rounded size.
+
 
 2.0.1
 

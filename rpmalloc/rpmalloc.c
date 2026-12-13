@@ -2996,10 +2996,10 @@ span_allocate_page(span_t* span) {
 //! least recently freed ones while over either bound, trimming instead the first that can decommit and holds more
 //! than the excess. Besides the huge block paths, the page refill, page free overflow, thread exit and collect paths
 //! unmap idle mappings, so a program that keeps allocating releases them without another huge block call. A mapping
-//! that can decommit is reused for a request within its address range and of at least two fifths of its committed
-//! size, committed up to the request and keeping at most the request size again as slack within the budget, the
-//! tail beyond decommitted. In a huge block span the page count is the committed pages, the page request the usable
-//! size and the mapped size less the offset the address range
+//! that can decommit is reused for a request within its address range and of at least two fifths of its committed size,
+//! committed up to the committed end of the request, see span_huge_commit_end, and keeping slack up to the committed
+//! end of twice the request within the budget, the tail beyond decommitted. In a huge block span the page count is the
+//! committed pages, the page request the usable size and the mapped size less the offset the address range
 #ifndef HUGE_CACHE_SLOT_COUNT
 #define HUGE_CACHE_SLOT_COUNT 32
 #endif
@@ -3021,6 +3021,21 @@ span_allocate_page(span_t* span) {
 static inline size_t
 span_huge_committed(span_t* span) {
 	return (size_t)span->page_count * span->page_size;
+}
+
+//! Committed end of a huge block mapping for a block of the given rounded size. A mapping of the OS interface in
+//  transparent huge page mode is advised for huge pages over its whole address range, so the fault of the last partial
+//  huge page of the block fills the whole huge page where the range holds it, and the committed end is the end of that
+//  huge page: the committed size then counts all the block can make resident, and a decommit from it never splits a
+//  huge page. In reserve only mode a decommitted tail stays accessible, so a tail never committed is committed up to
+//  the end of the huge page as well. Mappings of other memory interfaces are not advised and keep the rounded size
+static size_t
+span_huge_commit_end(const span_t* span, size_t alloc_size) {
+	size_t range = (size_t)span->mapped_size - span->offset;
+	if (!span->huge_thp || (span->memory_interface->memory_map != os_mmap) || (alloc_size >= range))
+		return alloc_size;
+	size_t huge_end = (alloc_size + (os_thp_size - 1)) & ~(os_thp_size - 1);
+	return (huge_end <= range) ? huge_end : alloc_size;
 }
 
 #if ENABLE_STATISTICS
@@ -3394,9 +3409,10 @@ huge_cache_push(span_t* span) {
 //! with a cache full of large mappings smaller requests decommitted pages that larger ones then faulted in again.
 //! Other mappings fit a request between half their committed size and all of it. The best fit needs the fewest bytes
 //! committed up to the request or decommitted down to twice the request, ties going to the smallest, then the most
-//! recently freed. A reused mapping that can decommit keeps committed pages beyond the request, up to twice the
-//! request, only within the room left under the budget, as cached mappings save more faults than spare pages, cut at
-//! a huge page boundary in transparent huge page mode; other mappings keep all their committed pages. A miss while
+//! recently freed. A reused mapping is committed up to the committed end of the request, see span_huge_commit_end. One
+//! that can decommit keeps committed pages beyond that, up to the committed end of twice the request, only within the
+//! room left under the budget, as cached mappings save more faults than spare pages, cut at a huge page boundary in
+//! transparent huge page mode; other mappings keep all their committed pages. A miss while
 //! the cache holds mappings too large for the request evicts at least as many committed bytes as it maps, or a
 //! program allocating smaller blocks after freeing larger ones would keep the larger ones cached until idle. With
 //! hit_only set a miss neither counts the request nor sets commit_size: the fallback of the caller, a remap where
@@ -3470,8 +3486,10 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only, int advice)
 		best = global_huge_cache.slot[best_slot].span;
 		best_decommit = global_huge_cache.slot[best_slot].decommit;
 		huge_cache_remove(best_slot);
-		if (best_committed > alloc_size)
-			spare = ((best_committed > slack_limit) ? slack_limit : best_committed) - alloc_size;
+		commit = span_huge_commit_end(best, alloc_size);
+		size_t slack_end = span_huge_commit_end(best, slack_limit);
+		if (best_committed > commit)
+			spare = ((best_committed > slack_end) ? slack_end : best_committed) - commit;
 		if (!best_decommit) {
 			commit += spare;
 			spare = 0;
@@ -3488,9 +3506,9 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only, int advice)
 		size_t room = (budget > used) ? (budget - used) : 0;
 		size_t granularity = best->huge_thp ? os_thp_size : best->page_size;
 		if (spare > room) {
-			size_t end = alloc_size + room;
+			size_t end = commit + room;
 			end -= end % granularity;
-			spare = (end > alloc_size) ? (end - alloc_size) : 0;
+			spare = (end > commit) ? (end - commit) : 0;
 		}
 		commit += spare;
 		global_huge_cache.live += spare;
@@ -5760,7 +5778,8 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 #if ENABLE_DECOMMIT
 		size_t committed = span_huge_committed(span);
 		if (commit_size > committed) {
-			rpmalloc_assert(commit_size == alloc_size, "Huge cache kept slack on a mapping committed up");
+			rpmalloc_assert(commit_size == span_huge_commit_end(span, alloc_size),
+			                "Huge cache kept slack on a mapping committed up");
 			void* tail = pointer_offset(span, committed);
 			if (global_memory_interface->memory_commit(tail, commit_size - committed) != 0) {
 #if ENABLE_STATISTICS
@@ -5771,9 +5790,12 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 				from_cache = 0;
 				clear_size = zero_size;
 				if (cache_only) {
-					huge_cache_live_sub(alloc_size, alloc_size);
+					huge_cache_live_sub(commit_size, alloc_size);
 					return 0;
 				}
+				if (commit_size > alloc_size)
+					huge_cache_live_sub(commit_size - alloc_size, 0);
+				commit_size = alloc_size;
 			}
 		} else if (commit_size < committed) {
 			void* tail = pointer_offset(span, commit_size);
@@ -5976,8 +5998,8 @@ heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigne
 
 //! Grow a huge block in place within the address range of its mapping, which a reused cached mapping or a mapping
 //  reserved up to a multiple of the span size can have. The committed slack is used first, then the pages up to the
-//  new size are committed. Returns 0 if the rounded size is not larger or past the mapping, the commit fails or the
-//  mapping is from before a reinitialization with another page size.
+//  committed end of the new size are committed, see span_huge_commit_end. Returns 0 if the rounded size is not larger
+//  or past the mapping, the commit fails or the mapping is from before a reinitialization with another page size.
 static void*
 span_huge_grow(span_t* span, size_t size) {
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, (int)span->huge_thp);
@@ -5987,15 +6009,16 @@ span_huge_grow(span_t* span, size_t size) {
 	    (span->page_size != global_config.page_size))
 		return 0;
 	size_t committed = old_committed;
-	if (alloc_size > old_committed) {
+	size_t commit_end = span_huge_commit_end(span, alloc_size);
+	if (commit_end > old_committed) {
 #if ENABLE_DECOMMIT
 		void* tail = pointer_offset(span, old_committed);
 		if (span->commit_on_demand &&
-		    (span_memory_interface(span)->memory_commit(tail, alloc_size - old_committed) != 0))
+		    (span_memory_interface(span)->memory_commit(tail, commit_end - old_committed) != 0))
 			return 0;
 #endif
-		committed = alloc_size;
-		span->page_count = (uint32_t)(alloc_size / span->page_size);
+		committed = commit_end;
+		span->page_count = (uint32_t)(commit_end / span->page_size);
 	}
 	span->page_request = (uint32_t)(alloc_size / span->page_size);
 #if HUGE_CACHE_SLOT_COUNT
@@ -6016,8 +6039,9 @@ span_huge_grow(span_t* span, size_t size) {
 }
 
 //! Shrink a huge block in place to a smaller huge size. The committed pages beyond twice the new size are
-//  decommitted, keeping the slack a reused cached mapping keeps. Returns 0 if the rounded size is not smaller or the
-//  mapping is from before a reinitialization with another page size.
+//  decommitted, keeping the slack a reused cached mapping keeps, from the committed end of that size, see
+//  span_huge_commit_end. Returns 0 if the rounded size is not smaller or the mapping is from before a reinitialization
+//  with another page size.
 static void*
 span_huge_shrink(span_t* span, size_t size) {
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, (int)span->huge_thp);
@@ -6027,12 +6051,12 @@ span_huge_shrink(span_t* span, size_t size) {
 		return 0;
 	size_t committed = old_committed;
 #if ENABLE_DECOMMIT
-	size_t slack_limit = alloc_size * 2;
-	if (span->commit_on_demand && (old_committed > slack_limit)) {
-		void* tail = pointer_offset(span, slack_limit);
-		if (span_memory_interface(span)->memory_decommit(tail, old_committed - slack_limit) == 0) {
-			committed = slack_limit;
-			span->page_count = (uint32_t)(slack_limit / span->page_size);
+	size_t slack_end = span_huge_commit_end(span, alloc_size * 2);
+	if (span->commit_on_demand && (old_committed > slack_end)) {
+		void* tail = pointer_offset(span, slack_end);
+		if (span_memory_interface(span)->memory_decommit(tail, old_committed - slack_end) == 0) {
+			committed = slack_end;
+			span->page_count = (uint32_t)(slack_end / span->page_size);
 		}
 	}
 #endif

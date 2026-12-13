@@ -3775,6 +3775,160 @@ test_realigned_huge_keep(void) {
 	return 0;
 }
 
+#if defined(__linux__)
+//! Memory interface keeping the padding of its maps, so a huge block has address range past its end, and never
+//  advising huge pages, counting its maps
+static size_t test_thp_custom_maps;
+
+static void*
+test_thp_custom_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	size_t map_size = size + alignment;
+	void* ptr = mmap(0, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ptr == MAP_FAILED)
+		return 0;
+	uintptr_t unalign = alignment ? ((uintptr_t)ptr & (uintptr_t)(alignment - 1)) : 0;
+	*offset = unalign ? (alignment - unalign) : 0;
+	*mapped_size = map_size;
+	++test_thp_custom_maps;
+	return pointer_offset(ptr, *offset);
+}
+
+static void
+test_thp_custom_unmap(void* address, size_t offset, size_t mapped_size) {
+	munmap(pointer_offset(address, -(ptrdiff_t)offset), mapped_size);
+}
+
+static int
+test_thp_custom_commit(void* address, size_t size) {
+	(void)address;
+	(void)size;
+	return 0;
+}
+
+static int
+test_thp_custom_decommit(void* address, size_t size) {
+	return madvise(address, size, MADV_DONTNEED) ? 1 : 0;
+}
+
+//! Committed bytes of the live huge blocks, from the huge block statistics
+static size_t
+test_huge_committed(void) {
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	return stats.huge_alloc;
+}
+#endif
+
+static int
+test_huge_thp_resize(void) {
+#if defined(__linux__)
+	// With transparent huge pages a huge block of the OS memory interface resized in place, or reusing a cached mapping,
+	// in a mapping whose range holds the huge page of its new end, is committed up to the end of that huge page, as the
+	// fault of its last partial huge page fills the whole huge page. Its committed size ended at the page holding its
+	// end: a shrink decommitted from inside a huge page, splitting it, and a growth or a reused mapping left the write
+	// of its last page making most of a huge page resident past what the statistics, its heap and the cache budget
+	// counted. A custom memory interface is not advised for huge pages and keeps the rounded size. The committed size
+	// is read from the huge block statistics, skipped without statistics or transparent huge pages, where the shrink
+	// does not decommit, and for the custom interface where the configuration is not in use
+	const size_t mib = 1024 * 1024;
+	const size_t span_size = 256 * mib;
+	static unsigned char resident[(4 * 1024 * 1024) / 4096];
+	size_t thp_size = 2 * mib;
+	char buf[64] = {0};
+	int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY);
+	if (fd != -1) {
+		ssize_t was_read = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (was_read > 0)
+			thp_size = (size_t)strtoull(buf, 0, 10);
+	}
+	rpmalloc_config_t config = {0};
+	config.enable_thp = 1;
+	rpmalloc_initialize_config(0, &config);
+	size_t before = test_huge_committed();
+	unsigned char* block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Huge allocation failed");
+	if (!rpmalloc_config()->enable_thp || !thp_size || (thp_size > 2 * mib) || (test_huge_committed() == before)) {
+		rpfree(block);
+		rpmalloc_finalize();
+		printf("Transparent huge page huge block resize tests skipped\n");
+		return 0;
+	}
+	memset(block, 1, 20 * mib);
+	unsigned char* span = (unsigned char*)((uintptr_t)block & ~(uintptr_t)(span_size - 1));
+	if (rpaligned_realloc(block, 0, 1, 0, RPMALLOC_GROW_OR_FAIL) != block)
+		return test_fail("Grow-or-fail shrink of a huge block did not keep the block");
+	size_t shrunk = test_huge_committed() - before;
+	if (shrunk % thp_size)
+		return test_fail("Shrink in place of a transparent huge page block decommitted from inside a huge page");
+	if (shrunk >= 20 * mib) {
+		rpfree(block);
+		rpmalloc_finalize();
+		printf("Transparent huge page huge block resize tests skipped\n");
+		return 0;
+	}
+	if (rpaligned_realloc(block, 0, 2 * mib, 0, RPMALLOC_GROW_OR_FAIL) != block)
+		return test_fail("Grow-or-fail of a shrunk huge block did not grow it in place");
+	memset(block, 2, 2 * mib);
+	size_t committed = test_huge_committed() - before;
+	if (committed % thp_size)
+		return test_fail("Growth in place of a transparent huge page block committed up to inside a huge page");
+	long past = test_resident_pages(span + committed, 4 * mib, resident);
+	if (past < 0)
+		return test_fail("Failed to query the resident pages of a huge block");
+	if (past)
+		return test_fail("Transparent huge page block grown in place has pages resident past its committed size");
+	rpfree(block);
+
+#if !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+	// The cached mapping, committed below the request, is committed up to the end of its huge page
+	before = test_huge_committed();
+	unsigned char* reused = rpmalloc(6 * mib + 4096);
+	if (reused != block)
+		return test_fail("Cached transparent huge page mapping not reused for a larger request");
+	memset(reused, 3, 6 * mib + 4096);
+	committed = test_huge_committed() - before;
+	if (committed % thp_size)
+		return test_fail("Reused transparent huge page mapping committed up to inside a huge page");
+	past = test_resident_pages(span + committed, 4 * mib, resident);
+	if (past < 0)
+		return test_fail("Failed to query the resident pages of a huge block");
+	if (past)
+		return test_fail("Reused transparent huge page mapping has pages resident past its committed size");
+	rpfree(reused);
+#endif
+	rpmalloc_finalize();
+
+	// A custom memory interface keeps the rounded size, its mappings are not advised for huge pages
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = test_thp_custom_map;
+	memory_interface.memory_commit = test_thp_custom_commit;
+	memory_interface.memory_decommit = test_thp_custom_decommit;
+	memory_interface.memory_unmap = test_thp_custom_unmap;
+	size_t maps = test_thp_custom_maps;
+	rpmalloc_initialize_config(&memory_interface, &config);
+	before = test_huge_committed();
+	block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Huge allocation failed");
+	if (rpmalloc_config()->enable_thp && (test_thp_custom_maps != maps)) {
+		if (rpaligned_realloc(block, 0, 1, 0, RPMALLOC_GROW_OR_FAIL) != block)
+			return test_fail("Grow-or-fail shrink of a huge block did not keep the block");
+		if ((test_huge_committed() - before) >= thp_size)
+			return test_fail("Shrink in place of a custom interface block kept a huge page committed");
+		if (rpaligned_realloc(block, 0, 2 * mib, 0, RPMALLOC_GROW_OR_FAIL) != block)
+			return test_fail("Grow-or-fail of a shrunk huge block did not grow it in place");
+		if ((test_huge_committed() - before) >= 2 * thp_size)
+			return test_fail("Growth in place of a custom interface block committed up to a huge page boundary");
+	}
+	rpfree(block);
+	rpmalloc_finalize();
+#endif
+	printf("Transparent huge page huge block resize tests passed\n");
+	return 0;
+}
+
 static void
 heap_block_share_free_thread(void* arg) {
 	void** blocks = arg;
@@ -10387,6 +10541,8 @@ test_run(int argc, char** argv) {
 	if (test_grow_or_fail_huge())
 		return -1;
 	if (test_realigned_huge_keep())
+		return -1;
+	if (test_huge_thp_resize())
 		return -1;
 	if (test_crossthread())
 		return -1;
