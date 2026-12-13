@@ -952,6 +952,9 @@ struct heap_t {
 	heap_size_use_t size_use[SIZE_CLASS_COUNT];
 	//! Span map calls of each page type, PAGE_HUGE included. The current span use is computed when read
 	uint32_t span_map_calls[5];
+	//! Live huge blocks the heap allocated. Any thread frees a huge block and lowers the count through the heap of
+	//  its span, so it is atomic, and it stays with the heap when the heap is released or reused like size_use
+	atomic_size_t huge_block_count;
 #endif
 };
 
@@ -3570,6 +3573,7 @@ static NOINLINE void
 span_deallocate_huge(span_t* span) {
 #if ENABLE_STATISTICS
 	statistics_sub_saturating(&global_statistics.huge_alloc, span_huge_committed(span));
+	atomic_fetch_sub_explicit(&span->heap->huge_block_count, 1, memory_order_relaxed);
 #endif
 #if RPMALLOC_HEAP_STATISTICS
 	if (span->heap) {
@@ -5412,6 +5416,7 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 	_rpmalloc_heap_stat_huge_add(heap, allocated_size, alloc_size);
 #if ENABLE_STATISTICS
 	statistics_add_huge_alloc(commit_size);
+	atomic_fetch_add_explicit(&heap->huge_block_count, 1, memory_order_relaxed);
 #endif
 	if (!heap->owner_thread)
 		span_huge_track(span);
@@ -6011,6 +6016,7 @@ heap_free_all(heap_t* heap) {
 		span_t* span_next = span->next;
 #if ENABLE_STATISTICS
 		statistics_sub_saturating(&global_statistics.huge_alloc, span_huge_committed(span));
+		atomic_fetch_sub_explicit(&heap->huge_block_count, 1, memory_order_relaxed);
 #endif
 		_rpmalloc_heap_stat_huge_sub(heap, mapped_size, span->mapped_size);
 #if ENABLE_DECOMMIT
@@ -7337,8 +7343,8 @@ rpmalloc_reap_idle_heaps(unsigned int min_idle_ms, unsigned int max_heaps) {
 	return count;
 }
 
-//! The blocks of the heap local free lists are counted from the lists, as their pages count them as used. Only a heap
-//  without an owner thread tracks its huge spans, so a thread heap reports no current huge span
+//! The blocks of the heap local free lists are counted from the lists, as their pages count them as used. The heap
+//  counts its live huge blocks, which only a heap without an owner thread tracks in a list
 void
 rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 	memset(stats, 0, sizeof(rpmalloc_thread_statistics_t));
@@ -7367,15 +7373,15 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 	for (uint32_t itype = 0; itype < 4; ++itype)
 		stats->spancache += (size_t)heap->page_free_commit_count[itype] * page_type_size[itype];
 
-	for (uint32_t itype = 0; itype < 5; ++itype) {
-		size_t current = 0;
-		if ((itype < 4) && heap->span_partial[itype])
-			++current;
-		for (span_t* span = (itype < 4) ? heap->span_full : heap->span_huge; span; span = span->next)
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		size_t current = heap->span_partial[itype] ? 1 : 0;
+		for (span_t* span = heap->span_full; span; span = span->next)
 			current += ((uint32_t)span->page_type == itype) ? 1 : 0;
 		stats->span_use[itype].current = current;
 		stats->span_use[itype].map_calls = (size_t)heap->span_map_calls[itype];
 	}
+	stats->span_use[PAGE_HUGE].current = atomic_load_explicit(&heap->huge_block_count, memory_order_relaxed);
+	stats->span_use[PAGE_HUGE].map_calls = (size_t)heap->span_map_calls[PAGE_HUGE];
 #endif
 }
 

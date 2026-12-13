@@ -3462,6 +3462,42 @@ test_heap_packing(void) {
 }
 #endif /* !RPMALLOC_TEST_OVERRIDE */
 
+#if RPMALLOC_FIRST_CLASS_HEAPS
+typedef struct huge_count_arg_t {
+	size_t current_made;
+	size_t current_freed;
+	int failed;
+} huge_count_arg_t;
+
+static void
+huge_count_current_thread(void* argp) {
+	// The live huge block count of a first class heap comes along when the heap is made the heap of the thread, less
+	// the blocks the heap freed all of
+	huge_count_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	void* freed_block = heap ? rpmalloc_heap_alloc(heap, 16 * 1024 * 1024) : 0;
+	if (!freed_block) {
+		arg->failed = 1;
+		return;
+	}
+	rpmalloc_heap_free_all(heap);
+	void* block = rpmalloc_heap_alloc(heap, 16 * 1024 * 1024);
+	if (!block) {
+		arg->failed = 1;
+		return;
+	}
+	rpmalloc_heap_thread_set_current(heap);
+	rpmalloc_thread_statistics_t stats;
+	rpmalloc_thread_statistics(&stats);
+	arg->current_made = stats.span_use[4].current;
+	rpfree(block);
+	rpmalloc_thread_statistics(&stats);
+	arg->current_freed = stats.span_use[4].current;
+	rpmalloc_thread_finalize();
+}
+#endif
+
 static int
 test_thread_statistics(void) {
 	// Exercises rpmalloc_thread_statistics / rpmalloc_dump_statistics, which are otherwise never
@@ -3540,6 +3576,39 @@ test_thread_statistics(void) {
 	rpmalloc_global_statistics(&gs);
 	if (stats_enabled && (gs.heap_count < 1))
 		return test_fail("heap_count should count in-use heaps");
+
+	if (stats_enabled) {
+		// The current huge spans count the huge blocks the heap allocated and no thread has freed yet
+		rpmalloc_thread_statistics(&ts);
+		size_t huge_base = ts.span_use[4].current;
+		void* huge[2] = {rpmalloc(16 * 1024 * 1024), rpmalloc(16 * 1024 * 1024)};
+		if (!huge[0] || !huge[1])
+			return test_fail("Huge allocation failed in statistics test");
+		rpmalloc_thread_statistics(&ts);
+		if (ts.span_use[4].current != (huge_base + 2))
+			return test_fail("span current did not count live huge blocks");
+		thread_arg targ;
+		targ.fn = defer_free_thread;
+		targ.arg = huge[0];
+		thread_join(thread_run(&targ));
+		rpmalloc_thread_statistics(&ts);
+		if (ts.span_use[4].current != (huge_base + 1))
+			return test_fail("span current did not drop for a huge block freed by another thread");
+		rpfree(huge[1]);
+		rpmalloc_thread_statistics(&ts);
+		if (ts.span_use[4].current != huge_base)
+			return test_fail("span current did not drop for a freed huge block");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		huge_count_arg_t count_arg = {0};
+		targ.fn = huge_count_current_thread;
+		targ.arg = &count_arg;
+		thread_join(thread_run(&targ));
+		if (count_arg.failed)
+			return test_fail("Huge allocation failed in statistics test");
+		if ((count_arg.current_made != 1) || (count_arg.current_freed != 0))
+			return test_fail("span current did not count the huge blocks of a heap made current");
+#endif
+	}
 
 	rpmalloc_finalize();
 	printf("Thread statistics tests passed%s\n", stats_enabled ? "" : " (statistics disabled)");

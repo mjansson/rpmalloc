@@ -150,8 +150,9 @@ typedef struct rpmalloc_thread_statistics_t {
 	//! Per page type span statistics, indexed by page type (small, medium-small, medium-large,
 	//  large, huge) (only if ENABLE_STATISTICS=1)
 	struct {
-		//! Number of spans of this page type the thread heap holds, always zero for huge blocks, which the heap
-		//  of a thread does not track
+		//! Number of spans of this page type the thread heap holds. For huge blocks the number of huge blocks the
+		//  heap allocated and no thread has freed yet, including those of an earlier thread or first class heap
+		//  owner of the heap
 		size_t current;
 		//! Number of spans of this page type the thread heap mapped, not counting huge blocks reusing a mapping
 		//  from the huge block cache

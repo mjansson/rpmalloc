@@ -248,6 +248,10 @@ mapping committed and had counted, so it no longer drops to zero when a first cl
 while other memory stays committed. A huge block grown by a remap commits and counts only its grown
 range.
 
+rpmalloc_thread_statistics reports the live huge blocks of the heap of the thread as the current huge
+spans, span_use[4].current, which always read zero as only a heap without an owner thread tracks its
+huge blocks. The heap counts the blocks it allocated until any thread frees them.
+
 
 2.0.1
 
