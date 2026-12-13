@@ -183,8 +183,8 @@ only reused for a heap with the same effective mode.
 Add rpmalloc_heap_acquire_ex to acquire a first class heap with its own memory interface and page
 name, and the reserve_only configuration option mapping spans without access on Linux, committing
 their pages with mprotect. A configured heap is never handed to a thread, its pages are never
-orphaned and its huge blocks bypass the huge block cache. A released configured heap holding no
-live block unmaps its memory through its interface, one still holding blocks is kept until finalize.
+orphaned and its huge blocks bypass the huge block cache. A released configured heap unmaps its
+memory through its interface once it holds no live block (see the retired heap entry below).
 ABI change: rpmalloc_config_t has the new reserve_only field, programs passing a config to a shared
 rpmalloc library must be rebuilt against this header (#459)
 
@@ -255,10 +255,50 @@ huge blocks. The heap counts the blocks it allocated until any thread frees them
 rpmalloc_dump_statistics with leak detection no longer crashes while other threads free blocks into
 full pages: it followed the links of the freed blocks waiting for their heap, which the owner collects
 and hands back to the program. Each heap counts these blocks, and the dump reads the count inside the
-heap lock. It must not be called concurrently with rpmalloc_heap_free_all, or with the release of a
-first class heap with its own memory interface or page name that holds no block other than huge
-blocks, by rpmalloc_heap_release or by the finalize or exit of the thread it is the heap of, which
-unmap spans the dump reads.
+heap lock. It must not be called concurrently with rpmalloc_heap_free_all, which unmaps spans the
+dump reads.
+
+Blocks a first class heap still holds when it is released are freed through the cross-thread
+path, by any thread. Such a free was taken as local and raced with a new thread taking the released
+heap as its thread heap, handing out blocks twice.
+
+rpmalloc_heap_thread_set_current releases the previous heap as rpmalloc_heap_release and thread exit
+do. A heap from rpmalloc_heap_acquire_ex switched away from with all its blocks freed unmaps its
+memory through its interface instead of keeping it until finalize, a first class heap switched away
+from with all its blocks freed is reused by rpmalloc_heap_acquire, and a thread heap is trimmed. A
+page whose last used block another thread is freeing keeps its heap from being taken as empty at
+release, also at the exit of a thread whose current heap is a first class heap.
+
+rpmalloc_heap_thread_set_current with a null heap leaves the thread as one that has not allocated
+yet, so its next allocation takes a thread heap. The thread was left with a null heap, on which
+every allocation, rpmalloc_thread_finalize, rpmalloc_finalize and the thread collect, trim and
+decommit policy calls crashed and rpmalloc_thread_initialize did nothing.
+
+rpmalloc_heap_release, rpmalloc_heap_free_all, rpmalloc_heap_reset and
+rpmalloc_heap_thread_set_current ignore the internal heap that rpmalloc_get_heap_for_ptr returns for
+a block of an exited thread whose pages are orphaned, as the other heap calls do. Released, it
+became the heap of the next thread, whose allocations all failed. The documentation of
+rpmalloc_get_heap_for_ptr says the heap it returns is for comparison only.
+
+A heap from rpmalloc_heap_acquire_ex released while it still holds blocks is no longer kept with all
+its memory until a finalize with unmap_on_finalize, which the override ignores. Each heap release, by
+rpmalloc_heap_release, rpmalloc_heap_thread_set_current, rpmalloc_thread_finalize or a thread exit,
+sweeps one such retired heap for the blocks other threads freed into it, reading only its pending
+page list and its lists of blocks freed into full pages, and so do rpmalloc_thread_collect,
+rpmalloc_thread_collect_unused and rpmalloc_thread_trim, which only try the heap lock once and skip
+the sweep if another thread holds it. Unless it has the off decommit policy, a retired heap keeps no
+free page committed: its release decommits the free pages it holds and each sweep those it frees,
+through the interface, merging contiguous pages. A heap left with no live block has its memory
+unmapped through its interface and is reused. With no heap retired the thread calls only test a
+flag. While a heap is retired a thread call that gets the lock sweeps, holding the lock for a time
+that grows with the blocks freed into the heap since its last sweep. rpmalloc_thread_finalize
+switches the thread to the fallback heap before releasing its heap, as the other release paths do,
+so a memory interface callback of the sweep that allocates through rpmalloc does not use the
+released heap.
+
+rpmalloc_heap_acquire_ex reusing a released heap that holds no block but still holds spans of the
+global memory interface unmaps those spans first. The heap allocated from them, outside the memory
+of its interface and without its page name.
 
 
 2.0.1
