@@ -8033,7 +8033,9 @@ rpmalloc_heap_acquire(void) {
 }
 
 //! The heap is acquired before the configuration entry, as the acquire can initialize rpmalloc, which mapping the
-//  entry block needs
+//  entry block needs. A released heap reused without blocks can still hold spans mapped with the global memory
+//  interface and no page name, they are taken under the heap lock as the entry is linked and unmapped once it is
+//  dropped (see heap_free_all_take_spans), so the heap maps its spans with its own
 rpmalloc_heap_t*
 rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config) {
 	if (!config || (!config->memory_interface && !config->page_name))
@@ -8055,9 +8057,11 @@ rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config) {
 	entry->page_name = config->page_name;
 	heap->first_class = 1 | HEAP_CONFIGURED;
 	heap_lock_acquire();
+	span_t* unmap = heap_has_spans(heap) ? heap_free_all_take_spans(heap) : 0;
 	entry->next = global_heap_config;
 	global_heap_config = entry;
 	heap_lock_release();
+	span_chain_unmap(unmap);
 	return heap;
 }
 

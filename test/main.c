@@ -1916,6 +1916,25 @@ test_heap_config(void) {
 	rpmalloc_heap_free_all(reused);
 	rpmalloc_heap_release(reused);
 
+	// A configured heap reusing a released heap without blocks that still holds spans of the global memory interface
+	// unmaps them and maps its own with its interface
+	rpmalloc_heap_t* cached = rpmalloc_heap_acquire();
+	void* cached_block = rpmalloc_heap_alloc(cached, 1000);
+	if (!cached_block || heap_config_inside(cached_block))
+		return test_fail("Allocation from heap without configuration failed");
+	rpmalloc_heap_free(cached, cached_block);
+	rpmalloc_heap_release(cached);
+	heap = rpmalloc_heap_acquire_ex(&heap_config);
+	if (heap != cached)
+		return test_fail("Released heap without blocks not reused by the next configured heap");
+	void* configured_block = rpmalloc_heap_alloc(heap, 1000);
+	if (!configured_block || !heap_config_inside(configured_block))
+		return test_fail("Configured heap reusing a heap with spans allocated outside its memory interface");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of configured heap not unmapped by free all");
+
 	// A configured heap whose blocks were all freed unmaps its memory with its interface on release, and its
 	// configuration entry is recycled
 	for (int iheap = 0; iheap < 50; ++iheap) {
@@ -2090,8 +2109,6 @@ heap_switch_release_thread(void* argp) {
 	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
 	if (reused != heap)
 		arg->failure = "First class heap without blocks switched away from not reused by the next acquire";
-	// Released without spans, a configured heap acquired next takes it and must map its spans with its interface
-	rpmalloc_heap_free_all(reused);
 	rpmalloc_heap_release(reused);
 	rpmalloc_thread_finalize();
 }
@@ -4662,6 +4679,90 @@ test_outstanding_blocks(void) {
 	}
 	fclose(file);
 	return outstanding;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+typedef struct dump_unmap_arg_t {
+	FILE* file;
+	atomic_int stop;
+} dump_unmap_arg_t;
+
+static void
+dump_unmap_dump_thread(void* argp) {
+	dump_unmap_arg_t* arg = argp;
+	while (!atomic_load(&arg->stop)) {
+		rewind(arg->file);
+		rpmalloc_dump_statistics(arg->file);
+	}
+	rpmalloc_thread_finalize();
+}
+
+//! Allocate and free blocks of each page type from the heap, leaving it with spans and no block
+static int
+dump_unmap_fill(rpmalloc_heap_t* heap) {
+	static const size_t size[4] = {100, 6000, 40000, 300000};
+	void* block[64];
+	for (int iblock = 0; iblock < 64; ++iblock) {
+		block[iblock] = rpmalloc_heap_alloc(heap, size[iblock & 3]);
+		if (!block[iblock])
+			return 1;
+	}
+	for (int iblock = 0; iblock < 64; ++iblock)
+		rpmalloc_heap_free(heap, block[iblock]);
+	return 0;
+}
+
+//! Free all of first class heaps while they are listed, as the statistics dump heap unmap test races
+static int
+dump_unmap_cycle(void) {
+	// A configured heap reusing a released heap that holds spans unmaps them
+	rpmalloc_heap_config_t named_config = {0, "rpmalloc-test-dump"};
+	rpmalloc_heap_t* reused = rpmalloc_heap_acquire();
+	if (!reused || dump_unmap_fill(reused))
+		return 1;
+	rpmalloc_heap_release(reused);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&named_config);
+	if (!heap)
+		return 1;
+	rpmalloc_heap_release(heap);
+	return 0;
+}
+#endif
+
+static int
+test_dump_statistics_heap_unmap(void) {
+	// rpmalloc_dump_statistics with leak detection walks the spans of every listed heap under the heap lock while
+	// another thread frees all of first class heaps: rpmalloc_heap_acquire_ex reusing a released heap that holds spans
+	// takes them under the lock and unmaps them after it. A dump reading spans unmapped meanwhile crashed
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_initialize(0);
+	if (test_outstanding_blocks() < 0) {
+		rpmalloc_finalize();
+		printf("Statistics dump heap unmap test skipped (no leak detection)\n");
+		return 0;
+	}
+	dump_unmap_arg_t arg;
+	arg.file = tmpfile();
+	if (!arg.file)
+		return test_fail("Unable to create temporary file");
+	atomic_store(&arg.stop, 0);
+	thread_arg dump_arg = {dump_unmap_dump_thread, &arg};
+	uintptr_t dump_thread = thread_run(&dump_arg);
+	if (!dump_thread)
+		return test_fail("Failed to start thread in statistics dump heap unmap test");
+	int failed = 0;
+	unsigned int cycle_count = test_scale(2000);
+	for (unsigned int icycle = 0; (icycle < cycle_count) && !failed; ++icycle)
+		failed = dump_unmap_cycle();
+	atomic_store(&arg.stop, 1);
+	thread_join(dump_thread);
+	fclose(arg.file);
+	if (failed)
+		return test_fail("Allocation failed in statistics dump heap unmap test");
+	rpmalloc_finalize();
+	printf("Statistics dump heap unmap tests passed\n");
+#endif
+	return 0;
 }
 
 #define REMOTE_FREE_EXIT 0
@@ -9896,6 +9997,8 @@ test_run(int argc, char** argv) {
 	if (test_active_statistics())
 		return -1;
 	if (test_dump_statistics_concurrent())
+		return -1;
+	if (test_dump_statistics_heap_unmap())
 		return -1;
 	if (test_page_decommit())
 		return -1;

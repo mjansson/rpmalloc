@@ -298,6 +298,10 @@ switches the thread to the fallback heap before releasing its heap, as the other
 so a memory interface callback of the sweep that allocates through rpmalloc does not use the
 released heap.
 
+rpmalloc_heap_acquire_ex reusing a released heap that holds no block but still holds spans of the
+global memory interface unmaps those spans first. The heap allocated from them, outside the memory
+of its interface and without its page name.
+
 
 2.0.1
 
