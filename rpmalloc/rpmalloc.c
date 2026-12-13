@@ -5705,13 +5705,15 @@ heap_reset_span_pages(heap_t* heap, span_t* span, heap_reset_list_t* list) {
 
 //! Free every block of a first class heap, keeping its spans and the committed memory of its pages. Every page the
 //  heap initialized becomes a free page of its type, the committed pages first, which the next allocations reuse
-//  without mapping or faulting in memory. Free pages not reused through a decommit window are decommitted, whatever
-//  the decommit policy of the heap: a running window keeps running, so the pages used since it started stay
-//  committed, else a window starts if the committed free pages exceed the retain count, and a window past the
-//  decommit delay ends. The huge blocks are freed as by rpfree
+//  without mapping or faulting in memory. Under the default decommit policy free pages not reused through a decommit
+//  window are decommitted: a running window keeps running, so the pages used since it started stay committed, else a
+//  window starts if the committed free pages exceed the retain count, and a window past the decommit delay ends. The
+//  off policy keeps the free pages committed, and the immediate policy decommits those beyond the retain count at
+//  once, as heap_set_decommit_policy does. The huge blocks are freed as by rpfree
 static void
 heap_reset(heap_t* heap) {
-	uint64_t now = monotonic_time_ms();
+	uint32_t decommit_policy = heap_decommit_policy(heap);
+	uint64_t now = (decommit_policy == RPMALLOC_DECOMMIT_DEFAULT) ? monotonic_time_ms() : 0;
 	span_t* span = heap->span_huge;
 	while (span) {
 		span_t* span_next = span->next;
@@ -5743,7 +5745,12 @@ heap_reset(heap_t* heap) {
 		heap->page_free_tail[itype] = tail;
 		uint32_t count = type_list->committed_count;
 		heap->page_free_commit_count[itype] = count;
-		if (heap->page_free_overflow_ms[itype]) {
+		if (decommit_policy != RPMALLOC_DECOMMIT_DEFAULT) {
+			heap->page_free_overflow_ms[itype] = 0;
+			if ((decommit_policy == RPMALLOC_DECOMMIT_IMMEDIATE) && (count > global_page_free_retain[itype]))
+				heap_page_free_decommit(heap, (uint32_t)itype, global_page_free_retain[itype]);
+			heap->page_free_low[itype] = heap->page_free_commit_count[itype];
+		} else if (heap->page_free_overflow_ms[itype]) {
 			if (heap->page_free_low[itype] > count)
 				heap->page_free_low[itype] = count;
 		} else {
@@ -5753,11 +5760,13 @@ heap_reset(heap_t* heap) {
 		}
 		atomic_store_explicit(&heap->thread_free[itype], 0, memory_order_relaxed);
 	}
-	uint32_t delay = heap_page_decommit_delay(heap, now);
-	for (uint32_t itype = 0; itype < 4; ++itype) {
-		uint32_t since = heap->page_free_overflow_ms[itype];
-		if (since && ((uint32_t)((uint32_t)now - since) >= delay))
-			heap_page_free_window_end(heap, itype, now);
+	if (decommit_policy == RPMALLOC_DECOMMIT_DEFAULT) {
+		uint32_t delay = heap_page_decommit_delay(heap, now);
+		for (uint32_t itype = 0; itype < 4; ++itype) {
+			uint32_t since = heap->page_free_overflow_ms[itype];
+			if (since && ((uint32_t)((uint32_t)now - since) >= delay))
+				heap_page_free_window_end(heap, itype, now);
+		}
 	}
 	atomic_store_explicit(&heap->page_pending, 0, memory_order_relaxed);
 	memset(heap->local_free, 0, sizeof(heap->local_free));

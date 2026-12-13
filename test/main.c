@@ -4288,6 +4288,19 @@ test_decommit_burst(rpmalloc_heap_t* heap, size_t block_count) {
 	}
 	return 0;
 }
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+static int
+test_decommit_fill(rpmalloc_heap_t* heap, size_t block_count) {
+	for (size_t iblock = 0; iblock < block_count; ++iblock) {
+		void* block = rpmalloc_heap_alloc(heap, 1000);
+		if (!block)
+			return test_fail("Allocation failed");
+		*(volatile char*)block = 1;
+	}
+	return 0;
+}
+#endif
 #endif
 
 static int
@@ -4295,7 +4308,9 @@ test_decommit_policy(void) {
 #if !defined(_WIN32) && !RPMALLOC_TEST_OVERRIDE
 	// Contiguous free pages are decommitted with one call. A heap with the off policy decommits no free page until a
 	// collect, also past the decommit delay, and a heap with the immediate policy decommits free pages beyond the
-	// retain count as they are freed. Skipped when the interface is not in use
+	// retain count as they are freed. A heap reset follows the policy: with the off policy the pages it frees stay
+	// committed past the decommit delay, through a page of another type and a second reset, and with the immediate
+	// policy those beyond the retain count are decommitted at the reset. Skipped when the interface is not in use
 	rpmalloc_interface_t iface = {0};
 	iface.memory_map = test_keep_map;
 	iface.memory_unmap = test_map_fail_unmap;
@@ -4316,12 +4331,19 @@ test_decommit_policy(void) {
 
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
-	if (!heap)
+	rpmalloc_heap_t* reset_heap = rpmalloc_heap_acquire();
+	if (!heap || !reset_heap)
 		return test_fail("Heap acquire failed");
 	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_OFF);
+	rpmalloc_heap_set_decommit_policy(reset_heap, RPMALLOC_DECOMMIT_OFF);
 	test_count_decommit_calls = 0;
 	if (test_decommit_burst(heap, block_count))
 		return -1;
+	if (test_decommit_fill(reset_heap, block_count))
+		return -1;
+	rpmalloc_heap_reset(reset_heap);
+	if (test_count_decommit_calls)
+		return test_fail("Heap with decommit policy off decommitted free pages at a reset");
 	thread_sleep(400);
 	if (test_decommit_burst(heap, 1024))
 		return -1;
@@ -4334,6 +4356,14 @@ test_decommit_policy(void) {
 	if (test_count_decommit_calls)
 		return test_fail("Heap with decommit policy off decommitted free pages for a page of another type");
 	rpmalloc_heap_free(heap, other_type);
+	other_type = rpmalloc_heap_alloc(reset_heap, 100000);
+	if (!other_type)
+		return test_fail("Allocation failed");
+	if (test_count_decommit_calls)
+		return test_fail("Heap with decommit policy off decommitted pages of a reset for a page of another type");
+	rpmalloc_heap_reset(reset_heap);
+	if (test_count_decommit_calls)
+		return test_fail("Heap with decommit policy off decommitted free pages at a second reset");
 	// Setting the policy the heap has changes nothing
 	rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_OFF);
 	if (test_count_decommit_calls)
@@ -4354,8 +4384,16 @@ test_decommit_policy(void) {
 		return -1;
 	if (test_count_decommit_bytes < (16 * 1024 * 1024))
 		return test_fail("Heap with immediate decommit policy kept free pages committed");
+	if (test_decommit_fill(heap, block_count))
+		return -1;
+	test_count_decommit_bytes = 0;
+	rpmalloc_heap_reset(heap);
+	if (test_count_decommit_bytes < (16 * 1024 * 1024))
+		return test_fail("Heap reset with immediate decommit policy kept free pages committed");
 	rpmalloc_heap_free_all(heap);
 	rpmalloc_heap_release(heap);
+	rpmalloc_heap_free_all(reset_heap);
+	rpmalloc_heap_release(reset_heap);
 #endif
 
 	// The thread heap policy
