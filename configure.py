@@ -16,6 +16,9 @@ rpmalloc_test_lib = generator.lib(module = 'rpmalloc', libname = 'rpmalloc-test'
 # Library variant without the standard library override, used by the no-override test binary which
 # exercises unmap_on_finalize (a no-op under the override, see rpmalloc.h).
 rpmalloc_test_nooverride_lib = generator.lib(module = 'rpmalloc', libname = 'rpmalloc-test-nooverride', sources = ['rpmalloc.c'], variables = {'defines': ['ENABLE_OVERRIDE=0', 'ENABLE_ASSERTS=1', 'ENABLE_STATISTICS=1', 'RPMALLOC_FIRST_CLASS_HEAPS=1', 'RPMALLOC_TEST_YIELD_POINTS=7']})
+# Library variant without leak detection for the finalize test, which finalizes with blocks still allocated, where the
+# leak detection of the no-override variant asserts.
+rpmalloc_test_finalize_lib = generator.lib(module = 'rpmalloc', libname = 'rpmalloc-test-finalize', sources = ['rpmalloc.c'], variables = {'defines': ['ENABLE_OVERRIDE=0', 'ENABLE_ASSERTS=1', 'ENABLE_STATISTICS=1', 'ENABLE_LEAK_DETECTION=0', 'RPMALLOC_FIRST_CLASS_HEAPS=1']})
 
 if not generator.target.is_android() and not generator.target.is_ios():
 	rpmalloc_so = generator.sharedlib(module = 'rpmalloc', libname = 'rpmalloc', sources = ['rpmalloc.c'], variables = {'defines': ['ENABLE_DYNAMIC_LINK=1']})
@@ -27,6 +30,9 @@ if not generator.target.is_android() and not generator.target.is_ios():
 	# not link main-override.cc and leaves RPMALLOC_TEST_OVERRIDE at its default 0 so the override tests
 	# are skipped and the unmap tests run.
 	generator.bin(module = 'test', sources = ['thread.c', 'main.c'], binname = 'rpmalloc-test-nooverride', implicit_deps = [rpmalloc_test_nooverride_lib], libs = ['rpmalloc-test-nooverride'], includepaths = ['rpmalloc', 'test'], variables = {'defines': ['ENABLE_ASSERTS=1', 'ENABLE_STATISTICS=1', 'RPMALLOC_FIRST_CLASS_HEAPS=1', 'RPMALLOC_TEST_YIELD_POINTS=7']})
+
+	# Finalize test: unmap_on_finalize unmaps the huge blocks still allocated
+	generator.bin(module = 'test', sources = ['thread.c', 'finalize.c'], binname = 'rpmalloc-test-finalize', implicit_deps = [rpmalloc_test_finalize_lib], libs = ['rpmalloc-test-finalize'], includepaths = ['rpmalloc', 'test'], variables = {'defines': ['RPMALLOC_FIRST_CLASS_HEAPS=1']})
 
 	# Thread exit key order test, the test binary loads the library built next to it
 	rpmalloc_test_keyorder_module = generator.sharedlib(module = 'test', libname = 'rpmalloc-test-keyorder-module', sources = ['keyorder-module.c'], includepaths = ['rpmalloc'])

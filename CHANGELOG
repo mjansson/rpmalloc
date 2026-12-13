@@ -239,6 +239,10 @@ the initialization. Spans and huge blocks that an interface passed to the initia
 a first class heap configured with only a page name, and that a finalize keeps, are unmapped through
 the interface of the latest initialization instead of that interface.
 
+rpmalloc_finalize with unmap_on_finalize unmaps the huge blocks still allocated by thread heaps, and by
+first class heaps released or made the heap of a thread, which stayed mapped. While unmap_on_finalize
+is set these blocks are kept in a list of their own, builds with the override have no list.
+
 
 2.0.1
 

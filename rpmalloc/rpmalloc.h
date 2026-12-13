@@ -253,9 +253,12 @@ typedef struct rpmalloc_config_t {
 	const char* page_name;
 	//! Name of the memory mappings instead of page_name when huge pages are used.
 	const char* huge_page_name;
-	//! Unmap all memory on finalize if set to 1. Normally you can let the OS unmap all pages
-	//  when process exits, but if using rpmalloc in a dynamic library you might want to unmap
-	//  all pages when the dynamic library unloads to avoid process memory leaks and bloat.
+	//! Unmap all memory on finalize if set to 1, every block still allocated included, after
+	//  which no block may be used. Huge blocks a thread heap or a released first class heap
+	//  allocated in an earlier initialization without it are not tracked and stay mapped.
+	//  Normally you can let the OS unmap all pages when process exits, but if using rpmalloc
+	//  in a dynamic library you might want to unmap all pages when the dynamic library
+	//  unloads to avoid process memory leaks and bloat.
 	//  NOTE: this is ignored when rpmalloc is built with ENABLE_OVERRIDE, because the standard
 	//  library override makes rpmalloc the backing store for the C runtime's own allocations
 	//  (for example per-thread TLS). Returning all mappings to the OS while the process keeps
@@ -314,14 +317,15 @@ RPMALLOC_EXPORT const rpmalloc_config_t*
 rpmalloc_config(void);
 
 //! Finalize allocator and the calling thread, and unmap the cached huge block mappings. Does nothing if the allocator
-//  is not initialized. The memory of the heaps is unmapped only with unmap_on_finalize, after which no block may be
-//  used. Huge blocks still allocated by the heap of a thread, or by a released first class heap, stay mapped. Memory
-//  it keeps that was mapped through the global memory interface, the default one or one passed to the initialization,
-//  is unmapped through the interface of the latest initialization, except the spans and huge blocks that the default
-//  functions mapped for a first class heap configured with only a page name, which are unmapped through the default
-//  functions, see rpmalloc_initialize_config. The configuration in effect is kept for later initializations without a
-//  configuration, the implicit initialization of an allocation, a thread initialize or a heap acquire included, so one
-//  with huge pages in use requests them again
+//  is not initialized. The memory of the heaps, every block still allocated included (except the huge blocks a thread
+//  heap or a released first class heap allocated in an earlier initialization without unmap_on_finalize, which stay
+//  mapped), is unmapped only with unmap_on_finalize, after which no block may be used. Memory it keeps that was mapped
+//  through the global memory interface, the default one or one passed to the initialization, is unmapped through the
+//  interface of the latest initialization, except the spans and huge blocks that the default functions mapped for a
+//  first class heap configured with only a page name, which are unmapped through the default functions, see
+//  rpmalloc_initialize_config. The configuration in effect is kept for later initializations without a configuration,
+//  the implicit initialization of an allocation, a thread initialize or a heap acquire included, so one with huge pages
+//  in use requests them again
 RPMALLOC_EXPORT void
 rpmalloc_finalize(void);
 
