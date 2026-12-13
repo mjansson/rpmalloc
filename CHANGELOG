@@ -145,9 +145,9 @@ statistics disabled the code is unchanged.
 
 Aligned reallocation with an alignment up to 256 bytes to a huge size takes the huge block paths of
 unaligned reallocation, shrinking, growing in place within the mapping and growing through mremap
-instead of always allocating, copying and freeing. Aligned reallocation accepts every alignment
-below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments above 64KiB
-with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
+instead of always allocating, copying and freeing. Aligned reallocation accepts every power of two
+alignment below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments
+above 64KiB with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
 
 A huge block of a first class heap grows with mremap like a block of a thread heap, relinking it in
 the huge block list of the heap. A huge block that cannot grow in place grows into a fitting cached
@@ -305,7 +305,7 @@ computation wrapped around for a size close to SIZE_MAX, so malloc, realloc and 
 functions returned a block of a few KiB for SIZE_MAX, and realloc to a size in the top 256MiB
 crashed. With ENABLE_VALIDATE_ARGS, realloc and rpmalloc_heap_realloc returned the old block with
 EINVAL instead of null, and the aligned functions did not check sizes with an alignment of 16 or
-less. ENABLE_VALIDATE_ARGS now only checks that alignments above 16 bytes are powers of two.
+less.
 
 valloc and pvalloc of the standard library override align to the system page size, as with glibc.
 With huge pages they aligned to the huge page size and always failed, aligned allocation refusing
@@ -356,6 +356,14 @@ size rounded to the page size below it.
 
 posix_memalign sets errno to the error it returns. For an alignment of RPMALLOC_MAX_ALIGNMENT or
 more it returned ENOMEM and left errno set to EINVAL by the aligned allocation.
+
+The aligned allocation and reallocation functions, and the aligned_alloc, memalign and
+_aligned_malloc of the standard library override, fail an alignment that is not a power of two with
+null and EINVAL in every build. They returned a block that was not aligned to it, or asserted in
+builds with ENABLE_ASSERTS, except that ENABLE_VALIDATE_ARGS failed such alignments above 16 bytes.
+An invalid alignment fails with EINVAL before the size is checked, also where the count times size
+of an aligned calloc overflows. ENABLE_VALIDATE_ARGS is no longer used. An alignment of zero is
+still no alignment.
 
 
 2.0.1

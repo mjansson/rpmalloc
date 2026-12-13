@@ -153,11 +153,6 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 ///
 //////
 
-#ifndef ENABLE_VALIDATE_ARGS
-//! Validate that the alignment arguments above 16 bytes of the public entry points are powers of two, sizes are
-//  checked in every build
-#define ENABLE_VALIDATE_ARGS 0
-#endif
 #ifndef ENABLE_ASSERTS
 #define ENABLE_ASSERTS 0
 #endif
@@ -5960,29 +5955,42 @@ heap_allocate_block_realigned(heap_t* heap, size_t alignment, size_t size, unsig
 	return block;
 }
 
-//! Allocate a block aligned to a power of two, zeroing the requested size if zero is set. The size rounded up to a
-//  multiple of the alignment, and at least the alignment, selects a class whose block size is a multiple of it: up
-//  to 1KiB every multiple of the granularity is a class, above that each power of two range has classes at multiples
-//  of a quarter of its lower bound, so a multiple of a larger alignment within the range is a class. Blocks are packed
-//  from a page start aligned to the page size, which is at least the block size, so the block is aligned without
-//  over-allocating and its page keeps the fast free path. A huge block starts HUGE_HEADER_SIZE past its span aligned
-//  mapping, aligned for any alignment up to that. Larger alignments of huge sizes, and sizes above
-//  HUGE_BLOCK_SIZE_LIMIT, which the rounding up could wrap around, go to heap_allocate_block_realigned
+//! Fail an aligned allocation or reallocation for an alignment that is not a power of two, or is RPMALLOC_MAX_ALIGNMENT
+//  or more, with errno set to EINVAL. Out of line, the aligned paths only test the alignment and branch here
+static NOINLINE void*
+alignment_invalid(void) {
+	errno = EINVAL;
+	return 0;
+}
+
+//! Fail an aligned calloc whose count times size overflows, with EINVAL where the alignment is invalid as for any
+//  aligned allocation, so the alignment error wins over the size error, else with ENOMEM
+static NOINLINE void*
+aligned_calloc_overflow(size_t alignment) {
+	if ((alignment & (alignment - 1)) || (alignment >= RPMALLOC_MAX_ALIGNMENT))
+		return alignment_invalid();
+	errno = ENOMEM;
+	return 0;
+}
+
+//! Allocate a block aligned to a power of two, zeroing the requested size if zero is set. An alignment of zero is no
+//  alignment, one that is not a power of two fails with EINVAL, as does one of RPMALLOC_MAX_ALIGNMENT or more, before
+//  the size is checked. The size rounded up to a multiple of the alignment, and at least the alignment, selects a class
+//  whose block size is a multiple of it: up to 1KiB every multiple of the granularity is a class, above that each
+//  power of two range has classes at multiples of a quarter of its lower bound, so a multiple of a larger alignment
+//  within the range is a class. Blocks are packed from a page start aligned to the page size, which is at least the
+//  block size, so the block is aligned without over-allocating and its page keeps the fast free path. A huge block
+//  starts HUGE_HEADER_SIZE past its span aligned mapping, aligned for any alignment up to that. Larger alignments of
+//  huge sizes, and sizes above HUGE_BLOCK_SIZE_LIMIT, which the rounding up could wrap around, go to
+//  heap_allocate_block_realigned
 static RPMALLOC_ALLOCATOR void*
 heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigned int zero) {
+	if (UNEXPECTED(alignment & (alignment - 1)))
+		return alignment_invalid();
 	if (alignment <= SMALL_GRANULARITY)
 		return heap_allocate_block(heap, size, zero ? size : 0);
-
-#if ENABLE_VALIDATE_ARGS
-	if (alignment & (alignment - 1)) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
-	if (alignment >= RPMALLOC_MAX_ALIGNMENT) {
-		errno = EINVAL;
-		return 0;
-	}
+	if (UNEXPECTED(alignment >= RPMALLOC_MAX_ALIGNMENT))
+		return alignment_invalid();
 
 	if ((size <= LARGE_BLOCK_SIZE_LIMIT) || ((alignment <= HUGE_HEADER_SIZE) && (size <= HUGE_BLOCK_SIZE_LIMIT))) {
 		size_t align_mask = alignment - 1;
@@ -6295,27 +6303,18 @@ heap_reallocate_block_aligned_in_place(heap_t* heap, void* block, size_t alignme
 	return 0;
 }
 
-//! Reallocate a block to at least size bytes aligned to alignment. A block that fits and is aligned is kept while the
-//  size is at least half its usable size. Sizes above the large block limit with an alignment up to HUGE_HEADER_SIZE
-//  take the unaligned reallocation and its in place huge block paths: every block it returns for such a size is a
-//  huge block start, HUGE_HEADER_SIZE past a span aligned mapping. RPMALLOC_GROW_OR_FAIL takes
-//  heap_reallocate_block_aligned_in_place
+//! Reallocate a block to at least size bytes aligned to alignment, which is checked as heap_allocate_block_aligned
+//  does, zero for no alignment. A block that fits and is aligned is kept while the size is at least half its usable
+//  size. Sizes above the large block limit with an alignment up to HUGE_HEADER_SIZE take the unaligned reallocation and
+//  its in place huge block paths: every block it returns for such a size is a huge block start, HUGE_HEADER_SIZE past
+//  a span aligned mapping. RPMALLOC_GROW_OR_FAIL takes heap_reallocate_block_aligned_in_place
 static void*
 heap_reallocate_block_aligned(heap_t* heap, void* block, size_t alignment, size_t size, size_t old_size,
                               unsigned int flags) {
+	if (UNEXPECTED((alignment & (alignment - 1)) || (alignment >= RPMALLOC_MAX_ALIGNMENT)))
+		return alignment_invalid();
 	if (alignment <= SMALL_GRANULARITY)
 		return heap_reallocate_block(heap, block, size, old_size, flags);
-
-#if ENABLE_VALIDATE_ARGS
-	if (alignment & (alignment - 1)) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
-	if (alignment >= RPMALLOC_MAX_ALIGNMENT) {
-		errno = EINVAL;
-		return 0;
-	}
 	if (flags & RPMALLOC_GROW_OR_FAIL)
 		return heap_reallocate_block_aligned_in_place(heap, block, alignment, size, old_size, flags);
 	size_t usable_size = (block ? block_usable_size(block) : 0);
@@ -6617,10 +6616,8 @@ rpaligned_zalloc(size_t alignment, size_t size) {
 extern inline RPMALLOC_ALLOCATOR void*
 rpaligned_calloc(size_t alignment, size_t num, size_t size) {
 	size_t total;
-	if (size_mul_overflow(num, size, &total)) {
-		errno = ENOMEM;
-		return 0;
-	}
+	if (size_mul_overflow(num, size, &total))
+		return aligned_calloc_overflow(alignment);
 	heap_t* heap = get_thread_heap();
 	return heap_allocate_block_aligned(heap, alignment, total, 1);
 }
@@ -8164,10 +8161,8 @@ rpmalloc_heap_calloc(rpmalloc_heap_t* heap, size_t num, size_t size) {
 extern inline RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_calloc(rpmalloc_heap_t* heap, size_t alignment, size_t num, size_t size) {
 	size_t total;
-	if (size_mul_overflow(num, size, &total)) {
-		errno = ENOMEM;
-		return 0;
-	}
+	if (size_mul_overflow(num, size, &total))
+		return aligned_calloc_overflow(alignment);
 	HEAP_USE_ENTER(heap);
 	void* block = heap_allocate_block_aligned(heap, alignment, total, 1);
 	HEAP_USE_LEAVE(heap);

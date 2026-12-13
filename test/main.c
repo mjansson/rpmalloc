@@ -846,6 +846,122 @@ test_good_size(void) {
 	return 0;
 }
 
+#if RPMALLOC_TEST_OVERRIDE && defined(__linux__)
+extern void*
+memalign(size_t alignment, size_t size);
+#endif
+
+//! Whether an aligned allocation failed for an invalid alignment, with null and EINVAL, freeing a block it returned
+static int
+test_alignment_rejected(void* block) {
+	int rejected = !block && (errno == EINVAL);
+	errno = 0;
+	if (block)
+		rpfree(block);
+	return rejected;
+}
+
+static int
+test_alignment_invalid(void) {
+	// An alignment that is not a power of two fails with null and EINVAL in every build, in every aligned allocation
+	// and reallocation function and the aligned_alloc and memalign of the override, before the size is checked, and a
+	// reallocation leaves the block as it was. They returned a block not aligned to it, aligned_alloc(48, 64) one 16 or
+	// 32 bytes past a multiple of 48, or asserted. An alignment of zero is no alignment, the natural 16 byte alignment,
+	// except for posix_memalign. Called through pointers the compiler cannot see through, as with -fno-math-errno it
+	// takes errno as unchanged
+	typedef void* (*aligned_alloc_fn)(size_t, size_t);
+#if RPMALLOC_TEST_OVERRIDE && defined(__linux__)
+	volatile aligned_alloc_fn functions[] = {rpaligned_alloc, rpaligned_zalloc, rpmemalign, aligned_alloc, memalign};
+#else
+	volatile aligned_alloc_fn functions[] = {rpaligned_alloc, rpaligned_zalloc, rpmemalign};
+#endif
+	void* (*volatile aligned_calloc)(size_t, size_t, size_t) = rpaligned_calloc;
+	void* (*volatile aligned_realloc)(void*, size_t, size_t, size_t, unsigned int) = rpaligned_realloc;
+	static const size_t invalid[] = {
+	    3, 12, 24, 48, 96, 3 * 4096, 3 * 65536, RPMALLOC_MAX_ALIGNMENT - 16, RPMALLOC_MAX_ALIGNMENT + 16};
+	volatile size_t sizes[5];
+	sizes[0] = 64;
+	sizes[1] = 640;
+	sizes[2] = 100000;
+	sizes[3] = 3 * 1024 * 1024;
+	sizes[4] = SIZE_MAX;
+	const size_t block_size = 1000;
+	rpmalloc_initialize(0);
+	unsigned char* block = rpmalloc(block_size);
+	if (!block)
+		return test_fail("Allocation failed");
+	for (size_t ofs = 0; ofs < block_size; ++ofs)
+		block[ofs] = (unsigned char)ofs;
+	errno = 0;
+	for (size_t ialign = 0; ialign < sizeof(invalid) / sizeof(invalid[0]); ++ialign) {
+		size_t alignment = invalid[ialign];
+		for (size_t isize = 0; isize < 5; ++isize) {
+			for (size_t ifunc = 0; ifunc < sizeof(functions) / sizeof(functions[0]); ++ifunc) {
+				if (!test_alignment_rejected(functions[ifunc](alignment, sizes[isize])))
+					return test_fail("Aligned allocation with an alignment not a power of two did not fail with EINVAL");
+			}
+			if (!test_alignment_rejected(aligned_calloc(alignment, 1, sizes[isize])) ||
+			    !test_alignment_rejected(aligned_realloc(0, alignment, sizes[isize], 0, 0)))
+				return test_fail("Aligned allocation with an alignment not a power of two did not fail with EINVAL");
+			for (unsigned int flags = 0; flags <= RPMALLOC_GROW_OR_FAIL; flags += RPMALLOC_GROW_OR_FAIL) {
+				if (aligned_realloc(block, alignment, sizes[isize], 0, flags) || (errno != EINVAL))
+					return test_fail("Aligned reallocation with an alignment not a power of two did not fail");
+				errno = 0;
+			}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+			rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+			if (!test_alignment_rejected(rpmalloc_heap_aligned_alloc(heap, alignment, sizes[isize])) ||
+			    !test_alignment_rejected(rpmalloc_heap_aligned_zalloc(heap, alignment, sizes[isize])) ||
+			    !test_alignment_rejected(rpmalloc_heap_aligned_calloc(heap, alignment, 1, sizes[isize])) ||
+			    !test_alignment_rejected(rpmalloc_heap_aligned_realloc(heap, 0, alignment, sizes[isize], 0)))
+				return test_fail("First class heap allocation with an alignment not a power of two did not fail");
+			rpmalloc_heap_release(heap);
+#endif
+		}
+	}
+	for (size_t ofs = 0; ofs < block_size; ++ofs) {
+		if (block[ofs] != (unsigned char)ofs)
+			return test_fail("Aligned reallocation with an alignment not a power of two changed the block");
+	}
+	// A calloc whose count times size overflows fails with the alignment error for an invalid alignment, and with
+	// ENOMEM for a valid one
+	static const size_t calloc_alignment[5] = {64, 3, 48, RPMALLOC_MAX_ALIGNMENT, SIZE_MAX};
+	volatile size_t calloc_count = 2;
+	volatile size_t calloc_size = (SIZE_MAX / 2) + 1;
+	for (size_t ialign = 0; ialign < 5; ++ialign) {
+		int expected = ialign ? EINVAL : ENOMEM;
+		if (aligned_calloc(calloc_alignment[ialign], calloc_count, calloc_size) || (errno != expected))
+			return test_fail("Aligned calloc overflowing its size did not fail with the alignment error first");
+		errno = 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		void* heap_block = rpmalloc_heap_aligned_calloc(heap, calloc_alignment[ialign], calloc_count, calloc_size);
+		int heap_error = errno;
+		rpmalloc_heap_release(heap);
+		if (heap_block || (heap_error != expected))
+			return test_fail("First class heap aligned calloc overflow did not fail with the alignment error first");
+		errno = 0;
+#endif
+	}
+	for (size_t ifunc = 0; ifunc < sizeof(functions) / sizeof(functions[0]); ++ifunc) {
+		void* natural = functions[ifunc](0, 100);
+		if (!natural || ((uintptr_t)natural & 15) || (rpmalloc_usable_size(natural) < 100))
+			return test_fail("Aligned allocation with an alignment of zero did not allocate a block");
+		rpfree(natural);
+	}
+	unsigned char* moved = aligned_realloc(block, 0, 4 * block_size, 0, 0);
+	if (!moved || ((uintptr_t)moved & 15) || (rpmalloc_usable_size(moved) < 4 * block_size))
+		return test_fail("Aligned reallocation with an alignment of zero did not reallocate the block");
+	for (size_t ofs = 0; ofs < block_size; ++ofs) {
+		if (moved[ofs] != (unsigned char)ofs)
+			return test_fail("Data not preserved by aligned reallocation with an alignment of zero");
+	}
+	rpfree(moved);
+	rpmalloc_finalize();
+	printf("Invalid alignment tests passed\n");
+	return 0;
+}
+
 static int
 test_posix_memalign(void) {
 	// posix_memalign takes the alignments POSIX accepts, powers of two multiple of sizeof(void*), in every build. It
@@ -10668,6 +10784,8 @@ test_run(int argc, char** argv) {
 	if (test_good_size())
 		return -1;
 	if (test_posix_memalign())
+		return -1;
+	if (test_alignment_invalid())
 		return -1;
 	if (test_superalign())
 		return -1;

@@ -71,9 +71,11 @@ extern "C" {
 #define RPMALLOC_CDECL
 #endif
 
-//! Alignment limit of the aligned allocation and reallocation functions, which fail and set errno to EINVAL for an
-//  alignment of this value or larger, also with a size above PTRDIFF_MAX, which fails with ENOMEM on its own: the
-//  alignment error wins. rpposix_memalign returns ENOMEM for such an alignment
+//! Alignment limit of the aligned allocation and reallocation functions. An alignment of zero is no alignment, the
+//  natural 16 byte alignment of every block. The functions fail and set errno to EINVAL for an alignment that is not a
+//  power of two, in every build, or is this value or larger, also with a size above PTRDIFF_MAX, which fails with
+//  ENOMEM on its own: the alignment error wins. rpposix_memalign returns EINVAL for an alignment that is not a power of
+//  two multiple of sizeof(void*), zero included, and ENOMEM for an alignment of this value or larger
 #define RPMALLOC_MAX_ALIGNMENT (256 * 1024)
 
 //! Define RPMALLOC_FIRST_CLASS_HEAPS to non-zero to enable heap based API (rpmalloc_heap_* functions).
