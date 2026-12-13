@@ -193,6 +193,10 @@ the pages of a released heap are no longer handed out one at a time across the r
 Threads whose pages were spread over many spans this way ran mixed size loads 6-16% slower than in
 b8455bb (#470)
 
+On systems with 64KiB pages, and with a huge page or custom page size equal to a page type size,
+the free pages of that page type are decommitted as the free pages of the larger page types are.
+Their first memory page held the page header, so they were never decommitted in 2.0.1.
+
 
 2.0.1
 

@@ -1145,7 +1145,7 @@ static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
 
 //! Free page count of each page type at which taking a new page of another type decommits free pages of the type,
 //  and which times PAGE_DECOMMIT_LIMIT_FACTOR bounds the free committed pages within a decommit window. All ones for
-//  a page type that cannot be decommitted, set at initialization
+//  a page type that cannot be decommitted, smaller than the page size or with decommit disabled, set at initialization
 static uint32_t global_page_free_overflow[5] = {16, 8, 4, 2, 0};
 
 //! Number of free committed pages of each page type a heap keeps for reuse past a decommit window, all ones for a
@@ -2204,7 +2204,8 @@ page_get_local_free_block(page_t* page) {
 	return block;
 }
 
-//! Only pages of reserve-only spans can be decommitted. The page structure is in the span metadata, so all of the
+//! Only pages of spans committing on demand can be decommitted, the spans mapped with decommit enabled through a
+//  memory interface with commit and decommit functions. The page structure is in the span metadata, so all of the
 //  page memory is decommitted and the page must be a whole number of commit units (the page size at span map time)
 static inline int
 page_can_decommit(page_t* page) {
@@ -6462,7 +6463,7 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 	                                       LARGE_PAGE_SIZE};
 	for (unsigned int itype = 0; itype < 4; ++itype) {
 		int page_can_decommit =
-		    !global_config.disable_decommit && ((size_t)builtin_page_size[itype] > global_config.page_size);
+		    !global_config.disable_decommit && ((size_t)builtin_page_size[itype] >= global_config.page_size);
 		global_page_free_overflow[itype] = page_can_decommit ? page_free_overflow_default[itype] : 0xFFFFFFFFU;
 		global_page_free_retain[itype] = page_can_decommit ? page_free_retain_default[itype] : 0xFFFFFFFFU;
 	}

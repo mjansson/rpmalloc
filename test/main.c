@@ -4071,7 +4071,7 @@ test_page_decommit(void) {
 	rpmalloc_global_statistics_t after;
 	rpmalloc_global_statistics(&after);
 	const rpmalloc_config_t* config = rpmalloc_config();
-	int can_decommit = !config->disable_decommit && (config->page_size < (64 * 1024));
+	int can_decommit = !config->disable_decommit && (config->page_size <= (64 * 1024));
 	if (can_decommit && before.mapped && (after.decommitted <= before.decommitted))
 		return test_fail("Free pages not decommitted after thread collect");
 
@@ -4378,6 +4378,60 @@ test_decommit_policy(void) {
 	rpmalloc_initialize_config(0, &config);
 	rpmalloc_finalize();
 	printf("Decommit policy tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_page_size_decommit(void) {
+#if !defined(_WIN32) && !RPMALLOC_TEST_OVERRIDE
+	// A page type the size of the page size is decommitted as the larger page types are, its page structure is in the
+	// span metadata. With a 64KiB page size, as on 64KiB page kernels, a collect decommits the free small pages, and
+	// with the immediate policy a burst reusing them decommits them again as they are freed, leaving none for a
+	// collect. Skipped when the page size is not in use
+	rpmalloc_interface_t iface = {0};
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	config.page_size = 65536;
+	rpmalloc_initialize_config(&iface, &config);
+	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size != 65536)) {
+		rpmalloc_finalize();
+		printf("Page size decommit test skipped\n");
+		return 0;
+	}
+	// 32 MiB of 1000 byte blocks in 64KiB pages, kept committed until the collect
+	const size_t block_count = 32768;
+	const size_t decommit_min = 16 * 1024 * 1024;
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_OFF);
+	if (test_decommit_burst(0, block_count))
+		return -1;
+	rpmalloc_global_statistics(&before);
+	rpmalloc_thread_collect();
+	rpmalloc_global_statistics(&after);
+	if (before.mapped && ((after.decommitted - before.decommitted) < decommit_min))
+		return test_fail("Free pages the size of the page size not decommitted by a collect");
+
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_IMMEDIATE);
+	rpmalloc_global_statistics(&before);
+	if (test_decommit_burst(0, block_count))
+		return -1;
+	rpmalloc_global_statistics(&after);
+	if (before.mapped && ((after.decommitted - before.decommitted) < decommit_min))
+		return test_fail("Free pages the size of the page size not decommitted by the immediate policy");
+	rpmalloc_global_statistics(&before);
+	rpmalloc_thread_collect();
+	rpmalloc_global_statistics(&after);
+	if (before.mapped && (after.decommitted != before.decommitted))
+		return test_fail("Free pages the size of the page size left committed by the immediate policy");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Page size decommit tests passed\n");
 #endif
 	return 0;
 }
@@ -5268,7 +5322,7 @@ test_collect_crossthread(void) {
 	rpmalloc_global_statistics_t after;
 	rpmalloc_global_statistics(&after);
 	const rpmalloc_config_t* config = rpmalloc_config();
-	int can_decommit = !config->disable_decommit && (config->page_size < (64 * 1024));
+	int can_decommit = !config->disable_decommit && (config->page_size <= (64 * 1024));
 	if (can_decommit && before.mapped && (after.decommitted <= before.decommitted))
 		return test_fail("Pages emptied by another thread not decommitted after thread collect");
 
@@ -5991,7 +6045,7 @@ test_thread_idle_reap(void) {
 	// heap is reaped releases it, and a first class heap is never left idle
 	rpmalloc_initialize(0);
 	const rpmalloc_config_t* config = rpmalloc_config();
-	int can_decommit = !config->disable_decommit && (config->page_size < (64 * 1024));
+	int can_decommit = !config->disable_decommit && (config->page_size <= (64 * 1024));
 	rpmalloc_global_statistics_t before;
 	rpmalloc_global_statistics_t after;
 
@@ -7709,7 +7763,7 @@ test_page_decommit_other_type(void) {
 	// threshold, which cannot be reused for the new pages, instead of holding the memory of both
 	rpmalloc_initialize(0);
 	const rpmalloc_config_t* config = rpmalloc_config();
-	int can_decommit = !config->disable_decommit && (config->page_size < (64 * 1024));
+	int can_decommit = !config->disable_decommit && (config->page_size <= (64 * 1024));
 	enum { BLOCKS = 40 * 16, LARGE_BLOCKS = 100 };
 	const size_t size = 4000;  // 4KiB size class, 16 blocks per 64KiB small page, 40 pages
 	const size_t large_size = 200 * 1024;  // 4MiB medium-large pages, 5 pages
@@ -7871,6 +7925,8 @@ test_run(int argc, char** argv) {
 	if (test_trim())
 		return -1;
 	if (test_decommit_policy())
+		return -1;
+	if (test_page_size_decommit())
 		return -1;
 	if (test_heap_block_share())
 		return -1;
