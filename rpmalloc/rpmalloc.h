@@ -183,9 +183,8 @@ typedef struct rpmalloc_interface_t {
 	//  it can be called by multiple threads simultaneously.
 	void* (*memory_map)(size_t size, size_t alignment, size_t* offset, size_t* mapped_size);
 	//! Commit a range of memory pages. Return non-zero if the operation failed and the address range could not be
-	//  committed. Must be set in the global memory interface unless decommit is disabled, as the library commits the
-	//  memory of its heap structures with it. Unless both memory_commit and memory_decommit are set, spans and huge
-	//  blocks are used as mapped and never decommitted.
+	//  committed. Unless both memory_commit and memory_decommit are set, memory is used as mapped and never
+	//  decommitted.
 	int (*memory_commit)(void* address, size_t size);
 	//! Decommit a range of memory pages. Return non-zero if the operation failed and the address range could not be
 	//  decommitted. The pages may keep their content, zeroed allocations take recommitted pages as zero only with the

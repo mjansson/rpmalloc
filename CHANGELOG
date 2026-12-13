@@ -219,6 +219,12 @@ rpmalloc_heap_acquire returns null if the initialization fails. The main thread,
 released at thread exit, is the thread of the first initialization of the process, also after a
 finalize, so another thread initializing the allocator again releases its heap at exit.
 
+A global memory interface may leave out memory_commit and memory_decommit with decommit enabled,
+its memory is then used as mapped and never decommitted, as for a first class heap interface. The
+blocks of heap structures and heap configuration entries are committed only if the interface has
+both functions, as spans and huge blocks are. rpmalloc_initialize_config called a null commit
+function for an interface with only memory_map and memory_unmap.
+
 
 2.0.1
 

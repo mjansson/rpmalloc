@@ -1994,7 +1994,8 @@ span_memory_interface(const span_t* span) {
 	return span->configured ? span->memory_interface : global_memory_interface;
 }
 
-//! Check if the memory interface commits and decommits, without which a span is used as mapped
+//! Check if the memory interface commits and decommits, without which a span, a huge block or a block of heap
+//  structures is used as mapped
 static inline int
 memory_interface_commit_on_demand(const rpmalloc_interface_t* memory_interface) {
 	return os_commit_on_demand() && memory_interface->memory_commit && memory_interface->memory_decommit;
@@ -3652,7 +3653,8 @@ heap_config_entry_allocate(void) {
 	size_t mapped_size = 0;
 	heap_config_block_t* block = memory_interface_map(block_size, 0, &offset, &mapped_size);
 #if ENABLE_DECOMMIT
-	if (block && os_commit_on_demand() && (global_memory_interface->memory_commit(block, block_size) != 0)) {
+	if (block && memory_interface_commit_on_demand(global_memory_interface) &&
+	    (global_memory_interface->memory_commit(block, block_size) != 0)) {
 		global_memory_interface->memory_unmap(block, offset, mapped_size);
 		block = 0;
 	}
@@ -3790,7 +3792,8 @@ heap_allocate_new(int first_class) {
 	size_t mapped_size = 0;
 	block_t* block = memory_interface_map(block_size, 0, &offset, &mapped_size);
 #if ENABLE_DECOMMIT
-	if (block && os_commit_on_demand() && (global_memory_interface->memory_commit(block, block_size) != 0)) {
+	if (block && memory_interface_commit_on_demand(global_memory_interface) &&
+	    (global_memory_interface->memory_commit(block, block_size) != 0)) {
 		global_memory_interface->memory_unmap(block, offset, mapped_size);
 		block = 0;
 	}

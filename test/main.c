@@ -5170,6 +5170,93 @@ test_custom_decommit_zero(void) {
 	return 0;
 }
 
+static int
+test_map_only_interface(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A global memory interface with only map and unmap functions has its memory used as mapped with decommit
+	// enabled, the blocks of heap structures too, which were committed with the missing commit function. First the
+	// heaps are kept from an initialization with the default interface, so only a block of heap configuration entries
+	// is mapped and committed, then every heap structure is mapped through the interface
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	config.unmap_on_finalize = 0;
+	rpmalloc_initialize_config(0, &config);
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_release(rpmalloc_heap_acquire());
+#endif
+	rpmalloc_finalize();
+
+	rpmalloc_interface_t iface = {0};
+#if defined(_WIN32)
+	iface.memory_map = test_commit_fail_map;
+	iface.memory_unmap = test_commit_fail_unmap;
+	size_t* map_count = &test_commit_fail_maps;
+#else
+	iface.memory_map = test_keep_map;
+	iface.memory_unmap = test_keep_unmap;
+	size_t* map_count = &test_keep_maps;
+#endif
+	config.unmap_on_finalize = 1;
+	*map_count = 0;
+	if (rpmalloc_initialize_config(&iface, &config) != 0)
+		return test_fail("Initialize with a map and unmap only interface failed");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_config_t heap_config = {0, "rpmalloc-map-only-test"};
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	void* heap_block = heap ? rpmalloc_heap_alloc(heap, 1000) : 0;
+	if (!heap_block)
+		return test_fail("Allocation from a configured heap failed with a map and unmap only interface");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+#endif
+	rpmalloc_finalize();
+
+	if (rpmalloc_initialize_config(&iface, &config) != 0)
+		return test_fail("Initialize with a map and unmap only interface failed");
+	static const size_t size[] = {16, 1000, 20000, 200000, 1024 * 1024, 3 * 1024 * 1024, 64 * 1024 * 1024};
+	enum { SIZES = sizeof(size) / sizeof(size[0]) };
+	void* block[SIZES];
+	for (int iloop = 0; iloop < 2; ++iloop) {
+		for (int isize = 0; isize < SIZES; ++isize) {
+			block[isize] = iloop ? rpcalloc(1, size[isize]) : rpmalloc(size[isize]);
+			if (!block[isize])
+				return test_fail("Allocation failed with a map and unmap only interface");
+			const unsigned char* bytes = block[isize];
+			for (size_t ibyte = 0; iloop && (ibyte < size[isize]); ibyte += 1021) {
+				if (bytes[ibyte])
+					return test_fail("Zeroed allocation not zeroed with a map and unmap only interface");
+			}
+			memset(block[isize], 0x5a, size[isize]);
+		}
+		for (int isize = 0; isize < SIZES; ++isize)
+			rpfree(block[isize]);
+		rpmalloc_thread_collect_unused();
+	}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	for (int iheap = 0; iheap < 2; ++iheap) {
+		heap = iheap ? rpmalloc_heap_acquire_ex(&heap_config) : rpmalloc_heap_acquire();
+		heap_block = heap ? rpmalloc_heap_alloc(heap, 200000) : 0;
+		if (!heap_block)
+			return test_fail("Allocation from a first class heap failed with a map and unmap only interface");
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+	}
+#endif
+	rpmalloc_thread_trim();
+	int used = (*map_count != 0);
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	if (!used)
+		return test_fail("Map and unmap only interface not used");
+	printf("Map and unmap only interface tests passed\n");
+#endif
+	return 0;
+}
+
 //! Check the huge allocation statistics are back at the given value once the test has freed its huge blocks, so
 //  reuse, growth and shrinking in place account the same committed bytes as the free
 //! Largest usable size of a huge block beyond its request: the page size, or with transparent huge pages in use a
@@ -8246,6 +8333,8 @@ test_run(int argc, char** argv) {
 	if (test_page_decommit())
 		return -1;
 	if (test_custom_decommit_zero())
+		return -1;
+	if (test_map_only_interface())
 		return -1;
 	if (test_heap_map_fail())
 		return -1;
