@@ -20,6 +20,9 @@
 extern "C" {
 #include "test.h"
 #include "thread.h"
+
+extern size_t
+test_system_page_size(void);
 }
 
 #include <stdio.h>
@@ -71,7 +74,7 @@ test_malloc_thread(void);
 
 int
 test_malloc(int print_log) {
-	const rpmalloc_config_t* config = rpmalloc_config();
+	const size_t page_size = test_system_page_size();
 
 	void* p = malloc(371);
 	if (!p)
@@ -102,18 +105,18 @@ test_malloc(int print_log) {
 	delete[] static_cast<int*>(p);
 
 	p = valloc(873);
-	if (reinterpret_cast<uintptr_t>(p) & (config->page_size - 1)) {
+	if (!p || (reinterpret_cast<uintptr_t>(p) & (page_size - 1))) {
 		fprintf(stderr, "FAIL: valloc did not align address to page size (%p)\n", p);
 		return -1;
 	}
 	free(p);
 
 	p = pvalloc(275);
-	if (reinterpret_cast<uintptr_t>(p) & (config->page_size - 1)) {
+	if (!p || (reinterpret_cast<uintptr_t>(p) & (page_size - 1))) {
 		fprintf(stderr, "FAIL: pvalloc did not align address to page size (%p)\n", p);
 		return -1;
 	}
-	if (reinterpret_cast<uintptr_t>(p) < config->page_size) {
+	if (rpmalloc_usable_size(p) < page_size) {
 		fprintf(stderr, "FAIL: pvalloc did not align size to page size (%" PRIu64 ")\n",
 		        static_cast<uint64_t>(rpmalloc_usable_size(p)));
 		return -1;

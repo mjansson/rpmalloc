@@ -307,6 +307,11 @@ crashed. With ENABLE_VALIDATE_ARGS, realloc and rpmalloc_heap_realloc returned t
 EINVAL instead of null, and the aligned functions did not check sizes with an alignment of 16 or
 less. ENABLE_VALIDATE_ARGS now only checks that alignments above 16 bytes are powers of two.
 
+valloc and pvalloc of the standard library override align to the system page size, as with glibc.
+With huge pages they aligned to the huge page size and always failed, aligned allocation refusing
+alignments of 256KiB and more, and as the first allocation of a process pvalloc divided by a zero
+page size and valloc returned a block above 2MiB that was not page aligned.
+
 
 2.0.1
 

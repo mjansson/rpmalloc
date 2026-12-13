@@ -1338,6 +1338,11 @@ static size_t os_huge_page_shift;
 static size_t os_map_granularity;
 //! OS memory page size, the huge page size with huge pages enabled
 static size_t os_page_size;
+#if ENABLE_OVERRIDE
+//! OS memory page size also with huge pages enabled, the alignment of valloc and pvalloc. Set before huge pages raise
+//  os_page_size, so also by an initialization failing for huge pages, and never cleared
+static size_t os_system_page_size;
+#endif
 //! Set if huge block mappings reserve the address range up to the next multiple of the span size, which the span
 //  alignment leaves unusable for other spans and huge blocks, and commit only the block. A cached mapping can then
 //  serve a request up to its range and a block grows in place up to it. Off under strict overcommit accounting or an
@@ -6843,6 +6848,9 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 	os_page_size = system_info.dwPageSize;
 #else
 	os_page_size = os_map_granularity;
+#endif
+#if ENABLE_OVERRIDE
+	os_system_page_size = os_page_size;
 #endif
 	os_huge_pages = 0;
 	os_thp = 0;

@@ -79,8 +79,18 @@ static void rpfree_aligned_nothrow(void* p, size_t align, rp_nothrow_t t) { (voi
 
 #endif
 
+// The alignment of valloc and pvalloc, the system page as with glibc, initializing the allocator first as valloc or
+// pvalloc can be the first allocation of the process. With huge pages os_page_size is the huge page size, an alignment
+// the aligned allocation refuses
+static size_t
+rpvalloc_page_size(void) {
+	if (UNEXPECTED(atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE))
+		rpmalloc_initialize(0);
+	return os_system_page_size;
+}
+
 extern inline void* RPMALLOC_CDECL rpvalloc(size_t size) {
-	return rpaligned_alloc(os_page_size, size);
+	return rpaligned_alloc(rpvalloc_page_size(), size);
 }
 
 // A size above HUGE_BLOCK_SIZE_LIMIT fails before the rounding up to the page size, which would wrap around
@@ -90,9 +100,9 @@ rppvalloc(size_t size) {
 		errno = ENOMEM;
 		return 0;
 	}
-	const size_t page_size = os_page_size;
+	const size_t page_size = rpvalloc_page_size();
 	const size_t aligned_size = ((size + page_size - 1) / page_size) * page_size;
-	return rpaligned_alloc(os_page_size, aligned_size);
+	return rpaligned_alloc(page_size, aligned_size);
 }
 
 extern inline void* RPMALLOC_CDECL

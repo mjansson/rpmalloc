@@ -433,6 +433,21 @@ rpvalloc(size_t size);
 
 extern void*
 rppvalloc(size_t size);
+
+extern size_t
+test_system_page_size(void);
+
+//! System page size, the alignment of valloc and pvalloc, also used by the override tests in main-override.cc
+size_t
+test_system_page_size(void) {
+#if defined(_WIN32)
+	SYSTEM_INFO system_info;
+	GetSystemInfo(&system_info);
+	return (size_t)system_info.dwPageSize;
+#else
+	return (size_t)sysconf(_SC_PAGESIZE);
+#endif
+}
 #endif
 
 //! Allocate and free blocks of the given size with the requested bytes set, so the next allocation of the
@@ -3912,6 +3927,18 @@ test_huge_pages_alloc(void) {
 		}
 		rpfree(ptr);
 	}
+#if RPMALLOC_TEST_OVERRIDE
+	// valloc and pvalloc align to the system page, also where huge pages raise the page size to an alignment the
+	// aligned allocation refuses
+	size_t page_size = test_system_page_size();
+	void* page_block = rpvalloc(1000);
+	void* page_rounded = rppvalloc(1000);
+	if (!page_block || !page_rounded || ((uintptr_t)page_block & (page_size - 1)) ||
+	    ((uintptr_t)page_rounded & (page_size - 1)) || (rpmalloc_usable_size(page_rounded) < page_size))
+		return test_fail("valloc or pvalloc did not return a block aligned to the system page");
+	rpfree(page_block);
+	rpfree(page_rounded);
+#endif
 	return 0;
 }
 
