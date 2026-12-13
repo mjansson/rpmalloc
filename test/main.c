@@ -2939,6 +2939,208 @@ test_initialize_already(void) {
 	return 0;
 }
 
+#if !RPMALLOC_TEST_OVERRIDE
+static int
+test_thread_initialize_first(void) {
+	// Runs first, before anything initializes the allocator. A thread initialize as the first call initializes the
+	// allocator and gives the thread one heap, where the initialization took a thread heap that the call replaced
+	rpmalloc_thread_initialize();
+	int initialized = (rpmalloc_initialize_config(0, 0) == RPMALLOC_ALREADY_INITIALIZED);
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	rpmalloc_finalize();
+	if (!initialized)
+		return test_fail("Thread initialize as the first call did not initialize the allocator");
+	if (stats.heap_count > 1)
+		return test_fail("Thread initialize as the first call took two heaps");
+	printf("Thread initialize first tests passed\n");
+	return 0;
+}
+
+static void
+initialize_thread(void* argp) {
+	(void)sizeof(argp);
+	rpmalloc_thread_initialize();
+	void* block = rpmalloc(16);
+	rpfree(block);
+}
+
+static atomic_int initialize_race_ready;
+static atomic_int initialize_race_returned;
+static int initialize_race_heap_acquire;
+static int initialize_race_heap_failed;
+
+//! Wait until the initialization on the main thread has copied the configuration naming the argument as page name,
+//  then initialize the thread, or acquire, use and release a first class heap if initialize_race_heap_acquire is set,
+//  while the initialization runs. The page size is set from the start, as the previous initialization of the trial
+//  copied it back into the configuration and the finalize kept it. Reads the configuration while it is written, only
+//  to time the call, a data race a thread sanitizer reports
+static void
+initialize_race_thread(void* argp) {
+	const rpmalloc_config_t* config = rpmalloc_config();
+	atomic_store(&initialize_race_ready, 1);
+	while (!atomic_load(&initialize_race_returned) &&
+	       (*(const char* const volatile*)&config->page_name != (const char*)argp))
+		;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (initialize_race_heap_acquire) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		void* block = heap ? rpmalloc_heap_alloc(heap, 16) : 0;
+		initialize_race_heap_failed = !block;
+		if (block)
+			rpmalloc_heap_free(heap, block);
+		rpmalloc_heap_release(heap);
+		return;
+	}
+#endif
+	initialize_thread(0);
+}
+#endif
+
+static int
+test_initialize_after_finalize(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A heap acquire and a thread initialize after a finalize initialize the allocator again. They took a heap and
+	// left the allocator uninitialized, the next finalize doing nothing. The thread initializing the allocator again
+	// releases its heap at exit, it was taken as the main thread. The thread of the first initialization of the
+	// process, here the main thread, keeps its heap at exit
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire after finalize failed");
+	if (rpmalloc_initialize_config(0, 0) != RPMALLOC_ALREADY_INITIALIZED)
+		return test_fail("Heap acquire after finalize did not initialize the allocator");
+	void* block = rpmalloc_heap_alloc(heap, 1000);
+	if (!block)
+		return test_fail("Allocation failed");
+	rpmalloc_heap_free(heap, block);
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+#endif
+	thread_arg targ;
+	targ.fn = initialize_thread;
+	targ.arg = 0;
+	thread_join(thread_run(&targ));
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	if (rpmalloc_initialize_config(0, 0) != RPMALLOC_ALREADY_INITIALIZED)
+		return test_fail("Thread initialize after finalize did not initialize the allocator");
+	if (stats.heap_count)
+		return test_fail("Heap of a thread initializing the allocator after finalize not released at thread exit");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Initialize after finalize tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_initialize_after_failure(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A thread initialize and a heap acquire after an initialization failed for huge pages initialize the allocator,
+	// on normal pages as the failure cleared enable_huge_pages. Skipped where huge pages are available
+	for (int iroute = 0; iroute < (RPMALLOC_FIRST_CLASS_HEAPS ? 2 : 1); ++iroute) {
+		rpmalloc_config_t config = {0};
+		config.enable_huge_pages = 1;
+		config.unmap_on_finalize = 1;
+		int result = rpmalloc_initialize_config(0, &config);
+		if (result == 0) {
+			rpmalloc_finalize();
+			memset(&config, 0, sizeof(config));
+			rpmalloc_initialize_config(0, &config);
+			rpmalloc_finalize();
+			printf("Initialize after failure test skipped (huge pages available)\n");
+			return 0;
+		}
+		if (result != -1)
+			return test_fail("Allocator already initialized at the start of the initialize after failure test");
+		if (iroute == 0) {
+			rpmalloc_thread_initialize();
+			if (!rpmalloc_is_thread_initialized())
+				return test_fail("Thread initialize after a failed initialization did not initialize the thread");
+		}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		if (iroute == 1) {
+			rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+			if (!heap)
+				return test_fail("Heap acquire after a failed initialization failed");
+			rpmalloc_heap_release(heap);
+		}
+#endif
+		if (rpmalloc_initialize_config(0, 0) != RPMALLOC_ALREADY_INITIALIZED)
+			return test_fail("Allocator not initialized after a failed initialization");
+		if (rpmalloc_config()->enable_huge_pages)
+			return test_fail("Huge pages enabled after a failed initialization");
+		rpmalloc_finalize();
+	}
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Initialize after failure tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_initialize_race(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A thread initialize while another thread initializes the allocator waits for the initialization, a thread
+	// heap taken before it registered the thread exit destructor was never released. With first class heaps every
+	// other trial races a heap acquire, which waits for the initialization too, where it took a heap while the
+	// initialization ran. The heap acquire trials pass without the wait as well, the acquire racing the initialization
+	// shows only under a thread sanitizer. Needs a second hardware thread
+	if (hardware_threads < 2) {
+		printf("Initialize race test skipped (one hardware thread)\n");
+		return 0;
+	}
+	static const char race_page_name[] = "rpmalloc-initialize-race";
+	static const unsigned int variant_count = RPMALLOC_FIRST_CLASS_HEAPS ? 2 : 1;
+	rpmalloc_config_t config;
+	for (unsigned int itrial = 0; itrial < 16 * variant_count; ++itrial) {
+		memset(&config, 0, sizeof(config));
+		config.unmap_on_finalize = 1;
+		rpmalloc_initialize_config(0, &config);
+		rpmalloc_finalize();
+		atomic_store(&initialize_race_ready, 0);
+		atomic_store(&initialize_race_returned, 0);
+		initialize_race_heap_acquire = (int)(itrial % variant_count);
+		initialize_race_heap_failed = 0;
+		thread_arg targ;
+		targ.fn = initialize_race_thread;
+		targ.arg = (void*)(uintptr_t)race_page_name;
+		uintptr_t thread = thread_run(&targ);
+		if (!thread)
+			return test_fail("Unable to create thread");
+		while (!atomic_load(&initialize_race_ready))
+			thread_yield();
+		config.page_name = race_page_name;
+		int result = rpmalloc_initialize_config(0, &config);
+		atomic_store(&initialize_race_returned, 1);
+		thread_join(thread);
+		rpmalloc_global_statistics_t stats;
+		rpmalloc_global_statistics(&stats);
+		rpmalloc_finalize();
+		if (result != 0)
+			return test_fail("Initialization raced by a thread initialize or a heap acquire not done");
+		if (initialize_race_heap_failed)
+			return test_fail("Heap acquired during the initialization failed to allocate");
+		if (stats.heap_count > 1)
+			return test_fail("Heap a thread took during the initialization not released");
+	}
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Initialize race tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_huge_pages(void) {
 	rpmalloc_config_t config = {0};
@@ -7912,6 +8114,10 @@ test_run(int argc, char** argv) {
 				test_loop_scale = (unsigned int)value;
 		}
 	}
+#if !RPMALLOC_TEST_OVERRIDE
+	if (test_thread_initialize_first())
+		return -1;
+#endif
 	// Runs first, while the heap has no free pages of the medium-large page type left by other tests
 	if (test_page_decommit_other_type())
 		return -1;
@@ -7988,6 +8194,12 @@ test_run(int argc, char** argv) {
 	if (test_large_pages())
 		return -1;
 	if (test_initialize_already())
+		return -1;
+	if (test_initialize_after_finalize())
+		return -1;
+	if (test_initialize_after_failure())
+		return -1;
+	if (test_initialize_race())
 		return -1;
 	if (test_huge_pages())
 		return -1;

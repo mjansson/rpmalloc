@@ -1101,7 +1101,8 @@ static atomic_int global_rpmalloc_init_state;
 static rpmalloc_interface_t* global_memory_interface;
 static rpmalloc_interface_t global_memory_interface_default;
 static rpmalloc_config_t global_config = {.enable_thp = ENABLE_THP};
-//! Thread that initialized the allocator, taken as the main thread by the thread destructor
+//! Thread of the first initialization of the process, taken as the main thread by the thread destructor. Kept across a
+//  finalize, so another thread initializing the allocator again releases its heap at exit
 static uintptr_t global_main_thread_id;
 //! Set when the module is unloaded or the process exits, the thread destructor is not registered again
 static int global_module_detached;
@@ -3721,12 +3722,9 @@ heap_initialize(void* block) {
 //  again for a size class. A new mapping is carved into as many heaps as fit, the extras joining the pristine heaps,
 //  rather than mapping (and with huge pages committing) a page per heap. Only the first heap records the mapping,
 //  and unmaps it at finalize. Creation is serialized through global_heap_creating, so a burst of thread starts maps
-//  one block while the other requests wait for its heaps
+//  one block while the other requests wait for its heaps. The callers have initialized the allocator
 static heap_t*
 heap_allocate_new(int first_class) {
-	if (!global_config.page_size)
-		rpmalloc_initialize(0);
-
 	heap_lock_acquire();
 	uint32_t spin = 0;
 	while (1) {
@@ -6492,7 +6490,8 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 		pthread_key_created = (pthread_key_create(&pthread_key, rpmalloc_thread_destructor) == 0);
 #endif
 
-	global_main_thread_id = get_thread_id();
+	if (!global_main_thread_id)
+		global_main_thread_id = get_thread_id();
 	global_heap_orphan.owner_thread = ORPHAN_HEAP_OWNER;
 
 	atomic_store_explicit(&global_rpmalloc_init_state, RPMALLOC_INIT_DONE, memory_order_release);
@@ -6688,14 +6687,19 @@ rpmalloc_finalize(void) {
 #endif
 
 	global_heap_creating = 0;
-	global_main_thread_id = 0;
 	atomic_store_explicit(&global_rpmalloc_init_state, RPMALLOC_INIT_UNINIT, memory_order_release);
 }
 
+//! Unless the allocator is initialized, as while another thread initializes it, after a finalize or after a failed
+//  initialization, the thread initializes it or waits for its initialization, which ends by taking the thread heap
+//  here. A heap taken before the thread exit destructor is registered would never be released, and the acquire load
+//  pairing with the release store of the done state makes the global setup visible to the thread
 extern void
 rpmalloc_thread_initialize(void) {
 	if (get_thread_heap() == global_heap_default) {
-		if (global_thread.idle_heap)
+		if (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE)
+			rpmalloc_initialize(0);
+		else if (global_thread.idle_heap)
 			heap_idle_attach(global_thread.idle_heap);
 		else
 			get_thread_heap_allocate();
@@ -7256,9 +7260,13 @@ rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats) {
 
 //! The heap must hold no block, or rpmalloc_heap_free_all would free blocks allocated before the acquire, so
 //  heap_allocate(1) never returns a released heap with live blocks. A zero owner thread makes the caller of the heap
-//  functions its owner. Returns null if the heap block cannot be mapped
+//  functions its owner. Unless the allocator is initialized the caller initializes it or waits for it, as in
+//  rpmalloc_thread_initialize. Returns null if the initialization fails or the heap block cannot be mapped
 rpmalloc_heap_t*
 rpmalloc_heap_acquire(void) {
+	if ((atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE) &&
+	    (rpmalloc_initialize(0) != 0))
+		return 0;
 	heap_t* heap = heap_allocate(1);
 	if (UNEXPECTED(heap == 0))
 		return 0;

@@ -312,12 +312,16 @@ rpmalloc_config(void);
 RPMALLOC_EXPORT void
 rpmalloc_finalize(void);
 
-//! Initialize allocator for calling thread
+//! Initialize allocator for calling thread. Initializes the allocator first if it is not initialized, also after
+//  rpmalloc_finalize, as an allocation does, or waits for another thread initializing it
 RPMALLOC_EXPORT void
 rpmalloc_thread_initialize(void);
 
 //! Finalize allocator for calling thread, releasing its heap for reuse by other threads. Done automatically at
-//  thread exit, except for the thread that initialized the allocator
+//  thread exit, except for the thread that made the first initialization of the process and a later thread given its
+//  thread pointer, which are taken as the main thread and keep their heap at exit even if they are not the main
+//  thread of the process, also after rpmalloc_finalize. Another thread initializing the allocator again after
+//  rpmalloc_finalize releases its heap at exit
 RPMALLOC_EXPORT void
 rpmalloc_thread_finalize(void);
 
@@ -464,9 +468,11 @@ rpmalloc_linker_reference(void);
 typedef struct heap_t rpmalloc_heap_t;
 
 //! Acquire a new heap. Will reuse a released first class heap holding no live block or a heap not used yet, or else
-//  map memory for new heaps. Returns null if the memory for a new heap cannot be mapped. Heap API is implemented with
-//  the strict assumption that only one single thread will call heap functions for a given heap at any given time,
-//  frees of its blocks with rpfree included, no functions are thread safe.
+//  map memory for new heaps. Initializes the allocator first if it is not initialized, as rpmalloc_thread_initialize
+//  does. Returns null if the memory for a new heap cannot be mapped, or if that initialization fails (huge pages
+//  requested but not available, see rpmalloc_initialize_config). Heap API is implemented with the strict assumption
+//  that only one single thread will call heap functions for a given heap at any given time, frees of its blocks with
+//  rpfree included, no functions are thread safe.
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire(void);
 

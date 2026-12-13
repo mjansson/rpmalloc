@@ -209,6 +209,16 @@ it is not set, as 1.4.2 to 1.4.5 did with the callback of the configuration. Sin
 the field was ignored. The callback must not call into rpmalloc, and execution continues past the
 failed check if it returns.
 
+rpmalloc_thread_initialize and rpmalloc_heap_acquire initialize the allocator unless its
+initialization is done, instead of testing the page size, which an initialization sets partway
+through and a finalize or a failed initialization leaves set. A thread initializing while another
+thread initialized the allocator took a heap that was never released at thread exit, after a
+finalize or a failed huge page initialization the allocator was left uninitialized and the next
+finalize did nothing, and rpmalloc_thread_initialize as the first call took two heaps.
+rpmalloc_heap_acquire returns null if the initialization fails. The main thread, whose heap is not
+released at thread exit, is the thread of the first initialization of the process, also after a
+finalize, so another thread initializing the allocator again releases its heap at exit.
+
 
 2.0.1
 
