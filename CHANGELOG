@@ -354,6 +354,9 @@ With transparent huge pages it rounds a huge size up as the mapping does, to the
 where that adds at most an eighth, so it returns the usable size of the block, where it returned a
 size rounded to the page size below it.
 
+posix_memalign sets errno to the error it returns. For an alignment of RPMALLOC_MAX_ALIGNMENT or
+more it returned ENOMEM and left errno set to EINVAL by the aligned allocation.
+
 
 2.0.1
 

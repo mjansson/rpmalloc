@@ -481,10 +481,10 @@ rpaligned_calloc(size_t alignment, size_t num, size_t size) RPMALLOC_ATTRIB_MALL
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmemalign(size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
-//! Allocate a memory block of at least the given size and alignment, stored in memptr. Returns 0 on success,
-//  EINVAL with memptr unchanged if memptr is null or the alignment is not a power of two multiple of sizeof(void*),
-//  as POSIX requires, and ENOMEM with memptr set to null if the block could not be allocated, also for an alignment
-//  of RPMALLOC_MAX_ALIGNMENT or more.
+//! Allocate a memory block of at least the given size and alignment, stored in memptr. Returns 0 on success, EINVAL
+//  with memptr unchanged if memptr is null or the alignment is not a power of two multiple of sizeof(void*), as POSIX
+//  requires, and ENOMEM with memptr set to null if the block could not be allocated, also for an alignment of
+//  RPMALLOC_MAX_ALIGNMENT or more. On failure errno is set to the error returned.
 RPMALLOC_EXPORT int
 rpposix_memalign(void** memptr, size_t alignment, size_t size);
 

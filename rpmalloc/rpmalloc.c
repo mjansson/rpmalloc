@@ -6633,14 +6633,20 @@ rpmemalign(size_t alignment, size_t size) {
 
 //! Checks the alignment as POSIX requires, a power of two multiple of sizeof(void*), in every build, as callers rely on
 //  EINVAL to reject an alignment instead of getting a block that is not aligned to it. A power of two that is not
-//  smaller than sizeof(void*), itself a power of two, is a multiple of it
+//  smaller than sizeof(void*), itself a power of two, is a multiple of it. errno is set to the error returned, also
+//  where the aligned allocation set EINVAL for an alignment of RPMALLOC_MAX_ALIGNMENT or more
 extern inline int
 rpposix_memalign(void** memptr, size_t alignment, size_t size) {
-	if (!memptr || (alignment < sizeof(void*)) || (alignment & (alignment - 1)))
+	if (!memptr || (alignment < sizeof(void*)) || (alignment & (alignment - 1))) {
+		errno = EINVAL;
 		return EINVAL;
+	}
 	heap_t* heap = get_thread_heap();
 	*memptr = heap_allocate_block_aligned(heap, alignment, size, 0);
-	return *memptr ? 0 : ENOMEM;
+	if (EXPECTED(*memptr != 0))
+		return 0;
+	errno = ENOMEM;
+	return ENOMEM;
 }
 
 extern inline ENTRY_ALIGNED size_t
