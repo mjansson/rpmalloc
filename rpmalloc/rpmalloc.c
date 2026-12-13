@@ -357,8 +357,7 @@ typedef struct rpmalloc_statistics_t {
 static rpmalloc_statistics_t global_statistics;
 
 //! Subtract, clamping at zero. Page counters count pages of the configured page size, which an initialize can change
-//  while heaps kept by a finalize hold memory mapped before, whose decommit or unmap then subtracts a different count.
-//  An unmap also subtracts its whole mapping from the active pages, committed or not
+//  while heaps kept by a finalize hold memory mapped before, whose decommit or unmap then subtracts a different count
 static void
 statistics_sub_saturating(atomic_size_t* counter, size_t value) {
 	size_t current = atomic_load_explicit(counter, memory_order_relaxed);
@@ -750,6 +749,8 @@ struct page_t {
 			uint32_t huge_stats_detached : 1;
 			//! Set if the memory interface that decommitted the page memory may keep its content
 			uint32_t decommit_keeps : 1;
+			//! Set while the huge block span is in the global huge span list, see span_huge_global_add
+			uint32_t is_global_tracked : 1;
 		};
 		char owner_line[64];
 	};
@@ -951,6 +952,15 @@ struct heap_t {
 	heap_size_use_t size_use[SIZE_CLASS_COUNT];
 	//! Span map calls of each page type, PAGE_HUGE included. The current span use is computed when read
 	uint32_t span_map_calls[5];
+	//! Live huge blocks the heap allocated. Any thread frees a huge block and lowers the count through the heap of
+	//  its span, so it is atomic, and it stays with the heap when the heap is released or reused like size_use
+	atomic_size_t huge_block_count;
+#if ENABLE_LEAK_DETECTION
+	//! Blocks in the heap level thread free lists, raised before a push and lowered once a collect took them, so it
+	//  never reads below the list sizes. The leak detection reads it, as the owner hands collected blocks back to the
+	//  program, which overwrites their links, while a walk of the lists would follow them
+	atomic_size_t thread_free_count;
+#endif
 #endif
 };
 
@@ -1959,12 +1969,26 @@ os_munmap(void* address, size_t offset, size_t mapped_size) {
 		rpmalloc_assert(0, "Failed to unmap virtual memory block");
 #endif
 #if ENABLE_STATISTICS
-	size_t page_count = mapped_size / global_config.page_size;
-	statistics_sub_saturating(&global_statistics.page_mapped, page_count);
-	statistics_sub_saturating(&global_statistics.page_active, page_count);
+	statistics_sub_saturating(&global_statistics.page_mapped, mapped_size / global_config.page_size);
 #endif
 #endif
 }
+
+#if ENABLE_STATISTICS
+//! Subtract the committed bytes of a mapping about to be unmapped from the active pages, which count the commits of
+//  os_mcommit only. A mapping committing on demand commits after its map, the caller passes the bytes it committed and
+//  did not decommit. Without ENABLE_UNMAP the default interface leaves the mapping committed
+static void
+statistics_unmap_active(const rpmalloc_interface_t* memory_interface, size_t committed_size) {
+#if ENABLE_UNMAP
+	if (memory_interface->memory_commit == os_mcommit)
+		statistics_sub_saturating(&global_statistics.page_active, committed_size / global_config.page_size);
+#else
+	(void)sizeof(memory_interface);
+	(void)sizeof(committed_size);
+#endif
+}
+#endif
 
 //! Map memory with the global memory interface, which must report a mapped size covering the offset and the size
 static inline void*
@@ -2486,6 +2510,9 @@ heap_put_thread_free_block(page_t* page, block_t* block) {
 			return;
 		}
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_fetch_add_explicit(&heap->thread_free_count, 1, memory_order_relaxed);
+#endif
 	atomic_uintptr_t* list = &heap->thread_free[page->page_type];
 	uintptr_t prev_head = atomic_load_explicit(list, memory_order_relaxed);
 	block->next = (void*)prev_head;
@@ -2586,6 +2613,11 @@ heap_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 			return;
 		}
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_fetch_add_explicit(&heap->thread_free_count, count, memory_order_relaxed);
+#else
+	(void)sizeof(count);
+#endif
 	atomic_uintptr_t* list = &heap->thread_free[page->page_type];
 	uintptr_t prev_head = atomic_load_explicit(list, memory_order_relaxed);
 	uint32_t spin = 0;
@@ -2946,6 +2978,27 @@ span_huge_committed(span_t* span) {
 }
 
 #if ENABLE_STATISTICS
+//! Subtract the bytes a span committing on demand committed from the active pages before it is unmapped: the
+//  committed size of a huge block, or the metadata and the committed part of each initialized page of a span of
+//  pages, none of a decommitted page. Other spans are committed whole when mapped, which is not counted. Kept out of
+//  line, each caller unmaps right after and inlining would only grow its cold unmap path
+static NOINLINE void
+statistics_span_unmap(span_t* span) {
+	if (!span->commit_on_demand)
+		return;
+	size_t committed_size;
+	if (span->page_type == PAGE_HUGE) {
+		committed_size = span_huge_committed(span);
+	} else {
+		committed_size = span->metadata_commit;
+		for (uint32_t ipage = span_first_page(span); ipage < span->page_initialized; ++ipage)
+			committed_size += span_get_page(span, ipage)->commit_size;
+	}
+	statistics_unmap_active(span_memory_interface(span), committed_size);
+}
+#endif
+
+#if ENABLE_STATISTICS
 static void
 statistics_add_huge_alloc(size_t size) {
 	size_t huge_alloc_current =
@@ -3125,6 +3178,9 @@ static void
 huge_cache_unmap(span_t* purge) {
 	while (purge) {
 		span_t* next = purge->next;
+#if ENABLE_STATISTICS
+		statistics_span_unmap(purge);
+#endif
 		global_memory_interface->memory_unmap(purge, purge->offset, purge->mapped_size);
 		purge = next;
 	}
@@ -3139,6 +3195,9 @@ huge_cache_trim(huge_cache_trim_t* trim) {
 		return;
 	size_t committed = span_huge_committed(span);
 	if (global_memory_interface->memory_decommit(pointer_offset(span, trim->committed), committed - trim->committed)) {
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 		return;
 	}
@@ -3162,8 +3221,12 @@ huge_cache_trim(huge_cache_trim_t* trim) {
 		cached = 1;
 	}
 	huge_cache_lock_release();
-	if (!cached)
+	if (!cached) {
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+	}
 }
 
 //! Add committed and requested bytes to the live huge blocks, evicting cached mappings over the budget
@@ -3396,9 +3459,9 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only, int advice)
 #endif
 
 //! Add a huge block span to the huge span list of its heap, which rpmalloc_heap_free_all releases. Only heaps
-//  without an owner thread keep the list, as the huge blocks of a thread heap are freed by any thread. The list
-//  links back through the prev pointer of the huge block page, which is in no page list, so a free unlinks the span
-//  without walking the list
+//  without an owner thread keep the list, as the huge blocks of a thread heap are freed by any thread, those go to
+//  the global huge span list instead while unmap_on_finalize is set. The list links back through the prev pointer of
+//  the huge block page, which is in no page list, so a free unlinks the span without walking the list
 static void
 span_huge_track(span_t* span) {
 	heap_t* heap = span->heap;
@@ -3427,14 +3490,104 @@ span_huge_untrack(span_t* span) {
 	page->is_tracked = 0;
 }
 
-//! Free a huge block by caching or unmapping its mapping. The span leaves the huge span list of its heap first, the
-//  list must hold only live blocks for rpmalloc_heap_free_all. Blocks of a heap with its own memory interface or
-//  page name bypass the cache. Kept out of line so the generic free path, taken by every cross-thread free, needs
-//  no stack frame
+#if !ENABLE_OVERRIDE
+//! Huge block spans no heap tracks: of thread heaps, and of first class heaps released or made the heap of a thread.
+//  Kept only while unmap_on_finalize is set, for rpmalloc_finalize to unmap them, and linked as the huge span list of
+//  a heap. Any thread frees these blocks, so the list has a lock of its own, alone with the head in its cache line as
+//  the huge allocations and frees write both. The override clears unmap_on_finalize, its builds have no list
+typedef struct span_huge_global_t {
+	span_t* head;
+	atomic_uintptr_t lock;
+	uint8_t padding[RPMALLOC_CACHE_LINE_SIZE - sizeof(span_t*) - sizeof(atomic_uintptr_t)];
+} span_huge_global_t;
+static RPMALLOC_CACHE_ALIGNED span_huge_global_t global_span_huge_line;
+#define global_span_huge global_span_huge_line.head
+#define global_span_huge_lock global_span_huge_line.lock
+
+static void
+span_huge_global_lock_acquire(void) {
+	uintptr_t lock = 0;
+	uint32_t spin = 0;
+	while (!atomic_compare_exchange_weak_explicit(&global_span_huge_lock, &lock, 1, memory_order_acquire,
+	                                              memory_order_relaxed)) {
+		lock = 0;
+		wait_spin(&spin);
+	}
+}
+
+static void
+span_huge_global_lock_release(void) {
+	atomic_store_explicit(&global_span_huge_lock, 0, memory_order_release);
+}
+
+//! Add a chain of huge block spans flagged as globally tracked, linked both ways from first to last as the list is,
+//  to the global huge span list
+static void
+span_huge_global_link(span_t* first, span_t* last) {
+	span_huge_global_lock_acquire();
+	span_t* head = global_span_huge;
+	last->next = head;
+	if (head)
+		span_get_huge_page(head)->prev = span_get_huge_page(last);
+	global_span_huge = first;
+	span_huge_global_lock_release();
+}
+
+//! Add a huge block span no heap tracks to the global huge span list
+static void
+span_huge_global_add(span_t* span) {
+	page_t* page = span_get_huge_page(span);
+	page->prev = 0;
+	page->is_global_tracked = 1;
+	span_huge_global_link(span, span);
+}
+
+static void
+span_huge_global_remove(span_t* span) {
+	page_t* page = span_get_huge_page(span);
+	span_huge_global_lock_acquire();
+	page_t* prev = page->prev;
+	span_t* next = span->next;
+	if (prev)
+		page_get_span(prev)->next = next;
+	else
+		global_span_huge = next;
+	if (next)
+		span_get_huge_page(next)->prev = prev;
+	span_huge_global_lock_release();
+	page->is_global_tracked = 0;
+}
+
+//! Unmap the huge blocks of the global huge span list through the memory interface of each, at finalize once every
+//  other thread has finalized
+static void
+span_huge_global_unmap(void) {
+	span_t* span = global_span_huge;
+	global_span_huge = 0;
+	while (span) {
+		span_t* span_next = span->next;
+#if HUGE_CACHE_SLOT_COUNT
+		if (!span->configured)
+			huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
+#endif
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
+		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
+		span = span_next;
+	}
+}
+#endif
+
+//! Free a huge block by caching or unmapping its mapping. The span leaves the huge span list of its heap, or the
+//  global one, first: the list must hold only live blocks for rpmalloc_heap_free_all. Blocks of a heap with its own
+//  memory interface or page name bypass the cache. Kept out of line so the generic free path, taken by every
+//  cross-thread free, needs no stack frame
 static NOINLINE void
 span_deallocate_huge(span_t* span) {
 #if ENABLE_STATISTICS
 	statistics_sub_saturating(&global_statistics.huge_alloc, span_huge_committed(span));
+	atomic_fetch_sub_explicit(&span->heap->huge_block_count, 1, memory_order_relaxed);
 #endif
 #if RPMALLOC_HEAP_STATISTICS
 	if (span->heap) {
@@ -3447,15 +3600,26 @@ span_deallocate_huge(span_t* span) {
 		_rpmalloc_span_stat_huge_sub(span, allocated_size, (size_t)span->page_size * (size_t)span->page_request);
 	}
 #endif
-	if (span_get_huge_page(span)->is_tracked)
+	page_t* page = span_get_huge_page(span);
+	if (page->is_tracked)
 		span_huge_untrack(span);
+#if !ENABLE_OVERRIDE
+	else if (page->is_global_tracked)
+		span_huge_global_remove(span);
+#endif
 	if (UNEXPECTED(span->configured)) {
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		span->memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 		return;
 	}
 #if HUGE_CACHE_SLOT_COUNT
 	if (huge_cache_push(span))
 		return;
+#endif
+#if ENABLE_STATISTICS
+	statistics_span_unmap(span);
 #endif
 	global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 }
@@ -3843,9 +4007,14 @@ heap_allocate_new(int first_class) {
 }
 
 //! Unmap a heap block through its first heap, which records the mapping. Only done at finalize: the heaps carved
-//  from a block go to unrelated threads and first class owners, so a block can be unmapped only once none is live
+//  from a block go to unrelated threads and first class owners, so a block can be unmapped only once none is live.
+//  A block is committed whole after its map where mappings commit on demand
 static void
 heap_unmap(heap_t* heap) {
+#if ENABLE_STATISTICS
+	if (os_commit_on_demand())
+		statistics_unmap_active(global_memory_interface, heap->mapped_size);
+#endif
 	global_memory_interface->memory_unmap(heap, heap->offset, heap->mapped_size);
 }
 
@@ -4941,6 +5110,9 @@ heap_collect_thread_free(heap_t* heap) {
 			continue;
 		block_t* block = (block_t*)atomic_exchange_explicit(&heap->thread_free[itype], 0, memory_order_acquire);
 		page_t* block_page = block ? block_get_page(block) : 0;
+#if ENABLE_LEAK_DETECTION
+		size_t taken = 0;
+#endif
 		while (block) {
 			block_t* last = block;
 			block_t* next_block = block->next;
@@ -4954,6 +5126,9 @@ heap_collect_thread_free(heap_t* heap) {
 				next_block = next_block->next;
 				++count;
 			}
+#if ENABLE_LEAK_DETECTION
+			taken += count;
+#endif
 			if (EXPECTED(block_page->heap == heap))
 				page_put_thread_free_run(block_page, block, last, count);
 			else
@@ -4961,6 +5136,9 @@ heap_collect_thread_free(heap_t* heap) {
 			block = next_block;
 			block_page = next_page;
 		}
+#if ENABLE_LEAK_DETECTION
+		atomic_fetch_sub_explicit(&heap->thread_free_count, taken, memory_order_relaxed);
+#endif
 	}
 }
 
@@ -5182,6 +5360,9 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 			rpmalloc_assert(commit_size == alloc_size, "Huge cache kept slack on a mapping committed up");
 			void* tail = pointer_offset(span, committed);
 			if (global_memory_interface->memory_commit(tail, commit_size - committed) != 0) {
+#if ENABLE_STATISTICS
+				statistics_span_unmap(span);
+#endif
 				global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 				span = 0;
 				from_cache = 0;
@@ -5258,9 +5439,14 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 	_rpmalloc_heap_stat_huge_add(heap, allocated_size, alloc_size);
 #if ENABLE_STATISTICS
 	statistics_add_huge_alloc(commit_size);
+	atomic_fetch_add_explicit(&heap->huge_block_count, 1, memory_order_relaxed);
 #endif
 	if (!heap->owner_thread)
 		span_huge_track(span);
+#if !ENABLE_OVERRIDE
+	else if (global_config.unmap_on_finalize)
+		span_huge_global_add(span);
+#endif
 	void* ptr = pointer_offset(span, HUGE_HEADER_SIZE);
 	if (clear_size && (from_cache || (memory_interface->memory_map != os_mmap)))
 		memset(ptr, 0, clear_size);
@@ -5468,8 +5654,10 @@ span_huge_shrink(span_t* span, size_t size) {
 //  configured heap, and not reserve-only mappings, whose committed and reserved parts are separate mappings mremap
 //  cannot move as one. A failed target map is not reported, as the caller falls back to allocate, copy and free, whose
 //  map reports a failure that fails the reallocation. A tracked span is relinked in the huge span list of its first
-//  class heap, which only the thread using the heap changes, as it does the block. Returns the new block, or 0 if the
-//  block cannot be remapped.
+//  class heap, which only the thread using the heap changes, as it does the block. A span in the global huge span
+//  list leaves it for the move and is added again after, as another thread freeing a neighbour in the list would
+//  write into the old mapping. The moved pages stay committed, only the grown range is committed. Returns the new
+//  block, or 0 if the block cannot be remapped.
 static void*
 span_huge_remap(span_t* span, size_t size) {
 	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset || span->configured ||
@@ -5485,9 +5673,18 @@ span_huge_remap(span_t* span, size_t size) {
 	void* target = os_mmap_report(reserve_size, SPAN_SIZE, &offset, &mapped_size, 0, 0);
 	if (!target)
 		return 0;
+#if !ENABLE_OVERRIDE
+	int global_tracked = span_get_huge_page(span)->is_global_tracked;
+	if (global_tracked)
+		span_huge_global_remove(span);
+#endif
 	void* moved = mremap(span, old_mapped_size, mapped_size, MREMAP_MAYMOVE | MREMAP_FIXED, target);
 	if (moved != target) {
 		os_munmap(target, offset, mapped_size);
+#if !ENABLE_OVERRIDE
+		if (global_tracked)
+			span_huge_global_add(span);
+#endif
 		return 0;
 	}
 	span = target;
@@ -5505,16 +5702,19 @@ span_huge_remap(span_t* span, size_t size) {
 			span_get_huge_page(span->next)->prev = page;
 		HEAP_USE_LEAVE(span->heap);
 	}
-#if ENABLE_DECOMMIT
-	if (os_commit_on_demand())
-		global_memory_interface->memory_commit(span, alloc_size);
+#if !ENABLE_OVERRIDE
+	else if (global_tracked)
+		span_huge_global_add(span);
 #endif
 	size_t old_committed = span_huge_committed(span);
+#if ENABLE_DECOMMIT
+	if (os_commit_on_demand())
+		global_memory_interface->memory_commit(pointer_offset(span, old_committed), alloc_size - old_committed);
+#endif
 	size_t old_request = (size_t)span->page_request * span->page_size;
 #if ENABLE_STATISTICS
 	// mremap released the old mapping, account for it as os_munmap does
 	statistics_sub_saturating(&global_statistics.page_mapped, old_mapped_size / global_config.page_size);
-	statistics_sub_saturating(&global_statistics.page_active, old_mapped_size / global_config.page_size);
 	statistics_sub_saturating(&global_statistics.huge_alloc, old_committed);
 #endif
 	span->page_count = (uint32_t)(alloc_size / span->page_size);
@@ -5777,6 +5977,9 @@ heap_reset(heap_t* heap) {
 		}
 		atomic_store_explicit(&heap->thread_free[itype], 0, memory_order_relaxed);
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_store_explicit(&heap->thread_free_count, 0, memory_order_relaxed);
+#endif
 	if (decommit_policy == RPMALLOC_DECOMMIT_DEFAULT) {
 		uint32_t delay = heap_page_decommit_delay(heap, now);
 		for (uint32_t itype = 0; itype < 4; ++itype) {
@@ -5809,6 +6012,9 @@ heap_free_all(heap_t* heap) {
 		span_t* span = heap->span_partial[itype];
 		while (span) {
 			span_t* span_next = span->next;
+#if ENABLE_STATISTICS
+			statistics_span_unmap(span);
+#endif
 			span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 			span = span_next;
 		}
@@ -5819,11 +6025,17 @@ heap_free_all(heap_t* heap) {
 		heap->page_free_overflow_ms[itype] = 0;
 		atomic_store_explicit(&heap->thread_free[itype], 0, memory_order_release);
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_store_explicit(&heap->thread_free_count, 0, memory_order_relaxed);
+#endif
 	atomic_store_explicit(&heap->page_pending, 0, memory_order_release);
 	heap->page_commit_credit = 0;
 	span_t* span = heap->span_full;
 	while (span) {
 		span_t* span_next = span->next;
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 		span = span_next;
 	}
@@ -5833,6 +6045,7 @@ heap_free_all(heap_t* heap) {
 		span_t* span_next = span->next;
 #if ENABLE_STATISTICS
 		statistics_sub_saturating(&global_statistics.huge_alloc, span_huge_committed(span));
+		atomic_fetch_sub_explicit(&heap->huge_block_count, 1, memory_order_relaxed);
 #endif
 		_rpmalloc_heap_stat_huge_sub(heap, mapped_size, span->mapped_size);
 #if ENABLE_DECOMMIT
@@ -5844,6 +6057,9 @@ heap_free_all(heap_t* heap) {
 #if HUGE_CACHE_SLOT_COUNT
 		if (!span->configured)
 			huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
+#endif
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
 #endif
 		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 		span = span_next;
@@ -6562,7 +6778,9 @@ span_deferred_block_count(span_t* span) {
 
 //! Blocks other threads freed that still wait in the heap level lists of full pages or the page thread free lists.
 //  They stay counted in alloc_current until their heap collects them, so the outstanding count less these is the
-//  blocks not freed. Huge blocks are freed at once and never wait
+//  blocks not freed. Huge blocks are freed at once and never wait. The heap level lists are read from their count,
+//  the spans of a heap are walked and must not be unmapped meanwhile by rpmalloc_heap_free_all, or by
+//  heap_release_trim freeing all of a first class heap with its own memory interface or page name
 static long long
 statistics_pending_deferred_blocks(void) {
 	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
@@ -6574,12 +6792,8 @@ statistics_pending_deferred_blocks(void) {
 	long long deferred = 0;
 	for (int ilist = 0; ilist < HEAP_LIST_COUNT; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
+			deferred += (long long)atomic_load_explicit(&heap->thread_free_count, memory_order_relaxed);
 			for (uint32_t itype = 0; itype < 4; ++itype) {
-				block_t* block = (block_t*)atomic_load_explicit(&heap->thread_free[itype], memory_order_relaxed);
-				while (block) {
-					++deferred;
-					block = block->next;
-				}
 				if (heap->span_partial[itype])
 					deferred += span_deferred_block_count(heap->span_partial[itype]);
 			}
@@ -6592,9 +6806,9 @@ statistics_pending_deferred_blocks(void) {
 #endif
 
 //! The huge block cache is flushed, it must not hold memory across a reinitialization that can change the page size.
-//  The leak check assumes every other thread has finalized. With unmap_on_finalize every heap is freed before any
-//  heap block is unmapped: heaps share a block (see heap_allocate_new) that only its owner, the heap with a non-zero
-//  mapped size, unmaps
+//  The leak check assumes every other thread has finalized. With unmap_on_finalize the huge blocks no heap tracks are
+//  unmapped from the global huge span list, and every heap is freed before any heap block is unmapped: heaps share a
+//  block (see heap_allocate_new) that only its owner, the heap with a non-zero mapped size, unmaps
 extern void
 rpmalloc_finalize(void) {
 	if (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE)
@@ -6614,6 +6828,9 @@ rpmalloc_finalize(void) {
 
 
 	if (global_config.unmap_on_finalize) {
+#if !ENABLE_OVERRIDE
+		span_huge_global_unmap();
+#endif
 		for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
 			atomic_store_explicit(&global_page_orphan[iclass], 0, memory_order_relaxed);
 		for (uint32_t itype = 0; itype < 4; ++itype)
@@ -6643,6 +6860,10 @@ rpmalloc_finalize(void) {
 		global_heap_config_block = 0;
 		while (config_block) {
 			heap_config_block_t* block_next = config_block->next;
+#if ENABLE_STATISTICS
+			if (os_commit_on_demand())
+				statistics_unmap_active(global_memory_interface, config_block->mapped_size);
+#endif
 			global_memory_interface->memory_unmap(config_block, config_block->offset, config_block->mapped_size);
 			config_block = block_next;
 		}
@@ -7149,8 +7370,8 @@ rpmalloc_reap_idle_heaps(unsigned int min_idle_ms, unsigned int max_heaps) {
 	return count;
 }
 
-//! The blocks of the heap local free lists are counted from the lists, as their pages count them as used. Only a heap
-//  without an owner thread tracks its huge spans, so a thread heap reports no current huge span
+//! The blocks of the heap local free lists are counted from the lists, as their pages count them as used. The heap
+//  counts its live huge blocks, which only a heap without an owner thread tracks in a list
 void
 rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 	memset(stats, 0, sizeof(rpmalloc_thread_statistics_t));
@@ -7179,19 +7400,21 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 	for (uint32_t itype = 0; itype < 4; ++itype)
 		stats->spancache += (size_t)heap->page_free_commit_count[itype] * page_type_size[itype];
 
-	for (uint32_t itype = 0; itype < 5; ++itype) {
-		size_t current = 0;
-		if ((itype < 4) && heap->span_partial[itype])
-			++current;
-		for (span_t* span = (itype < 4) ? heap->span_full : heap->span_huge; span; span = span->next)
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		size_t current = heap->span_partial[itype] ? 1 : 0;
+		for (span_t* span = heap->span_full; span; span = span->next)
 			current += ((uint32_t)span->page_type == itype) ? 1 : 0;
 		stats->span_use[itype].current = current;
 		stats->span_use[itype].map_calls = (size_t)heap->span_map_calls[itype];
 	}
+	stats->span_use[PAGE_HUGE].current = atomic_load_explicit(&heap->huge_block_count, memory_order_relaxed);
+	stats->span_use[PAGE_HUGE].map_calls = (size_t)heap->span_map_calls[PAGE_HUGE];
 #endif
 }
 
-//! The per heap counters are summed over the heaps in use while their threads may update them, a best effort snapshot
+//! The per heap counters are summed over the heaps in use while their threads may update them, a best effort snapshot.
+//  The leak detection walks the heap lists, which threads change under the heap lock, so it is read in the lock and
+//  printed after
 void
 rpmalloc_dump_statistics(void* file) {
 #if ENABLE_STATISTICS
@@ -7213,16 +7436,15 @@ rpmalloc_dump_statistics(void* file) {
 	        (unsigned long long)atomic_load_explicit(&global_statistics.huge_alloc_peak, memory_order_relaxed));
 	fprintf(file, "Heaps in use:        %llu\n",
 	        (unsigned long long)atomic_load_explicit(&global_statistics.heap_count, memory_order_relaxed));
-#if ENABLE_LEAK_DETECTION
-	fprintf(file, "Outstanding blocks:  %lld\n",
-	        statistics_outstanding_blocks() - statistics_pending_deferred_blocks());
-#endif
 
 	heap_size_use_t size_use[SIZE_CLASS_COUNT];
 	memset(size_use, 0, sizeof(size_use));
 	uint64_t span_map_calls[5];
 	memset(span_map_calls, 0, sizeof(span_map_calls));
 	heap_lock_acquire();
+#if ENABLE_LEAK_DETECTION
+	long long outstanding = statistics_outstanding_blocks() - statistics_pending_deferred_blocks();
+#endif
 	for (heap_t* heap = global_heap_used; heap; heap = heap->next) {
 		for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
 			size_use[iclass].alloc_current += heap->size_use[iclass].alloc_current;
@@ -7234,6 +7456,9 @@ rpmalloc_dump_statistics(void* file) {
 			span_map_calls[itype] += heap->span_map_calls[itype];
 	}
 	heap_lock_release();
+#if ENABLE_LEAK_DETECTION
+	fprintf(file, "Outstanding blocks:  %lld\n", outstanding);
+#endif
 
 	fprintf(file, "SizeClass  CurAlloc PeakAlloc  TotAlloc   TotFree BlockSize\n");
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
@@ -7320,14 +7545,23 @@ rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config) {
 }
 
 //! Stop tracking the huge blocks of a first class heap that is released or becomes the heap of a thread. Any thread
-//  can then free them, so the frees must not update the span list, and rpmalloc_heap_free_all no longer frees them.
-//  A released heap also stops counting them in its statistics, unread once released, so it is handed to the next
-//  first class request as holding no block
+//  can then free them, so the frees must not update the span list of the heap, and rpmalloc_heap_free_all no longer
+//  frees them. While unmap_on_finalize is set the list joins the global huge span list whole. A released heap also
+//  stops counting them in its statistics, unread once released, so it is handed to the next first class request as
+//  holding no block
 static void
 heap_untrack_huge_spans(heap_t* heap, int release) {
+#if !ENABLE_OVERRIDE
+	uint32_t global_tracked = (global_config.unmap_on_finalize != 0);
+	span_t* last = 0;
+#endif
 	for (span_t* span = heap->span_huge; span; span = span->next) {
 		page_t* page = span_get_huge_page(span);
 		page->is_tracked = 0;
+#if !ENABLE_OVERRIDE
+		page->is_global_tracked = global_tracked;
+		last = span;
+#endif
 #if RPMALLOC_HEAP_STATISTICS
 		if (release) {
 			_rpmalloc_span_stat_huge_sub(span, mapped_size, span->mapped_size);
@@ -7343,6 +7577,10 @@ heap_untrack_huge_spans(heap_t* heap, int release) {
 		(void)sizeof(release);
 #endif
 	}
+#if !ENABLE_OVERRIDE
+	if (last && global_tracked)
+		span_huge_global_link(heap->span_huge, last);
+#endif
 	heap->span_huge = 0;
 }
 

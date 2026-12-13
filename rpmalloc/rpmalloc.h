@@ -125,9 +125,11 @@ typedef struct rpmalloc_global_statistics_t {
 	size_t committed;
 	//! Running counter of total amount of memory decommitted (only if ENABLE_STATISTICS=1)
 	size_t decommitted;
-	//! Current amount of virtual memory active and committed (only if ENABLE_STATISTICS=1)
+	//! Current amount of virtual memory active and committed: the memory committed on demand through the default
+	//  memory interface and not decommitted or unmapped since. Zero when decommit is disabled, memory of other memory
+	//  interfaces is not counted (only if ENABLE_STATISTICS=1)
 	size_t active;
-	//! Peak amount of virtual memory active and committed (only if ENABLE_STATISTICS=1)
+	//! Peak amount of virtual memory active and committed, counted as active is (only if ENABLE_STATISTICS=1)
 	size_t active_peak;
 	//! Current amount of memory allocated in huge block allocations, i.e blocks above the
 	//  largest size class (only if ENABLE_STATISTICS=1)
@@ -148,8 +150,9 @@ typedef struct rpmalloc_thread_statistics_t {
 	//! Per page type span statistics, indexed by page type (small, medium-small, medium-large,
 	//  large, huge) (only if ENABLE_STATISTICS=1)
 	struct {
-		//! Number of spans of this page type the thread heap holds, always zero for huge blocks, which the heap
-		//  of a thread does not track
+		//! Number of spans of this page type the thread heap holds. For huge blocks the number of huge blocks the
+		//  heap allocated and no thread has freed yet, including those of an earlier thread or first class heap
+		//  owner of the heap
 		size_t current;
 		//! Number of spans of this page type the thread heap mapped, not counting huge blocks reusing a mapping
 		//  from the huge block cache
@@ -253,9 +256,12 @@ typedef struct rpmalloc_config_t {
 	const char* page_name;
 	//! Name of the memory mappings instead of page_name when huge pages are used.
 	const char* huge_page_name;
-	//! Unmap all memory on finalize if set to 1. Normally you can let the OS unmap all pages
-	//  when process exits, but if using rpmalloc in a dynamic library you might want to unmap
-	//  all pages when the dynamic library unloads to avoid process memory leaks and bloat.
+	//! Unmap all memory on finalize if set to 1, every block still allocated included, after
+	//  which no block may be used. Huge blocks a thread heap or a released first class heap
+	//  allocated in an earlier initialization without it are not tracked and stay mapped.
+	//  Normally you can let the OS unmap all pages when process exits, but if using rpmalloc
+	//  in a dynamic library you might want to unmap all pages when the dynamic library
+	//  unloads to avoid process memory leaks and bloat.
 	//  NOTE: this is ignored when rpmalloc is built with ENABLE_OVERRIDE, because the standard
 	//  library override makes rpmalloc the backing store for the C runtime's own allocations
 	//  (for example per-thread TLS). Returning all mappings to the OS while the process keeps
@@ -314,14 +320,15 @@ RPMALLOC_EXPORT const rpmalloc_config_t*
 rpmalloc_config(void);
 
 //! Finalize allocator and the calling thread, and unmap the cached huge block mappings. Does nothing if the allocator
-//  is not initialized. The memory of the heaps is unmapped only with unmap_on_finalize, after which no block may be
-//  used. Huge blocks still allocated by the heap of a thread, or by a released first class heap, stay mapped. Memory
-//  it keeps that was mapped through the global memory interface, the default one or one passed to the initialization,
-//  is unmapped through the interface of the latest initialization, except the spans and huge blocks that the default
-//  functions mapped for a first class heap configured with only a page name, which are unmapped through the default
-//  functions, see rpmalloc_initialize_config. The configuration in effect is kept for later initializations without a
-//  configuration, the implicit initialization of an allocation, a thread initialize or a heap acquire included, so one
-//  with huge pages in use requests them again
+//  is not initialized. The memory of the heaps, every block still allocated included (except the huge blocks a thread
+//  heap or a released first class heap allocated in an earlier initialization without unmap_on_finalize, which stay
+//  mapped), is unmapped only with unmap_on_finalize, after which no block may be used. Memory it keeps that was mapped
+//  through the global memory interface, the default one or one passed to the initialization, is unmapped through the
+//  interface of the latest initialization, except the spans and huge blocks that the default functions mapped for a
+//  first class heap configured with only a page name, which are unmapped through the default functions, see
+//  rpmalloc_initialize_config. The configuration in effect is kept for later initializations without a configuration,
+//  the implicit initialization of an allocation, a thread initialize or a heap acquire included, so one with huge pages
+//  in use requests them again
 RPMALLOC_EXPORT void
 rpmalloc_finalize(void);
 
@@ -405,7 +412,13 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats);
 RPMALLOC_EXPORT void
 rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats);
 
-//! Dump all statistics in human readable format to file (should be a FILE*), does nothing unless ENABLE_STATISTICS=1
+//! Dump all statistics in human readable format to file (should be a FILE*), does nothing unless ENABLE_STATISTICS=1.
+//  With leak detection it reads the spans of every heap while holding the heap lock, so every call taking the lock
+//  waits meanwhile: threads starting or exiting, first class heaps acquired, released or made the heap of a thread,
+//  rpmalloc_reap_idle_heaps, and a first class heap with its own memory interface or page name mapping a span or a
+//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, or with the release of a first class heap
+//  with its own memory interface or page name that holds no block other than huge blocks (rpmalloc_heap_release, or
+//  rpmalloc_thread_finalize or the exit of the thread it is the heap of), which unmap spans the dump reads
 RPMALLOC_EXPORT void
 rpmalloc_dump_statistics(void* file);
 

@@ -239,6 +239,27 @@ the initialization. Spans and huge blocks that an interface passed to the initia
 a first class heap configured with only a page name, and that a finalize keeps, are unmapped through
 the interface of the latest initialization instead of that interface.
 
+rpmalloc_finalize with unmap_on_finalize unmaps the huge blocks still allocated by thread heaps, and by
+first class heaps released or made the heap of a thread, which stayed mapped. While unmap_on_finalize
+is set these blocks are kept in a list of their own, builds with the override have no list.
+
+The active memory statistic is no longer lowered by the whole mapping on an unmap, only by what the
+mapping committed and had counted, so it no longer drops to zero when a first class heap frees all
+while other memory stays committed. A huge block grown by a remap commits and counts only its grown
+range.
+
+rpmalloc_thread_statistics reports the live huge blocks of the heap of the thread as the current huge
+spans, span_use[4].current, which always read zero as only a heap without an owner thread tracks its
+huge blocks. The heap counts the blocks it allocated until any thread frees them.
+
+rpmalloc_dump_statistics with leak detection no longer crashes while other threads free blocks into
+full pages: it followed the links of the freed blocks waiting for their heap, which the owner collects
+and hands back to the program. Each heap counts these blocks, and the dump reads the count inside the
+heap lock. It must not be called concurrently with rpmalloc_heap_free_all, or with the release of a
+first class heap with its own memory interface or page name that holds no block other than huge
+blocks, by rpmalloc_heap_release or by the finalize or exit of the thread it is the heap of, which
+unmap spans the dump reads.
+
 
 2.0.1
 

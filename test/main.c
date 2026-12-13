@@ -48,6 +48,7 @@
 #include <sys/mman.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#include <sched.h>
 #endif
 #include <pthread.h>
 #endif
@@ -3462,6 +3463,42 @@ test_heap_packing(void) {
 }
 #endif /* !RPMALLOC_TEST_OVERRIDE */
 
+#if RPMALLOC_FIRST_CLASS_HEAPS
+typedef struct huge_count_arg_t {
+	size_t current_made;
+	size_t current_freed;
+	int failed;
+} huge_count_arg_t;
+
+static void
+huge_count_current_thread(void* argp) {
+	// The live huge block count of a first class heap comes along when the heap is made the heap of the thread, less
+	// the blocks the heap freed all of
+	huge_count_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	void* freed_block = heap ? rpmalloc_heap_alloc(heap, 16 * 1024 * 1024) : 0;
+	if (!freed_block) {
+		arg->failed = 1;
+		return;
+	}
+	rpmalloc_heap_free_all(heap);
+	void* block = rpmalloc_heap_alloc(heap, 16 * 1024 * 1024);
+	if (!block) {
+		arg->failed = 1;
+		return;
+	}
+	rpmalloc_heap_thread_set_current(heap);
+	rpmalloc_thread_statistics_t stats;
+	rpmalloc_thread_statistics(&stats);
+	arg->current_made = stats.span_use[4].current;
+	rpfree(block);
+	rpmalloc_thread_statistics(&stats);
+	arg->current_freed = stats.span_use[4].current;
+	rpmalloc_thread_finalize();
+}
+#endif
+
 static int
 test_thread_statistics(void) {
 	// Exercises rpmalloc_thread_statistics / rpmalloc_dump_statistics, which are otherwise never
@@ -3541,8 +3578,260 @@ test_thread_statistics(void) {
 	if (stats_enabled && (gs.heap_count < 1))
 		return test_fail("heap_count should count in-use heaps");
 
+	if (stats_enabled) {
+		// The current huge spans count the huge blocks the heap allocated and no thread has freed yet
+		rpmalloc_thread_statistics(&ts);
+		size_t huge_base = ts.span_use[4].current;
+		void* huge[2] = {rpmalloc(16 * 1024 * 1024), rpmalloc(16 * 1024 * 1024)};
+		if (!huge[0] || !huge[1])
+			return test_fail("Huge allocation failed in statistics test");
+		rpmalloc_thread_statistics(&ts);
+		if (ts.span_use[4].current != (huge_base + 2))
+			return test_fail("span current did not count live huge blocks");
+		thread_arg targ;
+		targ.fn = defer_free_thread;
+		targ.arg = huge[0];
+		thread_join(thread_run(&targ));
+		rpmalloc_thread_statistics(&ts);
+		if (ts.span_use[4].current != (huge_base + 1))
+			return test_fail("span current did not drop for a huge block freed by another thread");
+		rpfree(huge[1]);
+		rpmalloc_thread_statistics(&ts);
+		if (ts.span_use[4].current != huge_base)
+			return test_fail("span current did not drop for a freed huge block");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		huge_count_arg_t count_arg = {0};
+		targ.fn = huge_count_current_thread;
+		targ.arg = &count_arg;
+		thread_join(thread_run(&targ));
+		if (count_arg.failed)
+			return test_fail("Huge allocation failed in statistics test");
+		if ((count_arg.current_made != 1) || (count_arg.current_freed != 0))
+			return test_fail("span current did not count the huge blocks of a heap made current");
+#endif
+	}
+
 	rpmalloc_finalize();
 	printf("Thread statistics tests passed%s\n", stats_enabled ? "" : " (statistics disabled)");
+	return 0;
+}
+
+static int
+test_active_statistics(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// The active memory counts the commits of mappings committing on demand, so an unmap subtracts what its mapping
+	// committed: freeing every block of a heap brings it back to the value before the heap allocated, as do a trim
+	// unmapping a cached huge block and the free of a huge block above the 1 GiB the huge block cache holds, which is
+	// unmapped at once, and a huge block grown with mremap adds the grown range only. Starts from a heap holding
+	// nothing and an empty huge block cache. Skipped without statistics or with decommit disabled or compiled out,
+	// where nothing is counted
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_thread_trim();
+	rpmalloc_global_statistics_t start;
+	rpmalloc_global_statistics(&start);
+	if (!start.mapped || !start.committed || rpmalloc_config()->disable_decommit) {
+		rpmalloc_heap_release(heap);
+		rpmalloc_finalize();
+		printf("Active statistics test skipped\n");
+		return 0;
+	}
+	const size_t mib = 1024 * 1024;
+	void* small = rpmalloc_heap_alloc(heap, 64);
+	void* huge = rpmalloc_heap_alloc(heap, 20 * mib);
+	if (!small || !huge)
+		return test_fail("Allocation failed");
+	rpmalloc_global_statistics_t used;
+	rpmalloc_global_statistics(&used);
+	if (used.active < (start.active + 20 * mib))
+		return test_fail("Active memory does not count the committed memory of a heap");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_global_statistics_t freed;
+	rpmalloc_global_statistics(&freed);
+	if (freed.active != start.active)
+		return test_fail("Active memory not back at its value before the heap allocated once the heap freed all");
+	rpmalloc_heap_release(heap);
+
+#if defined(__linux__)
+	// Beyond the address range reserved for the block, so it is grown by a remap, not in place
+	rpmalloc_global_statistics_t block_start;
+	rpmalloc_global_statistics(&block_start);
+	void* block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Allocation failed");
+	size_t block_size = rpmalloc_usable_size(block);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics(&before);
+	void* grown = rprealloc(block, 300 * mib);
+	if (!grown)
+		return test_fail("Reallocation failed");
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&after);
+	if (!rpmalloc_config()->enable_huge_pages && !rpmalloc_config()->reserve_only &&
+	    ((after.active - before.active) != (rpmalloc_usable_size(grown) - block_size)))
+		return test_fail("Active memory of a huge block grown with mremap not grown by the committed growth");
+	rpfree(grown);
+	rpmalloc_thread_trim();
+	rpmalloc_global_statistics_t trimmed;
+	rpmalloc_global_statistics(&trimmed);
+	if (trimmed.active != block_start.active)
+		return test_fail("Active memory not back at its value before a huge block once its cached mapping is unmapped");
+#endif
+
+#if SIZE_MAX > 0xFFFFFFFFu
+	rpmalloc_global_statistics_t uncached_start;
+	rpmalloc_global_statistics(&uncached_start);
+	void* uncached = rpmalloc(1280 * mib);
+	if (!uncached)
+		return test_fail("Allocation failed");
+	rpmalloc_global_statistics_t uncached_used;
+	rpmalloc_global_statistics(&uncached_used);
+	if (uncached_used.active < (uncached_start.active + 1280 * mib))
+		return test_fail("Active memory does not count the committed memory of a huge block");
+	rpfree(uncached);
+	rpmalloc_global_statistics_t uncached_freed;
+	rpmalloc_global_statistics(&uncached_freed);
+	if (uncached_freed.active != uncached_start.active)
+		return test_fail("Active memory not back at its value before a huge block once the block is unmapped");
+#endif
+
+	rpmalloc_finalize();
+	printf("Active statistics tests passed\n");
+#endif
+	return 0;
+}
+
+#define DUMP_RACE_BLOCK_COUNT 65536
+
+typedef struct dump_race_arg_t {
+	void* block[2][DUMP_RACE_BLOCK_COUNT];
+	atomic_long round_ready;
+	atomic_long round_done;
+	atomic_int stop;
+	long round_count;
+	int cpu;
+	int failed;
+	FILE* file;
+} dump_race_arg_t;
+
+static dump_race_arg_t dump_race_arg;
+
+//! Pin the owner and the dumping thread to one CPU on Linux, so the owner runs while the dump is preempted inside its
+//  walk: unpinned, that depends on the machine load
+static void
+dump_race_pin(const dump_race_arg_t* arg) {
+#if defined(__linux__)
+	if (arg->cpu < 0)
+		return;
+	cpu_set_t mask;
+	CPU_ZERO(&mask);
+	CPU_SET(arg->cpu, &mask);
+	sched_setaffinity(0, sizeof(mask), &mask);
+#else
+	(void)sizeof(arg);
+#endif
+}
+
+static void
+dump_race_owner_thread(void* argp) {
+	// Each round fills blocks with program data and hands them to the freeing thread. The freed blocks go to the
+	// heap level list of full pages, and the next round collects them and writes over their links
+	dump_race_arg_t* arg = argp;
+	dump_race_pin(arg);
+	rpmalloc_thread_initialize();
+	for (long round = 0; (round < arg->round_count) && !atomic_load(&arg->stop); ++round) {
+		while ((atomic_load(&arg->round_done) < (round - 2)) && !atomic_load(&arg->stop))
+			thread_yield();
+		void** block = arg->block[round & 1];
+		for (unsigned int iblock = 0; iblock < DUMP_RACE_BLOCK_COUNT; ++iblock) {
+			block[iblock] = rpmalloc(16);
+			if (!block[iblock]) {
+				arg->failed = 1;
+				atomic_store(&arg->stop, 1);
+				break;
+			}
+			memset(block[iblock], 0x41, 16);
+		}
+		atomic_store(&arg->round_ready, round);
+		while ((atomic_load(&arg->round_done) < (round - 1)) && !atomic_load(&arg->stop))
+			thread_yield();
+	}
+	while ((atomic_load(&arg->round_done) < (arg->round_count - 1)) && !atomic_load(&arg->stop))
+		thread_yield();
+	rpmalloc_thread_finalize();
+}
+
+static void
+dump_race_free_thread(void* argp) {
+	dump_race_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	for (long round = 0; round < arg->round_count; ++round) {
+		while ((atomic_load(&arg->round_ready) < round) && !atomic_load(&arg->stop))
+			thread_yield();
+		if (atomic_load(&arg->stop))
+			break;
+		void** block = arg->block[round & 1];
+		for (unsigned int iblock = 0; iblock < DUMP_RACE_BLOCK_COUNT; ++iblock)
+			rpfree(block[iblock]);
+		atomic_store(&arg->round_done, round);
+	}
+	rpmalloc_thread_finalize();
+}
+
+static void
+dump_race_dump_thread(void* argp) {
+	dump_race_arg_t* arg = argp;
+	dump_race_pin(arg);
+	while (!atomic_load(&arg->stop)) {
+		rewind(arg->file);
+		rpmalloc_dump_statistics(arg->file);
+	}
+	rpmalloc_thread_finalize();
+}
+
+static int
+test_dump_statistics_concurrent(void) {
+	// rpmalloc_dump_statistics while other threads free blocks into the full pages of a heap and its owner collects
+	// them and writes program data over them. The leak detection of the dump counted the heap level lists of freed
+	// blocks by following their links, which then pointed into program data
+	rpmalloc_initialize(0);
+	dump_race_arg_t* arg = &dump_race_arg;
+	memset(arg, 0, sizeof(dump_race_arg_t));
+	atomic_store(&arg->round_ready, -1);
+	atomic_store(&arg->round_done, -1);
+	arg->round_count = (long)test_scale(64);
+	arg->cpu = -1;
+#if defined(__linux__)
+	cpu_set_t mask;
+	CPU_ZERO(&mask);
+	if (!sched_getaffinity(0, sizeof(mask), &mask)) {
+		for (int icpu = 0; (icpu < CPU_SETSIZE) && (arg->cpu < 0); ++icpu) {
+			if (CPU_ISSET(icpu, &mask))
+				arg->cpu = icpu;
+		}
+	}
+#endif
+	arg->file = tmpfile();
+	if (!arg->file)
+		return test_fail("Unable to create temporary file");
+	thread_arg owner_arg = {dump_race_owner_thread, arg};
+	thread_arg free_arg = {dump_race_free_thread, arg};
+	thread_arg dump_arg = {dump_race_dump_thread, arg};
+	uintptr_t dump_thread = thread_run(&dump_arg);
+	uintptr_t owner_thread = thread_run(&owner_arg);
+	uintptr_t free_thread = thread_run(&free_arg);
+	thread_join(owner_thread);
+	thread_join(free_thread);
+	atomic_store(&arg->stop, 1);
+	thread_join(dump_thread);
+	fclose(arg->file);
+	if (arg->failed)
+		return test_fail("Allocation failed in concurrent statistics dump test");
+	rpmalloc_finalize();
+	printf("Concurrent statistics dump tests passed\n");
 	return 0;
 }
 
@@ -8474,6 +8763,10 @@ test_run(int argc, char** argv) {
 		return -1;
 #endif
 	if (test_thread_statistics())
+		return -1;
+	if (test_active_statistics())
+		return -1;
+	if (test_dump_statistics_concurrent())
 		return -1;
 	if (test_page_decommit())
 		return -1;
