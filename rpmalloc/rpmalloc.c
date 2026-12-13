@@ -955,6 +955,12 @@ struct heap_t {
 	//! Live huge blocks the heap allocated. Any thread frees a huge block and lowers the count through the heap of
 	//  its span, so it is atomic, and it stays with the heap when the heap is released or reused like size_use
 	atomic_size_t huge_block_count;
+#if ENABLE_LEAK_DETECTION
+	//! Blocks in the heap level thread free lists, raised before a push and lowered once a collect took them, so it
+	//  never reads below the list sizes. The leak detection reads it, as the owner hands collected blocks back to the
+	//  program, which overwrites their links, while a walk of the lists would follow them
+	atomic_size_t thread_free_count;
+#endif
 #endif
 };
 
@@ -2504,6 +2510,9 @@ heap_put_thread_free_block(page_t* page, block_t* block) {
 			return;
 		}
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_fetch_add_explicit(&heap->thread_free_count, 1, memory_order_relaxed);
+#endif
 	atomic_uintptr_t* list = &heap->thread_free[page->page_type];
 	uintptr_t prev_head = atomic_load_explicit(list, memory_order_relaxed);
 	block->next = (void*)prev_head;
@@ -2604,6 +2613,11 @@ heap_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 			return;
 		}
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_fetch_add_explicit(&heap->thread_free_count, count, memory_order_relaxed);
+#else
+	(void)sizeof(count);
+#endif
 	atomic_uintptr_t* list = &heap->thread_free[page->page_type];
 	uintptr_t prev_head = atomic_load_explicit(list, memory_order_relaxed);
 	uint32_t spin = 0;
@@ -5096,6 +5110,9 @@ heap_collect_thread_free(heap_t* heap) {
 			continue;
 		block_t* block = (block_t*)atomic_exchange_explicit(&heap->thread_free[itype], 0, memory_order_acquire);
 		page_t* block_page = block ? block_get_page(block) : 0;
+#if ENABLE_LEAK_DETECTION
+		size_t taken = 0;
+#endif
 		while (block) {
 			block_t* last = block;
 			block_t* next_block = block->next;
@@ -5109,6 +5126,9 @@ heap_collect_thread_free(heap_t* heap) {
 				next_block = next_block->next;
 				++count;
 			}
+#if ENABLE_LEAK_DETECTION
+			taken += count;
+#endif
 			if (EXPECTED(block_page->heap == heap))
 				page_put_thread_free_run(block_page, block, last, count);
 			else
@@ -5116,6 +5136,9 @@ heap_collect_thread_free(heap_t* heap) {
 			block = next_block;
 			block_page = next_page;
 		}
+#if ENABLE_LEAK_DETECTION
+		atomic_fetch_sub_explicit(&heap->thread_free_count, taken, memory_order_relaxed);
+#endif
 	}
 }
 
@@ -5954,6 +5977,9 @@ heap_reset(heap_t* heap) {
 		}
 		atomic_store_explicit(&heap->thread_free[itype], 0, memory_order_relaxed);
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_store_explicit(&heap->thread_free_count, 0, memory_order_relaxed);
+#endif
 	if (decommit_policy == RPMALLOC_DECOMMIT_DEFAULT) {
 		uint32_t delay = heap_page_decommit_delay(heap, now);
 		for (uint32_t itype = 0; itype < 4; ++itype) {
@@ -5999,6 +6025,9 @@ heap_free_all(heap_t* heap) {
 		heap->page_free_overflow_ms[itype] = 0;
 		atomic_store_explicit(&heap->thread_free[itype], 0, memory_order_release);
 	}
+#if ENABLE_LEAK_DETECTION
+	atomic_store_explicit(&heap->thread_free_count, 0, memory_order_relaxed);
+#endif
 	atomic_store_explicit(&heap->page_pending, 0, memory_order_release);
 	heap->page_commit_credit = 0;
 	span_t* span = heap->span_full;
@@ -6749,7 +6778,9 @@ span_deferred_block_count(span_t* span) {
 
 //! Blocks other threads freed that still wait in the heap level lists of full pages or the page thread free lists.
 //  They stay counted in alloc_current until their heap collects them, so the outstanding count less these is the
-//  blocks not freed. Huge blocks are freed at once and never wait
+//  blocks not freed. Huge blocks are freed at once and never wait. The heap level lists are read from their count,
+//  the spans of a heap are walked and must not be unmapped meanwhile by rpmalloc_heap_free_all, or by
+//  heap_release_trim freeing all of a first class heap with its own memory interface or page name
 static long long
 statistics_pending_deferred_blocks(void) {
 	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
@@ -6761,12 +6792,8 @@ statistics_pending_deferred_blocks(void) {
 	long long deferred = 0;
 	for (int ilist = 0; ilist < HEAP_LIST_COUNT; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
+			deferred += (long long)atomic_load_explicit(&heap->thread_free_count, memory_order_relaxed);
 			for (uint32_t itype = 0; itype < 4; ++itype) {
-				block_t* block = (block_t*)atomic_load_explicit(&heap->thread_free[itype], memory_order_relaxed);
-				while (block) {
-					++deferred;
-					block = block->next;
-				}
 				if (heap->span_partial[itype])
 					deferred += span_deferred_block_count(heap->span_partial[itype]);
 			}
@@ -7385,7 +7412,9 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 #endif
 }
 
-//! The per heap counters are summed over the heaps in use while their threads may update them, a best effort snapshot
+//! The per heap counters are summed over the heaps in use while their threads may update them, a best effort snapshot.
+//  The leak detection walks the heap lists, which threads change under the heap lock, so it is read in the lock and
+//  printed after
 void
 rpmalloc_dump_statistics(void* file) {
 #if ENABLE_STATISTICS
@@ -7407,16 +7436,15 @@ rpmalloc_dump_statistics(void* file) {
 	        (unsigned long long)atomic_load_explicit(&global_statistics.huge_alloc_peak, memory_order_relaxed));
 	fprintf(file, "Heaps in use:        %llu\n",
 	        (unsigned long long)atomic_load_explicit(&global_statistics.heap_count, memory_order_relaxed));
-#if ENABLE_LEAK_DETECTION
-	fprintf(file, "Outstanding blocks:  %lld\n",
-	        statistics_outstanding_blocks() - statistics_pending_deferred_blocks());
-#endif
 
 	heap_size_use_t size_use[SIZE_CLASS_COUNT];
 	memset(size_use, 0, sizeof(size_use));
 	uint64_t span_map_calls[5];
 	memset(span_map_calls, 0, sizeof(span_map_calls));
 	heap_lock_acquire();
+#if ENABLE_LEAK_DETECTION
+	long long outstanding = statistics_outstanding_blocks() - statistics_pending_deferred_blocks();
+#endif
 	for (heap_t* heap = global_heap_used; heap; heap = heap->next) {
 		for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
 			size_use[iclass].alloc_current += heap->size_use[iclass].alloc_current;
@@ -7428,6 +7456,9 @@ rpmalloc_dump_statistics(void* file) {
 			span_map_calls[itype] += heap->span_map_calls[itype];
 	}
 	heap_lock_release();
+#if ENABLE_LEAK_DETECTION
+	fprintf(file, "Outstanding blocks:  %lld\n", outstanding);
+#endif
 
 	fprintf(file, "SizeClass  CurAlloc PeakAlloc  TotAlloc   TotFree BlockSize\n");
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {

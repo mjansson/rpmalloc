@@ -48,6 +48,7 @@
 #include <sys/mman.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#include <sched.h>
 #endif
 #include <pthread.h>
 #endif
@@ -3700,6 +3701,137 @@ test_active_statistics(void) {
 	rpmalloc_finalize();
 	printf("Active statistics tests passed\n");
 #endif
+	return 0;
+}
+
+#define DUMP_RACE_BLOCK_COUNT 65536
+
+typedef struct dump_race_arg_t {
+	void* block[2][DUMP_RACE_BLOCK_COUNT];
+	atomic_long round_ready;
+	atomic_long round_done;
+	atomic_int stop;
+	long round_count;
+	int cpu;
+	int failed;
+	FILE* file;
+} dump_race_arg_t;
+
+static dump_race_arg_t dump_race_arg;
+
+//! Pin the owner and the dumping thread to one CPU on Linux, so the owner runs while the dump is preempted inside its
+//  walk: unpinned, that depends on the machine load
+static void
+dump_race_pin(const dump_race_arg_t* arg) {
+#if defined(__linux__)
+	if (arg->cpu < 0)
+		return;
+	cpu_set_t mask;
+	CPU_ZERO(&mask);
+	CPU_SET(arg->cpu, &mask);
+	sched_setaffinity(0, sizeof(mask), &mask);
+#else
+	(void)sizeof(arg);
+#endif
+}
+
+static void
+dump_race_owner_thread(void* argp) {
+	// Each round fills blocks with program data and hands them to the freeing thread. The freed blocks go to the
+	// heap level list of full pages, and the next round collects them and writes over their links
+	dump_race_arg_t* arg = argp;
+	dump_race_pin(arg);
+	rpmalloc_thread_initialize();
+	for (long round = 0; (round < arg->round_count) && !atomic_load(&arg->stop); ++round) {
+		while ((atomic_load(&arg->round_done) < (round - 2)) && !atomic_load(&arg->stop))
+			thread_yield();
+		void** block = arg->block[round & 1];
+		for (unsigned int iblock = 0; iblock < DUMP_RACE_BLOCK_COUNT; ++iblock) {
+			block[iblock] = rpmalloc(16);
+			if (!block[iblock]) {
+				arg->failed = 1;
+				atomic_store(&arg->stop, 1);
+				break;
+			}
+			memset(block[iblock], 0x41, 16);
+		}
+		atomic_store(&arg->round_ready, round);
+		while ((atomic_load(&arg->round_done) < (round - 1)) && !atomic_load(&arg->stop))
+			thread_yield();
+	}
+	while ((atomic_load(&arg->round_done) < (arg->round_count - 1)) && !atomic_load(&arg->stop))
+		thread_yield();
+	rpmalloc_thread_finalize();
+}
+
+static void
+dump_race_free_thread(void* argp) {
+	dump_race_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	for (long round = 0; round < arg->round_count; ++round) {
+		while ((atomic_load(&arg->round_ready) < round) && !atomic_load(&arg->stop))
+			thread_yield();
+		if (atomic_load(&arg->stop))
+			break;
+		void** block = arg->block[round & 1];
+		for (unsigned int iblock = 0; iblock < DUMP_RACE_BLOCK_COUNT; ++iblock)
+			rpfree(block[iblock]);
+		atomic_store(&arg->round_done, round);
+	}
+	rpmalloc_thread_finalize();
+}
+
+static void
+dump_race_dump_thread(void* argp) {
+	dump_race_arg_t* arg = argp;
+	dump_race_pin(arg);
+	while (!atomic_load(&arg->stop)) {
+		rewind(arg->file);
+		rpmalloc_dump_statistics(arg->file);
+	}
+	rpmalloc_thread_finalize();
+}
+
+static int
+test_dump_statistics_concurrent(void) {
+	// rpmalloc_dump_statistics while other threads free blocks into the full pages of a heap and its owner collects
+	// them and writes program data over them. The leak detection of the dump counted the heap level lists of freed
+	// blocks by following their links, which then pointed into program data
+	rpmalloc_initialize(0);
+	dump_race_arg_t* arg = &dump_race_arg;
+	memset(arg, 0, sizeof(dump_race_arg_t));
+	atomic_store(&arg->round_ready, -1);
+	atomic_store(&arg->round_done, -1);
+	arg->round_count = (long)test_scale(64);
+	arg->cpu = -1;
+#if defined(__linux__)
+	cpu_set_t mask;
+	CPU_ZERO(&mask);
+	if (!sched_getaffinity(0, sizeof(mask), &mask)) {
+		for (int icpu = 0; (icpu < CPU_SETSIZE) && (arg->cpu < 0); ++icpu) {
+			if (CPU_ISSET(icpu, &mask))
+				arg->cpu = icpu;
+		}
+	}
+#endif
+	arg->file = tmpfile();
+	if (!arg->file)
+		return test_fail("Unable to create temporary file");
+	thread_arg owner_arg = {dump_race_owner_thread, arg};
+	thread_arg free_arg = {dump_race_free_thread, arg};
+	thread_arg dump_arg = {dump_race_dump_thread, arg};
+	uintptr_t dump_thread = thread_run(&dump_arg);
+	uintptr_t owner_thread = thread_run(&owner_arg);
+	uintptr_t free_thread = thread_run(&free_arg);
+	thread_join(owner_thread);
+	thread_join(free_thread);
+	atomic_store(&arg->stop, 1);
+	thread_join(dump_thread);
+	fclose(arg->file);
+	if (arg->failed)
+		return test_fail("Allocation failed in concurrent statistics dump test");
+	rpmalloc_finalize();
+	printf("Concurrent statistics dump tests passed\n");
 	return 0;
 }
 
@@ -8633,6 +8765,8 @@ test_run(int argc, char** argv) {
 	if (test_thread_statistics())
 		return -1;
 	if (test_active_statistics())
+		return -1;
+	if (test_dump_statistics_concurrent())
 		return -1;
 	if (test_page_decommit())
 		return -1;
