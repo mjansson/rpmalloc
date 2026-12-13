@@ -424,6 +424,15 @@ test_alloc(void) {
 #if RPMALLOC_TEST_OVERRIDE
 extern void*
 rpreallocarray(void* ptr, size_t count, size_t size);
+
+extern int
+rpreallocarr(void* ptrp, size_t count, size_t size);
+
+extern void*
+rpvalloc(size_t size);
+
+extern void*
+rppvalloc(size_t size);
 #endif
 
 //! Allocate and free blocks of the given size with the requested bytes set, so the next allocation of the
@@ -541,6 +550,180 @@ test_mul_overflow(void) {
 	rpmalloc_finalize();
 
 	printf("Multiplication overflow tests passed\n");
+
+	return 0;
+}
+
+//! Check that an allocation of a size above the size limit returned null with errno ENOMEM, clearing errno for the
+//  next check
+static int
+test_size_limit_failed(void* result) {
+	int failed = !result && (errno == ENOMEM);
+	errno = 0;
+	return failed;
+}
+
+static void
+test_size_limit_fill(unsigned char* block, size_t size) {
+	for (size_t ofs = 0; ofs < size; ofs += 61)
+		block[ofs] = (unsigned char)(ofs >> 6);
+}
+
+static int
+test_size_limit_kept(unsigned char* block, size_t size, size_t usable) {
+	if (rpmalloc_usable_size(block) != usable)
+		return 0;
+	for (size_t ofs = 0; ofs < size; ofs += 61) {
+		if (block[ofs] != (unsigned char)(ofs >> 6))
+			return 0;
+	}
+	return 1;
+}
+
+static int
+test_size_limit(void) {
+	// A size above PTRDIFF_MAX fails with ENOMEM in every build and a reallocation leaves the block as it was, with
+	// RPMALLOC_GROW_OR_FAIL too. Sizes in the top 256MiB of size_t wrapped around in the huge block size computation,
+	// returning a small block or crashing, and with ENABLE_VALIDATE_ARGS a reallocation returned the old block.
+	// Volatile so the compiler cannot reject the sizes at compile time
+	volatile size_t sizes[3];
+	sizes[0] = SIZE_MAX;
+	sizes[1] = SIZE_MAX - (256 * 1024 * 1024);
+	sizes[2] = (size_t)PTRDIFF_MAX + 1;
+	static const size_t alignments[] = {0, 16, 64, 4096};
+	static const unsigned int realloc_flags[] = {0, RPMALLOC_GROW_OR_FAIL};
+	const size_t small_size = 100;
+	const size_t huge_size = 8 * 1024 * 1024;
+
+#if RPMALLOC_TEST_OVERRIDE
+	// The standard library functions are called through pointers the compiler cannot see through. It takes their
+	// errno as unchanged with -fno-math-errno, part of -ffast-math, removes an allocation only compared to null as
+	// successful, and warns of a use after free of a block whose reallocation failed
+	void* (*volatile std_malloc)(size_t) = malloc;
+	void* (*volatile std_calloc)(size_t, size_t) = calloc;
+	void* (*volatile std_realloc)(void*, size_t) = realloc;
+#if defined(__linux__)
+	void* (*volatile std_aligned_alloc)(size_t, size_t) = aligned_alloc;
+#endif
+#endif
+
+	rpmalloc_initialize(0);
+	unsigned char* small = rpmalloc(small_size);
+	unsigned char* huge = rpmalloc(huge_size);
+	if (!small || !huge)
+		return test_fail("Allocation failed");
+	test_size_limit_fill(small, small_size);
+	test_size_limit_fill(huge, huge_size);
+	size_t small_usable = rpmalloc_usable_size(small);
+	size_t huge_usable = rpmalloc_usable_size(huge);
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	unsigned char* heap_small = rpmalloc_heap_alloc(heap, small_size);
+	unsigned char* heap_huge = rpmalloc_heap_alloc(heap, huge_size);
+	if (!heap_small || !heap_huge)
+		return test_fail("Heap allocation failed");
+	test_size_limit_fill(heap_small, small_size);
+	test_size_limit_fill(heap_huge, huge_size);
+	size_t heap_small_usable = rpmalloc_usable_size(heap_small);
+	size_t heap_huge_usable = rpmalloc_usable_size(heap_huge);
+#endif
+
+	errno = 0;
+	for (size_t isize = 0; isize < sizeof(sizes) / sizeof(sizes[0]); ++isize) {
+		size_t size = sizes[isize];
+		if (!test_size_limit_failed(rpmalloc(size)) || !test_size_limit_failed(rpzalloc(size)) ||
+		    !test_size_limit_failed(rpcalloc(1, size)))
+			return test_fail("Allocation above the size limit did not fail with ENOMEM");
+		if (!test_size_limit_failed(rprealloc(0, size)))
+			return test_fail("Reallocation of null above the size limit did not fail with ENOMEM");
+		if (!test_size_limit_failed(rprealloc(small, size)) || !test_size_limit_kept(small, small_size, small_usable))
+			return test_fail("Reallocation above the size limit did not fail with ENOMEM keeping the block");
+		if (!test_size_limit_failed(rprealloc(huge, size)) || !test_size_limit_kept(huge, huge_size, huge_usable))
+			return test_fail("Huge block reallocation above the size limit did not fail with ENOMEM keeping the block");
+		for (size_t ialign = 0; ialign < sizeof(alignments) / sizeof(alignments[0]); ++ialign) {
+			size_t alignment = alignments[ialign];
+			if (!test_size_limit_failed(rpaligned_alloc(alignment, size)) ||
+			    !test_size_limit_failed(rpaligned_zalloc(alignment, size)) ||
+			    !test_size_limit_failed(rpaligned_calloc(alignment, 1, size)) ||
+			    !test_size_limit_failed(rpmemalign(alignment, size)))
+				return test_fail("Aligned allocation above the size limit did not fail with ENOMEM");
+			for (size_t iflags = 0; iflags < sizeof(realloc_flags) / sizeof(realloc_flags[0]); ++iflags) {
+				unsigned int flags = realloc_flags[iflags];
+				if (!test_size_limit_failed(rpaligned_realloc(0, alignment, size, 0, flags)))
+					return test_fail("Aligned reallocation of null above the size limit did not fail with ENOMEM");
+				if (!test_size_limit_failed(rpaligned_realloc(small, alignment, size, 0, flags)) ||
+				    !test_size_limit_kept(small, small_size, small_usable))
+					return test_fail("Aligned reallocation above the size limit did not fail keeping the block");
+				if (!test_size_limit_failed(rpaligned_realloc(huge, alignment, size, 0, flags)) ||
+				    !test_size_limit_kept(huge, huge_size, huge_usable))
+					return test_fail("Aligned huge reallocation above the size limit did not fail keeping the block");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+				if (!test_size_limit_failed(rpmalloc_heap_aligned_realloc(heap, heap_small, alignment, size, flags)) ||
+				    !test_size_limit_kept(heap_small, small_size, heap_small_usable) ||
+				    !test_size_limit_failed(rpmalloc_heap_aligned_realloc(heap, heap_huge, alignment, size, flags)) ||
+				    !test_size_limit_kept(heap_huge, huge_size, heap_huge_usable))
+					return test_fail("Heap aligned reallocation above the size limit did not fail keeping the block");
+#endif
+			}
+			if (alignment >= sizeof(void*)) {
+				void* result = 0;
+				if ((rpposix_memalign(&result, alignment, size) != ENOMEM) || result)
+					return test_fail("Aligned allocation above the size limit did not fail with ENOMEM");
+				errno = 0;
+			}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+			if (!test_size_limit_failed(rpmalloc_heap_aligned_alloc(heap, alignment, size)) ||
+			    !test_size_limit_failed(rpmalloc_heap_aligned_zalloc(heap, alignment, size)) ||
+			    !test_size_limit_failed(rpmalloc_heap_aligned_calloc(heap, alignment, 1, size)))
+				return test_fail("Heap aligned allocation above the size limit did not fail with ENOMEM");
+#endif
+		}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		if (!test_size_limit_failed(rpmalloc_heap_alloc(heap, size)) ||
+		    !test_size_limit_failed(rpmalloc_heap_calloc(heap, 1, size)) ||
+		    !test_size_limit_failed(rpmalloc_heap_realloc(heap, 0, size, 0)))
+			return test_fail("Heap allocation above the size limit did not fail with ENOMEM");
+		for (size_t iflags = 0; iflags < sizeof(realloc_flags) / sizeof(realloc_flags[0]); ++iflags) {
+			unsigned int flags = realloc_flags[iflags];
+			if (!test_size_limit_failed(rpmalloc_heap_realloc(heap, heap_small, size, flags)) ||
+			    !test_size_limit_kept(heap_small, small_size, heap_small_usable) ||
+			    !test_size_limit_failed(rpmalloc_heap_realloc(heap, heap_huge, size, flags)) ||
+			    !test_size_limit_kept(heap_huge, huge_size, heap_huge_usable))
+				return test_fail("Heap reallocation above the size limit did not fail with ENOMEM keeping the block");
+		}
+#endif
+#if RPMALLOC_TEST_OVERRIDE
+		if (!test_size_limit_failed(std_malloc(size)) || !test_size_limit_failed(std_calloc(1, size)) ||
+		    !test_size_limit_failed(rpvalloc(size)) || !test_size_limit_failed(rppvalloc(size)))
+			return test_fail("Standard library allocation above the size limit did not fail with ENOMEM");
+#if defined(__linux__)
+		if (!test_size_limit_failed(std_aligned_alloc(64, size)) ||
+		    !test_size_limit_failed(std_aligned_alloc(4096, size)))
+			return test_fail("Standard library aligned allocation above the size limit did not fail with ENOMEM");
+#endif
+		if (!test_size_limit_failed(std_realloc(small, size)) ||
+		    !test_size_limit_kept(small, small_size, small_usable) ||
+		    !test_size_limit_failed(rpreallocarray(small, 1, size)) ||
+		    !test_size_limit_kept(small, small_size, small_usable))
+			return test_fail("Standard library reallocation above the size limit did not fail keeping the block");
+		void* array = small;
+		if ((rpreallocarr(&array, 1, size) != ENOMEM) || (array != small) ||
+		    !test_size_limit_kept(small, small_size, small_usable))
+			return test_fail("Standard library reallocation above the size limit did not fail keeping the block");
+		errno = 0;
+#endif
+	}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_free(heap, heap_small);
+	rpmalloc_heap_free(heap, heap_huge);
+	rpmalloc_heap_release(heap);
+#endif
+	rpfree(small);
+	rpfree(huge);
+	rpmalloc_finalize();
+
+	printf("Size limit tests passed\n");
 
 	return 0;
 }
@@ -4828,13 +5011,6 @@ test_remote_free_flush(void) {
 	// that frees into medium large pages are not chained and that the owner reuses the blocks. The
 	// outstanding block count is only available with leak detection, otherwise only the free paths are
 	// exercised
-	// Start from unmapped heaps and pages, so no page holds aligned blocks from earlier tests, which take
-	// the aligned free path instead of being chained. The override build cannot unmap at finalize, and it
-	// has no outstanding block count to check either
-	rpmalloc_config_t config = {0};
-	config.unmap_on_finalize = 1;
-	rpmalloc_initialize_config(0, &config);
-	rpmalloc_finalize();
 	rpmalloc_initialize(0);
 
 	enum { BLOCKS = 4000 };
@@ -9902,6 +10078,8 @@ test_run(int argc, char** argv) {
 	if (test_realloc())
 		return -1;
 	if (test_mul_overflow())
+		return -1;
+	if (test_size_limit())
 		return -1;
 	if (test_superalign())
 		return -1;

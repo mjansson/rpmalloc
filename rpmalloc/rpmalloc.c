@@ -154,7 +154,8 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 //////
 
 #ifndef ENABLE_VALIDATE_ARGS
-//! Validate the size and alignment arguments of the public entry points
+//! Validate that the alignment arguments above 16 bytes of the public entry points are powers of two, sizes are
+//  checked in every build
 #define ENABLE_VALIDATE_ARGS 0
 #endif
 #ifndef ENABLE_ASSERTS
@@ -224,6 +225,9 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #define MEDIUM_SMALL_BLOCK_SIZE_LIMIT (32 * 1024)
 #define MEDIUM_LARGE_BLOCK_SIZE_LIMIT (256 * 1024)
 #define LARGE_BLOCK_SIZE_LIMIT (2 * 1024 * 1024)
+//! Larger sizes fail with ENOMEM in every build, as in glibc, before the huge block size arithmetic, whose rounding up
+//  to the page and span size wraps around for a size close to SIZE_MAX
+#define HUGE_BLOCK_SIZE_LIMIT ((size_t)PTRDIFF_MAX)
 
 #define SMALL_SIZE_CLASS_COUNT 73
 #define MEDIUM_SMALL_SIZE_CLASS_COUNT 12
@@ -270,12 +274,6 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 //  page structures when mapped
 #define SPAN_METADATA_COMMIT_CHUNK (64 * 1024)
 #define SPAN_METADATA_COMMIT_INITIAL (SPAN_PAGE_ARRAY_OFFSET + SPAN_METADATA_COMMIT_CHUNK)
-
-#if ENABLE_VALIDATE_ARGS
-//! Maximum allocation size to avoid integer overflow
-#undef  MAX_ALLOC_SIZE
-#define MAX_ALLOC_SIZE (((size_t)-1) - SPAN_SIZE)
-#endif
 
 ////////////
 ///
@@ -790,10 +788,6 @@ struct page_t {
 	uint16_t size_class;
 	//! Kept out of the flag word so reading it never waits on the byte stores of flag updates
 	uint16_t page_type;
-	//! Set if the page holds aligned blocks. Cross-thread frees read it while the owner, the only writer, updates
-	//  this flag word. The word is naturally aligned and the flag monotonic, so the race is benign, but
-	//  ThreadSanitizer reports it, see test/tsan-suppressions.txt
-	uint32_t has_aligned_block : 1;
 	//! Copy of the span flag, set if the pages commit on demand and may be decommitted. Captured at map time so it
 	//  survives a config change across a finalize/initialize
 	uint32_t commit_on_demand : 1;
@@ -822,10 +816,9 @@ typedef struct page_slot_t {
 	//  feeds a predicted branch, so its load gets the cheaper address computation
 	page_t* page;
 	//! Fast free key: the owning heap with the low bit set while the page takes the fast free path (not full, huge
-	//  or orphaned, and holding no aligned blocks), zero otherwise. Heaps are aligned, so the key of another heap or
-	//  the low bit alone of a thread without a heap never matches, and the fast path checks ownership and
-	//  eligibility with one compare. Threads freeing into the page read it while the owner updates it, and never
-	//  find their own heap in it
+	//  or orphaned), zero otherwise. Heaps are aligned, so the key of another heap or the low bit alone of a thread
+	//  without a heap never matches, and the fast path checks ownership and eligibility with one compare. Threads
+	//  freeing into the page read it while the owner updates it, and never find their own heap in it
 	atomic_uintptr_t key;
 } page_slot_t;
 
@@ -2288,12 +2281,6 @@ page_block_to_thread_free_list(page_t* page, uint32_t block_offset, uint32_t lis
 	return ((uint64_t)list_count << 32ULL) | (uint64_t)block_offset;
 }
 
-static inline block_t*
-page_block_realign(page_t* page, block_t* block) {
-	uint32_t block_offset = page_block_offset(page, block);
-	return pointer_offset(block, -(int32_t)(block_offset % page->block_size));
-}
-
 static block_t*
 page_get_local_free_block(page_t* page) {
 	block_t* block = page->local_free;
@@ -2431,8 +2418,7 @@ page_full_to_available(page_t* page) {
 		head->prev = page;
 	heap->page_available[page->size_class] = page;
 	page->is_full = 0;
-	if (page->has_aligned_block == 0)
-		page_set_key(page, page_key(heap));
+	page_set_key(page, page_key(heap));
 	unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	atomic_store_explicit(&page->thread_free, token & THREAD_FREE_QUEUED, memory_order_release);
 }
@@ -3679,17 +3665,6 @@ span_deallocate_huge(span_t* span) {
 	global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 }
 
-//! Free a block of a page holding aligned blocks, from a pointer that may be past the block start. Kept out of
-//  line like span_deallocate_huge
-static NOINLINE void
-span_deallocate_aligned_block(page_t* page, void* block) {
-	block = page_block_realign(page, block);
-	if (page_is_thread_heap(page))
-		page_put_local_free_block(page, block);
-	else
-		page_put_thread_free_block(page, block);
-}
-
 //! Generic free path, for the frees the fast path of block_deallocate_heap does not take. This is
 //  span_deallocate_block, or span_deallocate_block_unchecked wrapped by it in assert builds with first class heaps.
 //  The second cross-thread free in a row into a page can begin a chain in the thread context (see
@@ -3701,11 +3676,6 @@ static NOINLINE ENTRY_ALIGNED void
 SPAN_DEALLOCATE_BLOCK(page_t* page, void* block) {
 	if (UNEXPECTED(page->page_type == PAGE_HUGE)) {
 		span_deallocate_huge(page_get_span(page));
-		return;
-	}
-
-	if (UNEXPECTED(page->has_aligned_block)) {
-		span_deallocate_aligned_block(page, block);
 		return;
 	}
 
@@ -3771,9 +3741,9 @@ block_get_span(block_t* block) {
 
 //! Free a block. The owned heap is a first class heap the caller owns and allocated the block from, or null for the
 //  thread heap. The fast path takes a block whose slot key matches the owned heap, which it does only while that heap
-//  owns the page and the page is not full, not huge and holds no aligned block. Key and page load from one slot
-//  table entry, so the check does not wait on a load of the page structure. The thread heap is read after those
-//  loads are issued: thread local storage access is a call on some platforms, and loads do not move across it
+//  owns the page and the page is not full and not huge. Key and page load from one slot table entry, so the check
+//  does not wait on a load of the page structure. The thread heap is read after those loads are issued: thread local
+//  storage access is a call on some platforms, and loads do not move across it
 static inline void
 block_deallocate_heap(block_t* block, heap_t* owned_heap) {
 	page_slot_t* slot = block_get_slot(block);
@@ -5294,8 +5264,7 @@ heap_adopt_orphan_page(heap_t* heap, page_t* page) {
 	if (head)
 		head->prev = page;
 	heap->page_available[size_class] = page;
-	if (page->has_aligned_block == 0)
-		page_set_key(page, page_key(heap));
+	page_set_key(page, page_key(heap));
 	unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	test_yield_point();
 	while (!atomic_compare_exchange_weak_explicit(&page->thread_free, &token, token & ~THREAD_FREE_QUEUED,
@@ -5401,7 +5370,6 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	page->local_free = 0;
 	page->is_full = 0;
 	page->is_free = 0;
-	page->has_aligned_block = 0;
 	page->local_reuse = 0;
 	page->remote_fed = 0;
 #if RPMALLOC_FIRST_CLASS_HEAPS
@@ -5883,10 +5851,15 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 	return ptr;
 }
 
-//! Huge block allocation path. A thread without a heap, not yet initialized or with its heap idle, takes its heap
-//  first, the allocation fails if the initialization failed or the heap block could not be mapped
+//! Huge block allocation path. A size above HUGE_BLOCK_SIZE_LIMIT fails with ENOMEM. A thread without a heap, not yet
+//  initialized or with its heap idle, takes its heap first, the allocation fails if the initialization failed or the
+//  heap block could not be mapped
 static NOINLINE RPMALLOC_ALLOCATOR void*
 heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
+	if (UNEXPECTED(size > HUGE_BLOCK_SIZE_LIMIT)) {
+		errno = ENOMEM;
+		return 0;
+	}
 	if (global_thread.chain_count != 0)
 		thread_free_chain_flush(&global_thread);
 	if (heap->id == 0) {
@@ -5940,26 +5913,40 @@ heap_allocate_block(heap_t* heap, size_t size, size_t zero_size) {
 	return heap_allocate_block_generic(heap, size, zero_size);
 }
 
+//! Over-allocate a huge block by the alignment and realign it, for a size above LARGE_BLOCK_SIZE_LIMIT with an
+//  alignment larger than HUGE_HEADER_SIZE. The over-allocation is always a huge block, whose free path finds the block
+//  start. A size above HUGE_BLOCK_SIZE_LIMIT, with any alignment, fails with ENOMEM before the alignment is added. The
+//  whole request is zeroed from the block start, which covers the realigned block and leaves fresh pages and mappings
+//  untouched. Out of line, so the natural alignment path does not pay for it
+static NOINLINE RPMALLOC_ALLOCATOR void*
+heap_allocate_block_realigned(heap_t* heap, size_t alignment, size_t size, unsigned int zero) {
+	if (UNEXPECTED(size > HUGE_BLOCK_SIZE_LIMIT)) {
+		errno = ENOMEM;
+		return 0;
+	}
+	size_t align_mask = alignment - 1;
+	block_t* block = heap_allocate_block(heap, size + alignment, zero ? (size + alignment) : 0);
+	if ((uintptr_t)block & align_mask) {
+		block = (void*)(((uintptr_t)block & ~(uintptr_t)align_mask) + alignment);
+		rpmalloc_assert(block_get_page(block)->page_type == PAGE_HUGE, "Realigned block not huge");
+	}
+	return block;
+}
+
 //! Allocate a block aligned to a power of two, zeroing the requested size if zero is set. The size rounded up to a
 //  multiple of the alignment, and at least the alignment, selects a class whose block size is a multiple of it: up
 //  to 1KiB every multiple of the granularity is a class, above that each power of two range has classes at multiples
 //  of a quarter of its lower bound, so a multiple of a larger alignment within the range is a class. Blocks are packed
 //  from a page start aligned to the page size, which is at least the block size, so the block is aligned without
 //  over-allocating and its page keeps the fast free path. A huge block starts HUGE_HEADER_SIZE past its span aligned
-//  mapping, aligned for any alignment up to that. Larger alignments of huge sizes over-allocate by the alignment and
-//  realign, zeroing the whole request from the block start, which covers the realigned block and leaves fresh pages
-//  and mappings untouched. A realigned block in a page of blocks flags the page to take the generic free path, which
-//  finds the block start; a huge block always takes it
+//  mapping, aligned for any alignment up to that. Larger alignments of huge sizes, and sizes above
+//  HUGE_BLOCK_SIZE_LIMIT, which the rounding up could wrap around, go to heap_allocate_block_realigned
 static RPMALLOC_ALLOCATOR void*
 heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigned int zero) {
 	if (alignment <= SMALL_GRANULARITY)
 		return heap_allocate_block(heap, size, zero ? size : 0);
 
 #if ENABLE_VALIDATE_ARGS
-	if ((size + alignment) < size) {
-		errno = EINVAL;
-		return 0;
-	}
 	if (alignment & (alignment - 1)) {
 		errno = EINVAL;
 		return 0;
@@ -5970,25 +5957,16 @@ heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigne
 		return 0;
 	}
 
-	size_t align_mask = alignment - 1;
-	size_t aligned_size = (size + align_mask) & ~align_mask;
-	if (aligned_size < alignment)
-		aligned_size = alignment;
-	if ((aligned_size >= size) && ((aligned_size <= LARGE_BLOCK_SIZE_LIMIT) || (alignment <= HUGE_HEADER_SIZE))) {
+	if ((size <= LARGE_BLOCK_SIZE_LIMIT) || ((alignment <= HUGE_HEADER_SIZE) && (size <= HUGE_BLOCK_SIZE_LIMIT))) {
+		size_t align_mask = alignment - 1;
+		size_t aligned_size = (size + align_mask) & ~align_mask;
+		if (aligned_size < alignment)
+			aligned_size = alignment;
 		block_t* block = heap_allocate_block(heap, aligned_size, zero ? size : 0);
 		rpmalloc_assert(!((uintptr_t)block & align_mask), "Natural block alignment internal failure");
 		return block;
 	}
-	block_t* block = heap_allocate_block(heap, size + alignment, zero ? (size + alignment) : 0);
-	if ((uintptr_t)block & align_mask) {
-		block = (void*)(((uintptr_t)block & ~(uintptr_t)align_mask) + alignment);
-		page_t* page = block_get_page(block);
-		if (page->page_type != PAGE_HUGE) {
-			page->has_aligned_block = 1;
-			page_set_key(page, PAGE_KEY_GENERIC);
-		}
-	}
-	return block;
+	return heap_allocate_block_realigned(heap, alignment, size, zero);
 }
 
 //! Grow a huge block in place within the address range of its mapping, which a reused cached mapping or a mapping
@@ -6172,31 +6150,25 @@ span_huge_remap(span_t* span, size_t size) {
 #endif
 
 //! Reallocate a block to at least size bytes, an old_size of zero meaning the usable size from the block pointer. A
-//  block that fits is kept without trying to save memory and returned from its block start, moving the content of an
-//  aligned block there. Only a page holding aligned blocks takes the division finding the block start. A huge block
-//  fits a size that stays huge, up to its capacity from the block start, and below half the capacity is shrunk in
-//  place, or moved if realigned within its mapping or the shrink fails. Anything else returns 0 with
-//  RPMALLOC_GROW_OR_FAIL, huge block growth in place included. A growth by at most 37.5% allocates 37.5% over the
-//  old size, so repeated small growths do not move the block every time. A huge block at its block start then grows
-//  in place, else into a cached mapping or by a remap, before the fallback to allocate, copy and free. A cached
-//  mapping is committed, so the copy faults in no page, while a remap faults in the grown range: with small pages
-//  that costs several times the copy for any growth, with transparent huge pages about as much only when the block
-//  at least doubles, so a smaller growth of such a block is remapped first
+//  block that fits is kept without trying to save memory and returned from its block start, moving the content of a
+//  block realigned within its huge mapping there. A huge block fits a size that stays huge, up to its capacity from
+//  the block start, and below half the capacity is shrunk in place, or moved if realigned within its mapping or the
+//  shrink fails. A size above HUGE_BLOCK_SIZE_LIMIT fails with ENOMEM. Anything else returns 0 with
+//  RPMALLOC_GROW_OR_FAIL, huge block growth in place included. A growth by at most 37.5% allocates 37.5% over the old
+//  size, so repeated small growths do not move the block every time. A huge block at its block start then grows in
+//  place, else into a cached mapping or by a remap, before the fallback to allocate, copy and free. A cached mapping is
+//  committed, so the copy faults in no page, while a remap faults in the grown range: with small pages that costs
+//  several times the copy for any growth, with transparent huge pages about as much only when the block at least
+//  doubles, so a smaller growth of such a block is remapped first
 static NOINLINE void*
 heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, unsigned int flags) {
 	if (block) {
 		page_t* page = block_get_page(block);
 		if (EXPECTED(page->page_type <= PAGE_LARGE)) {
-			void* block_origin = block;
-			if (UNEXPECTED(page->has_aligned_block))
-				block_origin = page_block_realign(page, block);
+			if ((size_t)page->block_size >= size)
+				return block;
 			if (!old_size)
-				old_size = (size_t)((ptrdiff_t)page->block_size - pointer_diff(block, block_origin));
-			if ((size_t)page->block_size >= size) {
-				if ((block != block_origin) && !(flags & RPMALLOC_NO_PRESERVE))
-					memmove(block_origin, block, old_size);
-				return block_origin;
-			}
+				old_size = page->block_size;
 		} else {
 			span_t* span = block_get_span(block);
 			void* block_start = pointer_offset(span, HUGE_HEADER_SIZE);
@@ -6221,6 +6193,10 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 		old_size = 0;
 	}
 
+	if (UNEXPECTED(size > HUGE_BLOCK_SIZE_LIMIT)) {
+		errno = ENOMEM;
+		return 0;
+	}
 	if (!!(flags & RPMALLOC_GROW_OR_FAIL))
 		return 0;
 
@@ -6265,7 +6241,8 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 //! Reallocate a block to at least size bytes aligned to alignment. A block that fits and is aligned is kept with
 //  RPMALLOC_GROW_OR_FAIL, or while the size is at least half its usable size. Sizes above the large block limit with
 //  an alignment up to HUGE_HEADER_SIZE take the unaligned reallocation and its in place huge block paths: every block
-//  it returns for such a size is a huge block start, HUGE_HEADER_SIZE past a span aligned mapping
+//  it returns for such a size is a huge block start, HUGE_HEADER_SIZE past a span aligned mapping. Otherwise
+//  RPMALLOC_GROW_OR_FAIL returns 0, setting ENOMEM for a size above HUGE_BLOCK_SIZE_LIMIT as the allocation would
 static void*
 heap_reallocate_block_aligned(heap_t* heap, void* block, size_t alignment, size_t size, size_t old_size,
                               unsigned int flags) {
@@ -6290,8 +6267,13 @@ heap_reallocate_block_aligned(heap_t* heap, void* block, size_t alignment, size_
 	}
 	if ((size > LARGE_BLOCK_SIZE_LIMIT) && (alignment <= HUGE_HEADER_SIZE))
 		return heap_reallocate_block(heap, block, size, old_size, flags);
+	if (no_alloc) {
+		if (size > HUGE_BLOCK_SIZE_LIMIT)
+			errno = ENOMEM;
+		return 0;
+	}
 	void* old_block = block;
-	block = (!no_alloc ? heap_allocate_block_aligned(heap, alignment, size, 0) : 0);
+	block = heap_allocate_block_aligned(heap, alignment, size, 0);
 	if (EXPECTED(block != 0)) {
 		if (!(flags & RPMALLOC_NO_PRESERVE) && old_block) {
 			if (!old_size)
@@ -6330,7 +6312,6 @@ heap_reset_span_pages(heap_t* heap, span_t* span, heap_reset_list_t* list) {
 		page->is_zero = 0;
 		page->local_reuse = 0;
 		page->remote_fed = 0;
-		page->has_aligned_block = 0;
 		atomic_store_explicit(&page->thread_free, 0, memory_order_relaxed);
 		page->next = 0;
 		if (page->is_decommitted) {
@@ -6525,24 +6506,12 @@ rpmalloc_is_thread_initialized(void) {
 
 extern inline RPMALLOC_ALLOCATOR ENTRY_ALIGNED void*
 rpmalloc(size_t size) {
-#if ENABLE_VALIDATE_ARGS
-	if (size >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	heap_t* heap = get_thread_heap();
 	return heap_allocate_block(heap, size, 0);
 }
 
 extern inline RPMALLOC_ALLOCATOR ENTRY_ALIGNED void*
 rpzalloc(size_t size) {
-#if ENABLE_VALIDATE_ARGS
-	if (size >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	heap_t* heap = get_thread_heap();
 	return heap_allocate_block(heap, size, size);
 }
@@ -6561,29 +6530,16 @@ rpcalloc(size_t num, size_t size) {
 		errno = ENOMEM;
 		return 0;
 	}
-#if ENABLE_VALIDATE_ARGS
-	if (total >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	heap_t* heap = get_thread_heap();
 	return heap_allocate_block(heap, total, total);
 }
 
-//! A block that still fits is kept without entering the heap if its page holds no aligned blocks, where a pointer is
-//  its block start
+//! A block of a page that still fits is kept without entering the heap
 extern inline RPMALLOC_ALLOCATOR ENTRY_ALIGNED void*
 rprealloc(void* ptr, size_t size) {
-#if ENABLE_VALIDATE_ARGS
-	if (size >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return ptr;
-	}
-#endif
 	if (EXPECTED(ptr != 0)) {
 		page_t* page = block_get_page(ptr);
-		if (EXPECTED((page->page_type <= PAGE_LARGE) && !page->has_aligned_block && ((size_t)page->block_size >= size)))
+		if (EXPECTED((page->page_type <= PAGE_LARGE) && ((size_t)page->block_size >= size)))
 			return ptr;
 	}
 	heap_t* heap = get_thread_heap();
@@ -6592,12 +6548,6 @@ rprealloc(void* ptr, size_t size) {
 
 extern RPMALLOC_ALLOCATOR void*
 rpaligned_realloc(void* ptr, size_t alignment, size_t size, size_t oldsize, unsigned int flags) {
-#if ENABLE_VALIDATE_ARGS
-	if (size + alignment < size) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	heap_t* heap = get_thread_heap();
 	return heap_reallocate_block_aligned(heap, ptr, alignment, size, oldsize, flags);
 }
@@ -6621,12 +6571,6 @@ rpaligned_calloc(size_t alignment, size_t num, size_t size) {
 		errno = ENOMEM;
 		return 0;
 	}
-#if ENABLE_VALIDATE_ARGS
-	if (total >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	heap_t* heap = get_thread_heap();
 	return heap_allocate_block_aligned(heap, alignment, total, 1);
 }
@@ -8121,12 +8065,6 @@ rpmalloc_heap_release(rpmalloc_heap_t* heap) {
 
 RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_alloc(rpmalloc_heap_t* heap, size_t size) {
-#if ENABLE_VALIDATE_ARGS
-	if (size >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	HEAP_USE_ENTER(heap);
 	void* block = heap_allocate_block(heap, size, 0);
 	HEAP_USE_LEAVE(heap);
@@ -8135,12 +8073,6 @@ rpmalloc_heap_alloc(rpmalloc_heap_t* heap, size_t size) {
 
 RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_alloc(rpmalloc_heap_t* heap, size_t alignment, size_t size) {
-#if ENABLE_VALIDATE_ARGS
-	if (size >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	HEAP_USE_ENTER(heap);
 	void* block = heap_allocate_block_aligned(heap, alignment, size, 0);
 	HEAP_USE_LEAVE(heap);
@@ -8149,12 +8081,6 @@ rpmalloc_heap_aligned_alloc(rpmalloc_heap_t* heap, size_t alignment, size_t size
 
 RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_zalloc(rpmalloc_heap_t* heap, size_t alignment, size_t size) {
-#if ENABLE_VALIDATE_ARGS
-	if (size >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	HEAP_USE_ENTER(heap);
 	void* block = heap_allocate_block_aligned(heap, alignment, size, 1);
 	HEAP_USE_LEAVE(heap);
@@ -8168,12 +8094,6 @@ rpmalloc_heap_calloc(rpmalloc_heap_t* heap, size_t num, size_t size) {
 		errno = ENOMEM;
 		return 0;
 	}
-#if ENABLE_VALIDATE_ARGS
-	if (total >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	HEAP_USE_ENTER(heap);
 	void* block = heap_allocate_block(heap, total, total);
 	HEAP_USE_LEAVE(heap);
@@ -8187,12 +8107,6 @@ rpmalloc_heap_aligned_calloc(rpmalloc_heap_t* heap, size_t alignment, size_t num
 		errno = ENOMEM;
 		return 0;
 	}
-#if ENABLE_VALIDATE_ARGS
-	if (total >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	HEAP_USE_ENTER(heap);
 	void* block = heap_allocate_block_aligned(heap, alignment, total, 1);
 	HEAP_USE_LEAVE(heap);
@@ -8201,12 +8115,6 @@ rpmalloc_heap_aligned_calloc(rpmalloc_heap_t* heap, size_t alignment, size_t num
 
 RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned int flags) {
-#if ENABLE_VALIDATE_ARGS
-	if (size >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return ptr;
-	}
-#endif
 	HEAP_USE_ENTER(heap);
 	void* block = heap_reallocate_block(heap, ptr, size, 0, flags);
 	HEAP_USE_LEAVE(heap);
@@ -8215,12 +8123,6 @@ rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned in
 
 RPMALLOC_ALLOCATOR void*
 rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment, size_t size, unsigned int flags) {
-#if ENABLE_VALIDATE_ARGS
-	if (size + alignment < size) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	HEAP_USE_ENTER(heap);
 	void* block = heap_reallocate_block_aligned(heap, ptr, alignment, size, 0, flags);
 	HEAP_USE_LEAVE(heap);

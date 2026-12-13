@@ -300,6 +300,13 @@ rpmalloc_heap_acquire_ex reusing a released heap that holds no block but still h
 global memory interface unmaps those spans first. The heap allocated from them, outside the memory
 of its interface and without its page name.
 
+Sizes above PTRDIFF_MAX fail with null and ENOMEM in every build, as with glibc. The huge block size
+computation wrapped around for a size close to SIZE_MAX, so malloc, realloc and the aligned
+functions returned a block of a few KiB for SIZE_MAX, and realloc to a size in the top 256MiB
+crashed. With ENABLE_VALIDATE_ARGS, realloc and rpmalloc_heap_realloc returned the old block with
+EINVAL instead of null, and the aligned functions did not check sizes with an alignment of 16 or
+less. ENABLE_VALIDATE_ARGS now only checks that alignments above 16 bytes are powers of two.
+
 
 2.0.1
 

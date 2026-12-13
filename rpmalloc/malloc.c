@@ -83,16 +83,15 @@ extern inline void* RPMALLOC_CDECL rpvalloc(size_t size) {
 	return rpaligned_alloc(os_page_size, size);
 }
 
+// A size above HUGE_BLOCK_SIZE_LIMIT fails before the rounding up to the page size, which would wrap around
 extern inline void* RPMALLOC_CDECL
 rppvalloc(size_t size) {
-	const size_t page_size = os_page_size;
-	const size_t aligned_size = ((size + page_size - 1) / page_size) * page_size;
-#if ENABLE_VALIDATE_ARGS
-	if (aligned_size < size) {
-		errno = EINVAL;
+	if (size > HUGE_BLOCK_SIZE_LIMIT) {
+		errno = ENOMEM;
 		return 0;
 	}
-#endif
+	const size_t page_size = os_page_size;
+	const size_t aligned_size = ((size + page_size - 1) / page_size) * page_size;
 	return rpaligned_alloc(os_page_size, aligned_size);
 }
 
@@ -103,12 +102,6 @@ rpreallocarray(void* ptr, size_t count, size_t size) {
 		errno = ENOMEM;
 		return 0;
 	}
-#if ENABLE_VALIDATE_ARGS
-	if (total >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	return rprealloc(ptr, total);
 }
 
