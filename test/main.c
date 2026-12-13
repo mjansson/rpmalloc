@@ -4049,40 +4049,62 @@ heap_block_share_free_thread(void* arg) {
 static int
 test_heap_block_share(void) {
 	// Without statistics two heaps are carved from each 4KiB heap block. Heaps sharing a block must stay apart: blocks
-	// written through one, frees from other threads into it and its free all and release leave the other untouched
+	// written through one, frees from other threads into it and its free all and release leave the other untouched.
+	// Released heaps are handed out first, in any order, and the override keeps those of earlier tests across finalize,
+	// so heaps are acquired until two share a block, which the heaps of a new heap block do once the released ones run
+	// out. The heaps not needed are released
 	rpmalloc_initialize(0);
-	enum { HEAPS = 6, BLOCKS = 64 };
+	enum { HEAPS = 6, BLOCKS = 64, ACQUIRE_LIMIT = 1024 };
 	static const size_t sizes[4] = {16, 1000, 20000, 200000};
 	rpmalloc_heap_t* heap[HEAPS];
+	static rpmalloc_heap_t* acquired[ACQUIRE_LIMIT];
 	static void* block[HEAPS][BLOCKS];
-	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
-		heap[iheap] = rpmalloc_heap_acquire();
-		if (!heap[iheap])
+#if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
+	const unsigned int acquire_limit = ACQUIRE_LIMIT;
+#else
+	// Heaps with statistics take a block each, the remaining checks still hold for two heaps
+	const unsigned int acquire_limit = HEAPS;
+#endif
+	unsigned int acquired_count = 0;
+	unsigned int ia = ACQUIRE_LIMIT, ib = ACQUIRE_LIMIT;
+	while ((acquired_count < HEAPS) || ((ia == ACQUIRE_LIMIT) && (acquired_count < acquire_limit))) {
+		rpmalloc_heap_t* new_heap = rpmalloc_heap_acquire();
+		if (!new_heap)
 			return test_fail("Failed to acquire heap");
-	}
-	unsigned int ia = HEAPS, ib = HEAPS;
-	for (unsigned int i = 0; (i < HEAPS) && (ia == HEAPS); ++i) {
-		for (unsigned int j = i + 1; j < HEAPS; ++j) {
-			if (((uintptr_t)heap[i] >> 12) == ((uintptr_t)heap[j] >> 12)) {
+		for (unsigned int i = 0; (i < acquired_count) && (ia == ACQUIRE_LIMIT); ++i) {
+			if (((uintptr_t)acquired[i] >> 12) == ((uintptr_t)new_heap >> 12)) {
 				ia = i;
-				ib = j;
-				break;
+				ib = acquired_count;
 			}
 		}
+		acquired[acquired_count++] = new_heap;
 	}
 #if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
-	if (ia == HEAPS)
+	if (ia == ACQUIRE_LIMIT)
 		return test_fail("No two heaps share a heap block");
-	uintptr_t distance = (uintptr_t)heap[ia] > (uintptr_t)heap[ib] ? (uintptr_t)heap[ia] - (uintptr_t)heap[ib] :
-	                                                                 (uintptr_t)heap[ib] - (uintptr_t)heap[ia];
+	uintptr_t distance = (uintptr_t)acquired[ia] > (uintptr_t)acquired[ib] ?
+	                         (uintptr_t)acquired[ia] - (uintptr_t)acquired[ib] :
+	                         (uintptr_t)acquired[ib] - (uintptr_t)acquired[ia];
 	if (distance != 2048)
 		return test_fail("Heaps sharing a heap block are not 2KiB apart");
 #endif
-	if (ia == HEAPS) {
-		// Heaps with statistics take a block each, the remaining checks still hold for two heaps
+	if (ia == ACQUIRE_LIMIT) {
 		ia = 0;
 		ib = 1;
 	}
+	heap[0] = acquired[ia];
+	heap[1] = acquired[ib];
+	unsigned int heap_count = 2;
+	for (unsigned int i = 0; i < acquired_count; ++i) {
+		if ((i == ia) || (i == ib))
+			continue;
+		if (heap_count < HEAPS)
+			heap[heap_count++] = acquired[i];
+		else
+			rpmalloc_heap_release(acquired[i]);
+	}
+	ia = 0;
+	ib = 1;
 
 	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
 		for (unsigned int i = 0; i < BLOCKS; ++i) {
