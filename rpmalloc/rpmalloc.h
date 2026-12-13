@@ -548,9 +548,10 @@ rpmalloc_heap_free_all(rpmalloc_heap_t* heap);
 //! Free all memory allocated by the heap, keeping the memory of its pages mapped and committed for its next
 //  allocations, which then reuse it without mapping new memory or page faults. The huge blocks of the heap are freed
 //  as by rpfree. The heap MUST be a first class heap acquired with rpmalloc_heap_acquire or rpmalloc_heap_acquire_ex,
-//  not the current heap of a thread. Free pages not reused through a decommit window are decommitted as pages freed
-//  one by one are, so pages a larger working set left behind do not stay committed. Use rpmalloc_heap_free_all to
-//  unmap the memory of the heap
+//  not the current heap of a thread. The free pages follow the decommit policy of the heap: by default pages not
+//  reused through a decommit window are decommitted as pages freed one by one are, so pages a larger working set left
+//  behind do not stay committed, RPMALLOC_DECOMMIT_OFF keeps them committed and RPMALLOC_DECOMMIT_IMMEDIATE decommits
+//  those beyond the few kept for reuse at the reset. Use rpmalloc_heap_free_all to unmap the memory of the heap
 RPMALLOC_EXPORT void
 rpmalloc_heap_reset(rpmalloc_heap_t* heap);
 
