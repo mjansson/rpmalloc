@@ -225,6 +225,20 @@ blocks of heap structures and heap configuration entries are committed only if t
 both functions, as spans and huge blocks are. rpmalloc_initialize_config called a null commit
 function for an interface with only memory_map and memory_unmap.
 
+rpmalloc_initialize and rpmalloc_initialize_config take the memory interface as const and copy it,
+instead of keeping a pointer to it and writing the default functions into it when memory_map or
+memory_unmap is missing. The interface can be in read-only memory, where the write crashed, or go
+out of scope after the call, and changing it after the initialization, map_fail_callback and
+error_callback included, has no effect. ABI compatible, and source compatible for calls; a function
+pointer declared with the old non-const parameter type needs the const added. A heap acquired with
+rpmalloc_heap_acquire_ex and the interface passed to the initialization is configured like a heap
+with any other interface, its huge blocks bypass the huge block cache. An interface without
+memory_map or memory_unmap, such as one setting only map_fail_callback, is no longer filled in with
+the default functions, so rpmalloc_heap_acquire_ex rejects it with EINVAL also when it was passed to
+the initialization. Spans and huge blocks that an interface passed to the initialization mapped for
+a first class heap configured with only a page name, and that a finalize keeps, are unmapped through
+the interface of the latest initialization instead of that interface.
+
 
 2.0.1
 

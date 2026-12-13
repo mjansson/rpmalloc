@@ -5176,7 +5176,9 @@ test_map_only_interface(void) {
 	// A global memory interface with only map and unmap functions has its memory used as mapped with decommit
 	// enabled, the blocks of heap structures too, which were committed with the missing commit function. First the
 	// heaps are kept from an initialization with the default interface, so only a block of heap configuration entries
-	// is mapped and committed, then every heap structure is mapped through the interface
+	// is mapped and committed, then every heap structure is mapped through the interface. The interface unmaps with
+	// munmap or VirtualFree(MEM_RELEASE), and both also release the mappings of the default interface, so it can run
+	// over heaps the default interface mapped
 	rpmalloc_config_t config = {0};
 	config.unmap_on_finalize = 1;
 	rpmalloc_initialize_config(0, &config);
@@ -5253,6 +5255,149 @@ test_map_only_interface(void) {
 	if (!used)
 		return test_fail("Map and unmap only interface not used");
 	printf("Map and unmap only interface tests passed\n");
+#endif
+	return 0;
+}
+
+#if !RPMALLOC_TEST_OVERRIDE
+static int test_interface_fail_calls;
+
+static int
+test_interface_map_fail(size_t size) {
+	(void)sizeof(size);
+	++test_interface_fail_calls;
+	return 0;
+}
+
+static const rpmalloc_interface_t test_const_interface = {0, 0, 0, 0, test_interface_map_fail, 0};
+
+//! Initialize with an interface on the stack, out of scope once this returns. Called through a pointer so it is not
+//  inlined, and the next call overwrites the stack of the interface
+static int
+test_interface_initialize_scoped(void) {
+	rpmalloc_interface_t scoped;
+	memset(&scoped, 0, sizeof(scoped));
+	scoped.map_fail_callback = test_interface_map_fail;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	if (rpmalloc_initialize_config(&scoped, &config) != 0)
+		return -1;
+	return (scoped.memory_map || scoped.memory_commit || scoped.memory_decommit || scoped.memory_unmap) ? -2 : 0;
+}
+
+static void
+test_interface_overwrite_stack(void) {
+	volatile unsigned char stack[1024];
+	for (size_t ibyte = 0; ibyte < sizeof(stack); ++ibyte)
+		stack[ibyte] = 0xa5;
+}
+
+static void* volatile test_interface_block;
+
+//! A map of a quarter of the address space, which cannot succeed on 64-bit platforms, reaches the map fail callback of
+//  the interface in use. Passes where the map succeeds
+static int
+test_interface_map_fails(void) {
+	test_interface_fail_calls = 0;
+	test_interface_block = rpmalloc((size_t)-1 >> 2);
+	if (test_interface_block) {
+		rpfree(test_interface_block);
+		test_interface_block = 0;
+		return 1;
+	}
+	return test_interface_fail_calls ? 1 : 0;
+}
+#endif
+
+static int
+test_interface_copy(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// The memory interface is copied at initialization, so a const interface in read-only memory and one going out of
+	// scope after the call work and are never changed. The default functions were written to the interface, which
+	// crashed for one in read-only memory, and the allocator kept a pointer to it. An interface without memory_map and
+	// memory_unmap is no longer filled in, so a heap acquire rejects it also when it was passed to the initialization
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	if (rpmalloc_initialize(&test_const_interface) != 0)
+		return test_fail("Initialize with a const interface failed");
+	void* block = rpmalloc(64 * 1024 * 1024);
+	if (!block)
+		return test_fail("Allocation failed with a const interface");
+	rpfree(block);
+	if (!test_interface_map_fails())
+		return test_fail("Map fail callback of a const interface not called");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_config_t const_heap_config = {&test_const_interface, 0};
+	errno = 0;
+	if (rpmalloc_heap_acquire_ex(&const_heap_config) || (errno != EINVAL))
+		return test_fail("Heap acquired with the initialization interface without memory_map and memory_unmap");
+#endif
+	rpmalloc_finalize();
+
+	int (*volatile initialize_scoped)(void) = test_interface_initialize_scoped;
+	void (*volatile overwrite_stack)(void) = test_interface_overwrite_stack;
+	int result = initialize_scoped();
+	if (result == -1)
+		return test_fail("Initialize with an interface on the stack failed");
+	if (result == -2)
+		return test_fail("Initialize wrote to the memory interface");
+	overwrite_stack();
+	static const size_t size[] = {16, 1000, 20000, 200000, 64 * 1024 * 1024};
+	for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+		block = rpmalloc(size[isize]);
+		if (!block)
+			return test_fail("Allocation failed with an interface out of scope");
+		memset(block, 0x5a, size[isize]);
+		rpfree(block);
+	}
+	if (!test_interface_map_fails())
+		return test_fail("Map fail callback of an interface out of scope not called");
+	rpmalloc_finalize();
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// A heap acquired with the interface passed to the initialization is configured with it like with any other
+	// interface, its huge blocks bypass the huge block cache and are unmapped when freed
+	rpmalloc_interface_t iface = {0};
+	iface.memory_map = test_commit_fail_map;
+	iface.memory_unmap = test_commit_fail_unmap;
+	rpmalloc_initialize_config(&iface, &config);
+	rpmalloc_heap_config_t heap_config = {&iface, 0};
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	block = heap ? rpmalloc_heap_alloc(heap, 16 * 1024 * 1024) : 0;
+	if (!block)
+		return test_fail("Allocation from a heap configured with the global interface failed");
+	size_t unmaps = test_commit_fail_unmaps;
+	rpmalloc_heap_free(heap, block);
+	if (test_commit_fail_unmaps != unmaps + 1)
+		return test_fail("Huge block of a heap configured with the interface passed to initialize not unmapped");
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+
+	// A heap configured with only a page name maps through the default interface, and a span it keeps across a
+	// finalize is unmapped through it after an initialization with another interface. The span recorded the copy of
+	// the interface, which that initialization overwrote
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_heap_config_t name_config = {0, "rpmalloc-interface-copy-test"};
+	heap = rpmalloc_heap_acquire_ex(&name_config);
+	block = heap ? rpmalloc_heap_alloc(heap, 1000) : 0;
+	if (!block)
+		return test_fail("Allocation from a heap configured with a page name failed");
+	rpmalloc_heap_free(heap, block);
+	rpmalloc_finalize();
+	rpmalloc_initialize_config(&iface, &config);
+	unmaps = test_commit_fail_unmaps;
+	rpmalloc_heap_release(heap);
+	if (test_commit_fail_unmaps != unmaps)
+		return test_fail("Span of a heap configured with a page name unmapped through a later interface");
+	rpmalloc_finalize();
+#endif
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Memory interface copy tests passed\n");
 #endif
 	return 0;
 }
@@ -8335,6 +8480,8 @@ test_run(int argc, char** argv) {
 	if (test_custom_decommit_zero())
 		return -1;
 	if (test_map_only_interface())
+		return -1;
+	if (test_interface_copy())
 		return -1;
 	if (test_heap_map_fail())
 		return -1;

@@ -297,7 +297,7 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #define rpmalloc_assert(truth, message)                                                      \
 	do {                                                                                     \
 		if (!(truth)) {                                                                      \
-			if (global_memory_interface && global_memory_interface->error_callback)          \
+			if (global_memory_interface->error_callback)                                     \
 				global_memory_interface->error_callback(message " (" #truth ") at " __FILE__ \
 				                                        ":" RPMALLOC_TOSTRING(__LINE__));    \
 			else                                                                             \
@@ -1098,8 +1098,11 @@ static atomic_uint global_heap_id = 1;
 #define RPMALLOC_INIT_RUNNING 1
 #define RPMALLOC_INIT_DONE 2
 static atomic_int global_rpmalloc_init_state;
-static rpmalloc_interface_t* global_memory_interface;
-static rpmalloc_interface_t global_memory_interface_default;
+//! Memory interface in use, a copy of the one passed to the initialization, which can then be const or short-lived.
+//  Spans compare interfaces by address to tell the global interface from the one of a configured heap, so an interface
+//  passed to rpmalloc_heap_acquire_ex configures the heap also if it was passed to the initialization
+static rpmalloc_interface_t global_memory_interface_copy;
+#define global_memory_interface ((const rpmalloc_interface_t*)&global_memory_interface_copy)
 static rpmalloc_config_t global_config = {.enable_thp = ENABLE_THP};
 //! Thread of the first initialization of the process, taken as the main thread by the thread destructor. Kept across a
 //  finalize, so another thread initializing the allocator again releases its heap at exit
@@ -2001,11 +2004,17 @@ memory_interface_commit_on_demand(const rpmalloc_interface_t* memory_interface) 
 	return os_commit_on_demand() && memory_interface->memory_commit && memory_interface->memory_decommit;
 }
 
-//! Set up the memory interface and page name of a fresh span mapping
+//! Set up the memory interface and page name of a fresh span mapping. A span mapped through the global interface
+//  holding the default functions records a constant default interface rather than the global copy, which the next
+//  initialization overwrites, so a span of a heap configured with only a page name kept across a finalize is unmapped
+//  through the default functions that mapped it
 static void
 span_set_memory_interface(span_t* span, size_t size, const rpmalloc_interface_t* memory_interface,
                           const char* page_name) {
+	static const rpmalloc_interface_t os_memory_interface = {os_mmap, os_mcommit, os_mdecommit, os_munmap, 0, 0};
 	span->configured = (memory_interface != global_memory_interface) || (page_name != 0);
+	if ((memory_interface == global_memory_interface) && (memory_interface->memory_map == os_mmap))
+		memory_interface = &os_memory_interface;
 	span->memory_interface = memory_interface;
 	if (page_name && (memory_interface->memory_map == os_mmap))
 		os_set_page_name_to(span, size, page_name);
@@ -6159,10 +6168,10 @@ os_parse_decimal(const char* text) {
 #endif
 
 static int
-rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config);
+rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config);
 
 extern int
-rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config) {
+rpmalloc_initialize_config(const rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config) {
 	int result = rpmalloc_initialize_with(memory_interface, config);
 	if (config)
 		*config = global_config;
@@ -6170,22 +6179,22 @@ rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_conf
 }
 
 extern int
-rpmalloc_initialize(rpmalloc_interface_t* memory_interface) {
+rpmalloc_initialize(const rpmalloc_interface_t* memory_interface) {
 	int result = rpmalloc_initialize_with(memory_interface, 0);
 	return (result == RPMALLOC_ALREADY_INITIALIZED) ? 0 : result;
 }
 
 //! Initialize the allocator with the given configuration, or the current one if null. If the allocator is already
 //  initialized, also by another thread initializing it concurrently, returns RPMALLOC_ALREADY_INITIALIZED without
-//  applying the memory interface and configuration. Only the initializing thread copies the configuration, once no
-//  other thread can be initializing it. Returns -1 if huge pages were requested but are not available, leaving the
-//  allocator uninitialized and enable_huge_pages cleared so the caller can initialize again without them. With
-//  ENABLE_OVERRIDE unmap_on_finalize is cleared, the C runtime's own allocations stay in use after a finalize. Huge
-//  block mappings are sized and advised for transparent huge pages only if the huge page size is a multiple of the
-//  page size and at most 2MiB, larger ones (32MiB and 512MiB with 16KiB and 64KiB page kernels) would round every
-//  huge block up to one
+//  applying the memory interface and configuration. Only the initializing thread copies the configuration and the
+//  memory interface, once no other thread can be initializing it. Returns -1 if huge pages were requested but are not
+//  available, leaving the allocator uninitialized and enable_huge_pages cleared so the caller can initialize again
+//  without them. With ENABLE_OVERRIDE unmap_on_finalize is cleared, the C runtime's own allocations stay in use after a
+//  finalize. Huge block mappings are sized and advised for transparent huge pages only if the huge page size is a
+//  multiple of the page size and at most 2MiB, larger ones (32MiB and 512MiB with 16KiB and 64KiB page kernels) would
+//  round every huge block up to one
 static int
-rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config) {
+rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config) {
 	for (;;) {
 		int state = atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire);
 		if (state == RPMALLOC_INIT_DONE) {
@@ -6210,12 +6219,15 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 
 	const int huge_pages_requested = global_config.enable_huge_pages;
 
-	global_memory_interface = memory_interface ? memory_interface : &global_memory_interface_default;
-	if (!global_memory_interface->memory_map || !global_memory_interface->memory_unmap) {
-		global_memory_interface->memory_map = os_mmap;
-		global_memory_interface->memory_commit = os_mcommit;
-		global_memory_interface->memory_decommit = os_mdecommit;
-		global_memory_interface->memory_unmap = os_munmap;
+	if (memory_interface)
+		global_memory_interface_copy = *memory_interface;
+	else
+		memset(&global_memory_interface_copy, 0, sizeof(global_memory_interface_copy));
+	if (!global_memory_interface_copy.memory_map || !global_memory_interface_copy.memory_unmap) {
+		global_memory_interface_copy.memory_map = os_mmap;
+		global_memory_interface_copy.memory_commit = os_mcommit;
+		global_memory_interface_copy.memory_decommit = os_mdecommit;
+		global_memory_interface_copy.memory_unmap = os_munmap;
 	}
 
 #if ENABLE_OVERRIDE
