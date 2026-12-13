@@ -825,15 +825,25 @@ test_realloc(void) {
 		rpfree(pointers[iptr]);
 	rpfree(pointers);
 
+	// Grow-or-fail either grows a huge block in place within its mapping or fails, and fails past the mapping. Each
+	// growth commits and its shrink back decommits tens of MiB, so past 2MiB only every 4096th size grows
+	const size_t large_limit = 2 * 1024 * 1024;
 	size_t bigsize = 1024 * 1024;
 	void* bigptr = rpmalloc(bigsize);
 	while (bigsize < 3000000) {
 		++bigsize;
 		bigptr = rprealloc(bigptr, bigsize);
-		if (rpaligned_realloc(bigptr, 0, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL))
-			return test_fail("Reallocation with grow-or-fail did not fail as expected");
-		if (rpaligned_realloc(bigptr, 128, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL))
-			return test_fail("Reallocation with aligned grow-or-fail did not fail as expected");
+		if ((bigsize > large_limit) && ((bigsize - large_limit - 1) % 4096))
+			continue;
+		void* grown = rpaligned_realloc(bigptr, 0, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL);
+		if (grown && ((grown != bigptr) || (rpmalloc_usable_size(grown) < bigsize * 32)))
+			return test_fail("Reallocation with grow-or-fail moved the block");
+		grown = rpaligned_realloc(bigptr, 128, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL);
+		if (grown && ((grown != bigptr) || (rpmalloc_usable_size(grown) < bigsize * 32)))
+			return test_fail("Reallocation with aligned grow-or-fail moved the block");
+		if (rpaligned_realloc(bigptr, 0, 512 * 1024 * 1024, 0, RPMALLOC_GROW_OR_FAIL))
+			return test_fail("Reallocation with grow-or-fail past the mapping did not fail as expected");
+		bigptr = rprealloc(bigptr, bigsize);
 	}
 	rpfree(bigptr);
 
@@ -3550,6 +3560,218 @@ test_aligned_realloc_huge(void) {
 	rpfree(realloced);
 	rpmalloc_finalize();
 	printf("Aligned huge reallocation tests passed\n");
+	return 0;
+}
+
+static int
+test_grow_or_fail_huge(void) {
+	// Grow-or-fail grows a huge block in place within its mapping, which it refused before, also through the aligned
+	// reallocation, fails where the block would move, and keeps a huge block for a smaller size, also one that is no
+	// longer huge or a realigned block, where it failed and left the caller with the larger block, shrinking it in
+	// place
+	rpmalloc_initialize(0);
+	const size_t mib = 1024 * 1024;
+	const size_t span_size = 256 * mib;
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	unsigned char* block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Huge allocation failed");
+	rpmalloc_global_statistics(&after);
+	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
+	// memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
+	int reserved = (after.mapped >= (before.mapped + span_size));
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
+		block[ofs] = (unsigned char)(ofs >> 12);
+
+	unsigned char* grown = rpaligned_realloc(block, 0, 40 * mib, 0, RPMALLOC_GROW_OR_FAIL);
+	if (reserved && !grown)
+		return test_fail("Grow-or-fail did not grow a huge block within its mapping");
+	if (grown && ((grown != block) || (rpmalloc_usable_size(grown) < 40 * mib)))
+		return test_fail("Grow-or-fail moved a huge block");
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096) {
+		if (block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail of a huge block");
+	}
+	if (rpaligned_realloc(block, 0, span_size, 0, RPMALLOC_GROW_OR_FAIL))
+		return test_fail("Grow-or-fail past the mapping of a huge block did not fail");
+
+	// The aligned reallocation takes the same in place growth for an alignment the huge block start has, on a block
+	// mapped while the first is live so it comes from no cached mapping
+	unsigned char* aligned_block = rpmalloc(20 * mib);
+	if (!aligned_block)
+		return test_fail("Huge allocation failed");
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
+		aligned_block[ofs] = (unsigned char)(ofs >> 12);
+	grown = rpaligned_realloc(aligned_block, 128, 40 * mib, 0, RPMALLOC_GROW_OR_FAIL);
+	if (reserved && !grown)
+		return test_fail("Aligned grow-or-fail did not grow a huge block within its mapping");
+	if (grown && ((grown != aligned_block) || (rpmalloc_usable_size(grown) < 40 * mib)))
+		return test_fail("Aligned grow-or-fail moved a huge block");
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096) {
+		if (aligned_block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned grow-or-fail of a huge block");
+	}
+	rpfree(aligned_block);
+
+	// An alignment above the 256 bytes of the block start keeps no block at its block start, also for a smaller size
+	if (rpaligned_realloc(block, 512, mib, 0, RPMALLOC_GROW_OR_FAIL))
+		return test_fail("Grow-or-fail with an alignment the huge block start does not have kept the block");
+
+	// A size no longer huge keeps the block at the same address and shrinks it in place, decommitting the tail as a
+	// size that stays huge does, where it kept all of the block committed. The block then grows in place within its
+	// mapping again, also to a size that is not huge. Without statistics the committed bytes read zero
+#if !defined(ENABLE_DECOMMIT) || ENABLE_DECOMMIT
+	int decommit = !rpmalloc_config()->disable_decommit;
+#else
+	int decommit = 0;
+#endif
+	rpmalloc_global_statistics(&before);
+	if (rpaligned_realloc(block, 0, mib, 0, RPMALLOC_GROW_OR_FAIL) != block)
+		return test_fail("Grow-or-fail shrink of a huge block to a large size did not keep the block");
+	rpmalloc_global_statistics(&after);
+	if ((rpmalloc_usable_size(block) < mib) || (rpmalloc_usable_size(block) >= 2 * mib))
+		return test_fail("Grow-or-fail shrink of a huge block to a large size did not shrink it in place");
+	if (decommit && ((after.huge_alloc + 16 * mib) > before.huge_alloc) && before.huge_alloc)
+		return test_fail("Grow-or-fail shrink of a huge block to a large size did not decommit its tail");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+		if (block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail shrink of a huge block");
+	}
+	// Any alignment up to the 256 bytes of the block start grows it in place as no alignment does
+	static const size_t start_alignment[5] = {0, 32, 64, 128, 256};
+	for (size_t ialign = 0; ialign < 5; ++ialign) {
+		size_t grow_size = mib + ((ialign + 1) * (mib / 8));
+		if ((rpaligned_realloc(block, start_alignment[ialign], grow_size, 0, RPMALLOC_GROW_OR_FAIL) != block) ||
+		    (rpmalloc_usable_size(block) < grow_size))
+			return test_fail("Grow-or-fail of a shrunk huge block to a large size did not grow it in place");
+	}
+	if ((rpaligned_realloc(block, 0, 16 * mib, 0, RPMALLOC_GROW_OR_FAIL) != block) ||
+	    (rpmalloc_usable_size(block) < 16 * mib))
+		return test_fail("Grow-or-fail of a shrunk huge block did not grow it in place");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+		if (block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail of a shrunk huge block");
+	}
+	rpfree(block);
+
+	// A realigned block is kept at its block start, its content moved there, and shrunk in place
+	unsigned char* offset_block = rpaligned_alloc(4096, 20 * mib);
+	if (!offset_block)
+		return test_fail("Aligned huge allocation failed");
+	for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096)
+		offset_block[ofs] = (unsigned char)(ofs >> 12);
+	unsigned char* kept = rpaligned_realloc(offset_block, 0, 4 * mib, 0, RPMALLOC_GROW_OR_FAIL);
+	if (!kept || (rpmalloc_usable_size(kept) < 4 * mib) || (kept > offset_block) ||
+	    ((size_t)(offset_block - kept) >= 4096))
+		return test_fail("Grow-or-fail shrink of a realigned huge block did not keep the block");
+	if (rpmalloc_usable_size(kept) >= 8 * mib)
+		return test_fail("Grow-or-fail shrink of a realigned huge block did not shrink it in place");
+	for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096) {
+		if (kept[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail shrink of a realigned huge block");
+	}
+	rpfree(kept);
+
+	// The aligned reallocation with the alignment of a realigned block keeps it at its address for a size up to its
+	// usable size, shrinking it in place, and fails for a larger size even within its capacity from the block start
+	offset_block = rpaligned_alloc(4096, 20 * mib);
+	if (!offset_block)
+		return test_fail("Aligned huge allocation failed");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096)
+		offset_block[ofs] = (unsigned char)(ofs >> 12);
+	size_t usable = rpmalloc_usable_size(offset_block);
+	if (rpaligned_realloc(offset_block, 4096, usable + 1024, 0, RPMALLOC_GROW_OR_FAIL))
+		return test_fail("Aligned grow-or-fail of a realigned huge block past its usable size did not fail");
+	if ((rpaligned_realloc(offset_block, 4096, mib, 0, RPMALLOC_GROW_OR_FAIL) != offset_block) ||
+	    (rpmalloc_usable_size(offset_block) < mib) || (rpmalloc_usable_size(offset_block) >= 2 * mib))
+		return test_fail("Aligned grow-or-fail shrink of a realigned huge block did not shrink it in place");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+		if (offset_block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned grow-or-fail shrink of a realigned huge block");
+	}
+	rpfree(offset_block);
+
+	// With no alignment or one up to the 256 bytes of the block start, a realigned block shrunk in place is kept for
+	// a size past its usable size within its capacity, at its block start with its content moved there
+	for (size_t ialign = 0; ialign < 5; ++ialign) {
+		offset_block = rpaligned_alloc(4096, 20 * mib);
+		if (!offset_block || (rpaligned_realloc(offset_block, 4096, mib, 0, RPMALLOC_GROW_OR_FAIL) != offset_block))
+			return test_fail("Aligned grow-or-fail shrink of a realigned huge block did not keep the block");
+		for (size_t ofs = 0; ofs < mib; ofs += 4096)
+			offset_block[ofs] = (unsigned char)(ofs >> 12);
+		size_t keep_size = rpmalloc_usable_size(offset_block) + 1024;
+		unsigned char* start =
+		    rpaligned_realloc(offset_block, start_alignment[ialign], keep_size, 0, RPMALLOC_GROW_OR_FAIL);
+		if (!start || (start >= offset_block) || ((size_t)(offset_block - start) >= 4096) ||
+		    ((uintptr_t)start & 255) || (rpmalloc_usable_size(start) < keep_size))
+			return test_fail("Grow-or-fail of a shrunk realigned huge block within its capacity did not keep it");
+		for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+			if (start[ofs] != (unsigned char)(ofs >> 12))
+				return test_fail("Data not preserved by grow-or-fail of a shrunk realigned huge block");
+		}
+		rpfree(start);
+	}
+
+	rpmalloc_finalize();
+	printf("Grow-or-fail huge block tests passed\n");
+	return 0;
+}
+
+#if defined(__linux__)
+//! Count the resident pages of a range starting at a system page boundary, returns -1 if the query fails
+static long
+test_resident_pages(void* start, size_t size, unsigned char* resident) {
+	size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+	if (mincore(start, size, resident))
+		return -1;
+	long count = 0;
+	for (size_t ipage = 0; ipage < (size / page_size); ++ipage)
+		count += (resident[ipage] & 1);
+	return count;
+}
+#endif
+
+static int
+test_realigned_huge_keep(void) {
+#if defined(__linux__)
+	// A block realigned within its huge mapping and kept by a reallocation, a shrink with grow-or-fail or a size of at
+	// least half the capacity, is moved to its block start only up to the new size. It moved the whole old block,
+	// faulting in every page of it. Finalization empties the cache of mappings, so the checked range starts untouched
+	const size_t mib = 1024 * 1024;
+	const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+	const size_t tail_size = 8 * mib;
+	static unsigned char resident[(8 * 1024 * 1024) / 4096];
+	const size_t sizes[2] = {4 * mib, 40 * mib};
+	const unsigned int flags[2] = {RPMALLOC_GROW_OR_FAIL, 0};
+	rpmalloc_initialize(0);
+	for (int icase = 0; icase < 2; ++icase) {
+		unsigned char* block = rpaligned_alloc(4096, 64 * mib);
+		if (!block)
+			return test_fail("Aligned huge allocation failed");
+		for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096)
+			block[ofs] = (unsigned char)(ofs >> 12);
+		// A range past the new size and the transparent huge pages the move and the writes touch
+		void* tail = (void*)(((uintptr_t)block + 48 * mib) & ~(uintptr_t)(page_size - 1));
+		long resident_before = test_resident_pages(tail, tail_size, resident);
+		unsigned char* kept = rpaligned_realloc(block, 0, sizes[icase], 0, flags[icase]);
+		long resident_after = test_resident_pages(tail, tail_size, resident);
+		if (!kept || (rpmalloc_usable_size(kept) < sizes[icase]) || (kept > block) || ((size_t)(block - kept) >= 4096))
+			return test_fail("Reallocation of a realigned huge block did not keep the block");
+		for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096) {
+			if (kept[ofs] != (unsigned char)(ofs >> 12))
+				return test_fail("Data not preserved by reallocation of a realigned huge block");
+		}
+		if ((resident_before < 0) || (resident_after < 0))
+			return test_fail("Failed to query the resident pages of a huge block");
+		if (resident_after > resident_before)
+			return test_fail("Reallocation of a realigned huge block faulted in pages past its new size");
+		rpfree(kept);
+	}
+	rpmalloc_finalize();
+#endif
+	printf("Realigned huge block keep tests passed\n");
 	return 0;
 }
 
@@ -10161,6 +10383,10 @@ test_run(int argc, char** argv) {
 	if (test_superalign())
 		return -1;
 	if (test_aligned_realloc_huge())
+		return -1;
+	if (test_grow_or_fail_huge())
+		return -1;
+	if (test_realigned_huge_keep())
 		return -1;
 	if (test_crossthread())
 		return -1;

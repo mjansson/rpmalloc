@@ -317,6 +317,19 @@ zero included, as POSIX requires, in every build. It returned blocks that were n
 alignment of 12, 48 or 48KiB, and asserted in builds with ENABLE_ASSERTS. Alignments of
 RPMALLOC_MAX_ALIGNMENT or more still return ENOMEM.
 
+Reallocation with RPMALLOC_GROW_OR_FAIL grows a huge block at its block start in place within its
+mapping, and with no alignment or one of up to 256 bytes keeps a huge block for any size up to its
+capacity, its usable size from its block start. It returned null for every size a huge block did not
+fit as it was, so a flagged growth never used the reserved range of the mapping, and a flagged
+shrink to 2MiB or less, or of a block realigned within its mapping to a size below half of it,
+failed. A huge block realigned within its mapping, as rpaligned_alloc returns for an alignment above
+256 bytes, may come back at its block start, at a different address with its content moved there, so
+always use the returned pointer. A larger alignment keeps only a block aligned to it, for a size up
+to its usable size. A huge block kept for less than half its size is shrunk in place, decommitting
+its tail, also for a size of 2MiB or less. Moving a realigned block to its block start, with or
+without the flag, copies only the content up to the new size, so a shrink no longer copies and
+faults in the whole old block.
+
 
 2.0.1
 

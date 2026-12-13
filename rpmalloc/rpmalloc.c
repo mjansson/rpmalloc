@@ -6156,15 +6156,18 @@ span_huge_remap(span_t* span, size_t size) {
 
 //! Reallocate a block to at least size bytes, an old_size of zero meaning the usable size from the block pointer. A
 //  block that fits is kept without trying to save memory and returned from its block start, moving the content of a
-//  block realigned within its huge mapping there. A huge block fits a size that stays huge, up to its capacity from
-//  the block start, and below half the capacity is shrunk in place, or moved if realigned within its mapping or the
-//  shrink fails. A size above HUGE_BLOCK_SIZE_LIMIT fails with ENOMEM. Anything else returns 0 with
-//  RPMALLOC_GROW_OR_FAIL, huge block growth in place included. A growth by at most 37.5% allocates 37.5% over the old
-//  size, so repeated small growths do not move the block every time. A huge block at its block start then grows in
-//  place, else into a cached mapping or by a remap, before the fallback to allocate, copy and free. A cached mapping is
-//  committed, so the copy faults in no page, while a remap faults in the grown range: with small pages that costs
-//  several times the copy for any growth, with transparent huge pages about as much only when the block at least
-//  doubles, so a smaller growth of such a block is remapped first
+//  block realigned within its huge mapping there. A huge block fits a size that stays huge, up to its capacity from the
+//  block start, and below half the capacity is shrunk in place, or moved if realigned within its mapping or the shrink
+//  fails. With RPMALLOC_GROW_OR_FAIL a huge block fits any size up to its capacity and is shrunk in place below half of
+//  it also to a size that is no longer huge, a realigned block once moved to its block start, keeping the block if the
+//  shrink fails. It grows only in place, also to a size that is no longer huge, and a size that needs a new block
+//  returns 0. A realigned huge block kept at its block start has only its content up to the new size moved there, so a
+//  shrink does not fault in the whole old block. A size above HUGE_BLOCK_SIZE_LIMIT fails with ENOMEM. A growth by at
+//  most 37.5% allocates 37.5% over the old size, so repeated small growths do not move the block every time. A huge
+//  block at its block start then grows in place, else into a cached mapping or by a remap, before the fallback to
+//  allocate, copy and free. A cached mapping is committed, so the copy faults in no page, while a remap faults in the
+//  grown range: with small pages that costs several times the copy for any growth, with transparent huge pages about as
+//  much only when the block at least doubles, so a smaller growth of such a block is remapped first
 static NOINLINE void*
 heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, unsigned int flags) {
 	if (block) {
@@ -6180,17 +6183,15 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 			size_t capacity = ((size_t)span->page_size * (size_t)span->page_request) - HUGE_HEADER_SIZE;
 			if (!old_size)
 				old_size = capacity - (size_t)pointer_diff(block, block_start);
-			if ((size <= capacity) && (size > LARGE_BLOCK_SIZE_LIMIT)) {
-				int keep = (size >= (capacity / 2));
-				if (!keep && (block == block_start)) {
-					void* shrunk_block = span_huge_shrink(span, size);
-					if (shrunk_block)
-						return shrunk_block;
-				}
-				if (keep) {
+			if (size <= capacity) {
+				int grow_or_fail = !!(flags & RPMALLOC_GROW_OR_FAIL);
+				int shrink = (size < (capacity / 2));
+				if (grow_or_fail || ((size > LARGE_BLOCK_SIZE_LIMIT) && (!shrink || (block == block_start)))) {
 					if ((block_start != block) && !(flags & RPMALLOC_NO_PRESERVE))
-						memmove(block_start, block, old_size);
-					return block_start;
+						memmove(block_start, block, (old_size < size) ? old_size : size);
+					void* kept_block = shrink ? span_huge_shrink(span, size) : block_start;
+					if (kept_block || grow_or_fail)
+						return block_start;
 				}
 			}
 		}
@@ -6202,18 +6203,18 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 		errno = ENOMEM;
 		return 0;
 	}
-	if (!!(flags & RPMALLOC_GROW_OR_FAIL))
-		return 0;
 
 	size_t lower_bound = old_size + (old_size >> 2) + (old_size >> 3);
 	size_t new_size = (size > lower_bound) ? size : ((size > old_size) ? lower_bound : size);
 	void* new_block = 0;
-	if (block && (new_size > old_size) && (new_size > LARGE_BLOCK_SIZE_LIMIT)) {
+	if (block && (new_size > old_size) && ((new_size > LARGE_BLOCK_SIZE_LIMIT) || (flags & RPMALLOC_GROW_OR_FAIL))) {
 		span_t* span = block_get_span(block);
 		if ((span->page_type == PAGE_HUGE) && (block == pointer_offset(span, HUGE_HEADER_SIZE))) {
 			void* grown_block = span_huge_grow(span, new_size);
 			if (!grown_block && (size < new_size))
 				grown_block = span_huge_grow(span, size);
+			if (!grown_block && (flags & RPMALLOC_GROW_OR_FAIL))
+				return 0;
 #if HUGE_CACHE_SLOT_COUNT
 			int prefer_cache = 1;
 #if ENABLE_HUGE_REMAP
@@ -6232,6 +6233,8 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 				return grown_block;
 		}
 	}
+	if (flags & RPMALLOC_GROW_OR_FAIL)
+		return 0;
 	void* old_block = block;
 	block = new_block ? new_block : heap_allocate_block(heap, new_size, 0);
 	if (block && old_block) {
@@ -6243,11 +6246,36 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 	return block;
 }
 
-//! Reallocate a block to at least size bytes aligned to alignment. A block that fits and is aligned is kept with
-//  RPMALLOC_GROW_OR_FAIL, or while the size is at least half its usable size. Sizes above the large block limit with
-//  an alignment up to HUGE_HEADER_SIZE take the unaligned reallocation and its in place huge block paths: every block
-//  it returns for such a size is a huge block start, HUGE_HEADER_SIZE past a span aligned mapping. Otherwise
-//  RPMALLOC_GROW_OR_FAIL returns 0, setting ENOMEM for a size above HUGE_BLOCK_SIZE_LIMIT as the allocation would
+//! Reallocate a block with RPMALLOC_GROW_OR_FAIL to at least size bytes aligned to alignment, without allocating. A
+//  block that fits and is aligned is kept, a huge block shrunk in place from its pointer below half its usable size. A
+//  huge block with an alignment up to HUGE_HEADER_SIZE takes the in place huge block paths of the unaligned
+//  reallocation, which returns its block start, HUGE_HEADER_SIZE past a span aligned mapping, or 0. Otherwise returns
+//  0, setting ENOMEM for a size above HUGE_BLOCK_SIZE_LIMIT as the allocation would. Out of line, so the aligned
+//  reallocation saves no more registers for it
+static NOINLINE void*
+heap_reallocate_block_aligned_in_place(heap_t* heap, void* block, size_t alignment, size_t size, size_t old_size,
+                                       unsigned int flags) {
+	if (block) {
+		size_t usable_size = block_usable_size(block);
+		span_t* span = block_get_span(block);
+		if ((usable_size >= size) && !((uintptr_t)block & (alignment - 1))) {
+			if ((size < (usable_size / 2)) && (span->page_type == PAGE_HUGE))
+				span_huge_shrink(span, size + (size_t)pointer_diff(block, pointer_offset(span, HUGE_HEADER_SIZE)));
+			return block;
+		}
+		if ((alignment <= HUGE_HEADER_SIZE) && (span->page_type == PAGE_HUGE))
+			return heap_reallocate_block(heap, block, size, old_size, flags);
+	}
+	if (size > HUGE_BLOCK_SIZE_LIMIT)
+		errno = ENOMEM;
+	return 0;
+}
+
+//! Reallocate a block to at least size bytes aligned to alignment. A block that fits and is aligned is kept while the
+//  size is at least half its usable size. Sizes above the large block limit with an alignment up to HUGE_HEADER_SIZE
+//  take the unaligned reallocation and its in place huge block paths: every block it returns for such a size is a
+//  huge block start, HUGE_HEADER_SIZE past a span aligned mapping. RPMALLOC_GROW_OR_FAIL takes
+//  heap_reallocate_block_aligned_in_place
 static void*
 heap_reallocate_block_aligned(heap_t* heap, void* block, size_t alignment, size_t size, size_t old_size,
                               unsigned int flags) {
@@ -6264,27 +6292,20 @@ heap_reallocate_block_aligned(heap_t* heap, void* block, size_t alignment, size_
 		errno = EINVAL;
 		return 0;
 	}
-	int no_alloc = !!(flags & RPMALLOC_GROW_OR_FAIL);
+	if (flags & RPMALLOC_GROW_OR_FAIL)
+		return heap_reallocate_block_aligned_in_place(heap, block, alignment, size, old_size, flags);
 	size_t usable_size = (block ? block_usable_size(block) : 0);
-	if (block && (usable_size >= size) && !((uintptr_t)block & (alignment - 1))) {
-		if (no_alloc || (size >= (usable_size / 2)))
-			return block;
-	}
+	if (block && (usable_size >= size) && !((uintptr_t)block & (alignment - 1)) && (size >= (usable_size / 2)))
+		return block;
 	if ((size > LARGE_BLOCK_SIZE_LIMIT) && (alignment <= HUGE_HEADER_SIZE))
 		return heap_reallocate_block(heap, block, size, old_size, flags);
-	if (no_alloc) {
-		if (size > HUGE_BLOCK_SIZE_LIMIT)
-			errno = ENOMEM;
-		return 0;
-	}
+	if (!old_size)
+		old_size = usable_size;
 	void* old_block = block;
 	block = heap_allocate_block_aligned(heap, alignment, size, 0);
 	if (EXPECTED(block != 0)) {
-		if (!(flags & RPMALLOC_NO_PRESERVE) && old_block) {
-			if (!old_size)
-				old_size = usable_size;
+		if (!(flags & RPMALLOC_NO_PRESERVE) && old_block)
 			memcpy(block, old_block, old_size < size ? old_size : size);
-		}
 		if (EXPECTED(old_block != 0))
 			block_deallocate(old_block);
 	}

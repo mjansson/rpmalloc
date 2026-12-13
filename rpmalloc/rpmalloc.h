@@ -91,8 +91,13 @@ extern "C" {
 //  reallocation
 #define RPMALLOC_NO_PRESERVE 1
 //! Flag to the same functions to fail and return null pointer where the reallocation would need a new block, as when
-//  the new size does not fit the block, in which case the original pointer is still valid (just like a call to
-//  realloc which fails to allocate a new block). A huge block is not grown within its mapping either.
+//  the new size does not fit the block, in which case the original pointer is still valid (just like a call to realloc
+//  which fails to allocate a new block). A huge block at its block start still grows in place within its mapping. With
+//  no alignment or one of up to 256 bytes a huge block is kept for any size up to its capacity, its usable size from
+//  its block start: a huge block realigned within its mapping, as rpaligned_alloc returns for a larger alignment, may
+//  come back at its block start, at a different address with its content moved there, so always use the returned
+//  pointer. A larger alignment keeps only a block aligned to it, for a size up to its usable size. A huge block kept
+//  for less than half its size is shrunk in place, decommitting its tail.
 #define RPMALLOC_GROW_OR_FAIL 2
 
 //! Decommit policies of the free pages of a heap, see rpmalloc_thread_set_decommit_policy and
