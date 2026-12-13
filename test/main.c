@@ -3546,6 +3546,94 @@ test_thread_statistics(void) {
 	return 0;
 }
 
+static int
+test_active_statistics(void) {
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// The active memory counts the commits of mappings committing on demand, so an unmap subtracts what its mapping
+	// committed: freeing every block of a heap brings it back to the value before the heap allocated, as do a trim
+	// unmapping a cached huge block and the free of a huge block above the 1 GiB the huge block cache holds, which is
+	// unmapped at once, and a huge block grown with mremap adds the grown range only. Starts from a heap holding
+	// nothing and an empty huge block cache. Skipped without statistics or with decommit disabled or compiled out,
+	// where nothing is counted
+	rpmalloc_initialize(0);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire failed");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_thread_trim();
+	rpmalloc_global_statistics_t start;
+	rpmalloc_global_statistics(&start);
+	if (!start.mapped || !start.committed || rpmalloc_config()->disable_decommit) {
+		rpmalloc_heap_release(heap);
+		rpmalloc_finalize();
+		printf("Active statistics test skipped\n");
+		return 0;
+	}
+	const size_t mib = 1024 * 1024;
+	void* small = rpmalloc_heap_alloc(heap, 64);
+	void* huge = rpmalloc_heap_alloc(heap, 20 * mib);
+	if (!small || !huge)
+		return test_fail("Allocation failed");
+	rpmalloc_global_statistics_t used;
+	rpmalloc_global_statistics(&used);
+	if (used.active < (start.active + 20 * mib))
+		return test_fail("Active memory does not count the committed memory of a heap");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_global_statistics_t freed;
+	rpmalloc_global_statistics(&freed);
+	if (freed.active != start.active)
+		return test_fail("Active memory not back at its value before the heap allocated once the heap freed all");
+	rpmalloc_heap_release(heap);
+
+#if defined(__linux__)
+	// Beyond the address range reserved for the block, so it is grown by a remap, not in place
+	rpmalloc_global_statistics_t block_start;
+	rpmalloc_global_statistics(&block_start);
+	void* block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Allocation failed");
+	size_t block_size = rpmalloc_usable_size(block);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics(&before);
+	void* grown = rprealloc(block, 300 * mib);
+	if (!grown)
+		return test_fail("Reallocation failed");
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&after);
+	if (!rpmalloc_config()->enable_huge_pages && !rpmalloc_config()->reserve_only &&
+	    ((after.active - before.active) != (rpmalloc_usable_size(grown) - block_size)))
+		return test_fail("Active memory of a huge block grown with mremap not grown by the committed growth");
+	rpfree(grown);
+	rpmalloc_thread_trim();
+	rpmalloc_global_statistics_t trimmed;
+	rpmalloc_global_statistics(&trimmed);
+	if (trimmed.active != block_start.active)
+		return test_fail("Active memory not back at its value before a huge block once its cached mapping is unmapped");
+#endif
+
+#if SIZE_MAX > 0xFFFFFFFFu
+	rpmalloc_global_statistics_t uncached_start;
+	rpmalloc_global_statistics(&uncached_start);
+	void* uncached = rpmalloc(1280 * mib);
+	if (!uncached)
+		return test_fail("Allocation failed");
+	rpmalloc_global_statistics_t uncached_used;
+	rpmalloc_global_statistics(&uncached_used);
+	if (uncached_used.active < (uncached_start.active + 1280 * mib))
+		return test_fail("Active memory does not count the committed memory of a huge block");
+	rpfree(uncached);
+	rpmalloc_global_statistics_t uncached_freed;
+	rpmalloc_global_statistics(&uncached_freed);
+	if (uncached_freed.active != uncached_start.active)
+		return test_fail("Active memory not back at its value before a huge block once the block is unmapped");
+#endif
+
+	rpmalloc_finalize();
+	printf("Active statistics tests passed\n");
+#endif
+	return 0;
+}
+
 //! Blocks allocated and not freed, or freed but not yet pushed to their owner, as reported by leak
 //  detection (allocated blocks minus the blocks waiting in the deferred cross-thread free lists). Exact
 //  while no other thread uses the allocator. Returns -1 when leak detection is not built in
@@ -8474,6 +8562,8 @@ test_run(int argc, char** argv) {
 		return -1;
 #endif
 	if (test_thread_statistics())
+		return -1;
+	if (test_active_statistics())
 		return -1;
 	if (test_page_decommit())
 		return -1;

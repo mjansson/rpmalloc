@@ -357,8 +357,7 @@ typedef struct rpmalloc_statistics_t {
 static rpmalloc_statistics_t global_statistics;
 
 //! Subtract, clamping at zero. Page counters count pages of the configured page size, which an initialize can change
-//  while heaps kept by a finalize hold memory mapped before, whose decommit or unmap then subtracts a different count.
-//  An unmap also subtracts its whole mapping from the active pages, committed or not
+//  while heaps kept by a finalize hold memory mapped before, whose decommit or unmap then subtracts a different count
 static void
 statistics_sub_saturating(atomic_size_t* counter, size_t value) {
 	size_t current = atomic_load_explicit(counter, memory_order_relaxed);
@@ -1961,12 +1960,26 @@ os_munmap(void* address, size_t offset, size_t mapped_size) {
 		rpmalloc_assert(0, "Failed to unmap virtual memory block");
 #endif
 #if ENABLE_STATISTICS
-	size_t page_count = mapped_size / global_config.page_size;
-	statistics_sub_saturating(&global_statistics.page_mapped, page_count);
-	statistics_sub_saturating(&global_statistics.page_active, page_count);
+	statistics_sub_saturating(&global_statistics.page_mapped, mapped_size / global_config.page_size);
 #endif
 #endif
 }
+
+#if ENABLE_STATISTICS
+//! Subtract the committed bytes of a mapping about to be unmapped from the active pages, which count the commits of
+//  os_mcommit only. A mapping committing on demand commits after its map, the caller passes the bytes it committed and
+//  did not decommit. Without ENABLE_UNMAP the default interface leaves the mapping committed
+static void
+statistics_unmap_active(const rpmalloc_interface_t* memory_interface, size_t committed_size) {
+#if ENABLE_UNMAP
+	if (memory_interface->memory_commit == os_mcommit)
+		statistics_sub_saturating(&global_statistics.page_active, committed_size / global_config.page_size);
+#else
+	(void)sizeof(memory_interface);
+	(void)sizeof(committed_size);
+#endif
+}
+#endif
 
 //! Map memory with the global memory interface, which must report a mapped size covering the offset and the size
 static inline void*
@@ -2948,6 +2961,27 @@ span_huge_committed(span_t* span) {
 }
 
 #if ENABLE_STATISTICS
+//! Subtract the bytes a span committing on demand committed from the active pages before it is unmapped: the
+//  committed size of a huge block, or the metadata and the committed part of each initialized page of a span of
+//  pages, none of a decommitted page. Other spans are committed whole when mapped, which is not counted. Kept out of
+//  line, each caller unmaps right after and inlining would only grow its cold unmap path
+static NOINLINE void
+statistics_span_unmap(span_t* span) {
+	if (!span->commit_on_demand)
+		return;
+	size_t committed_size;
+	if (span->page_type == PAGE_HUGE) {
+		committed_size = span_huge_committed(span);
+	} else {
+		committed_size = span->metadata_commit;
+		for (uint32_t ipage = span_first_page(span); ipage < span->page_initialized; ++ipage)
+			committed_size += span_get_page(span, ipage)->commit_size;
+	}
+	statistics_unmap_active(span_memory_interface(span), committed_size);
+}
+#endif
+
+#if ENABLE_STATISTICS
 static void
 statistics_add_huge_alloc(size_t size) {
 	size_t huge_alloc_current =
@@ -3127,6 +3161,9 @@ static void
 huge_cache_unmap(span_t* purge) {
 	while (purge) {
 		span_t* next = purge->next;
+#if ENABLE_STATISTICS
+		statistics_span_unmap(purge);
+#endif
 		global_memory_interface->memory_unmap(purge, purge->offset, purge->mapped_size);
 		purge = next;
 	}
@@ -3141,6 +3178,9 @@ huge_cache_trim(huge_cache_trim_t* trim) {
 		return;
 	size_t committed = span_huge_committed(span);
 	if (global_memory_interface->memory_decommit(pointer_offset(span, trim->committed), committed - trim->committed)) {
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 		return;
 	}
@@ -3164,8 +3204,12 @@ huge_cache_trim(huge_cache_trim_t* trim) {
 		cached = 1;
 	}
 	huge_cache_lock_release();
-	if (!cached)
+	if (!cached) {
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+	}
 }
 
 //! Add committed and requested bytes to the live huge blocks, evicting cached mappings over the budget
@@ -3509,6 +3553,9 @@ span_huge_global_unmap(void) {
 		if (!span->configured)
 			huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
 #endif
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 		span = span_next;
 	}
@@ -3543,12 +3590,18 @@ span_deallocate_huge(span_t* span) {
 		span_huge_global_remove(span);
 #endif
 	if (UNEXPECTED(span->configured)) {
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		span->memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 		return;
 	}
 #if HUGE_CACHE_SLOT_COUNT
 	if (huge_cache_push(span))
 		return;
+#endif
+#if ENABLE_STATISTICS
+	statistics_span_unmap(span);
 #endif
 	global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 }
@@ -3936,9 +3989,14 @@ heap_allocate_new(int first_class) {
 }
 
 //! Unmap a heap block through its first heap, which records the mapping. Only done at finalize: the heaps carved
-//  from a block go to unrelated threads and first class owners, so a block can be unmapped only once none is live
+//  from a block go to unrelated threads and first class owners, so a block can be unmapped only once none is live.
+//  A block is committed whole after its map where mappings commit on demand
 static void
 heap_unmap(heap_t* heap) {
+#if ENABLE_STATISTICS
+	if (os_commit_on_demand())
+		statistics_unmap_active(global_memory_interface, heap->mapped_size);
+#endif
 	global_memory_interface->memory_unmap(heap, heap->offset, heap->mapped_size);
 }
 
@@ -5275,6 +5333,9 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 			rpmalloc_assert(commit_size == alloc_size, "Huge cache kept slack on a mapping committed up");
 			void* tail = pointer_offset(span, committed);
 			if (global_memory_interface->memory_commit(tail, commit_size - committed) != 0) {
+#if ENABLE_STATISTICS
+				statistics_span_unmap(span);
+#endif
 				global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
 				span = 0;
 				from_cache = 0;
@@ -5567,7 +5628,8 @@ span_huge_shrink(span_t* span, size_t size) {
 //  map reports a failure that fails the reallocation. A tracked span is relinked in the huge span list of its first
 //  class heap, which only the thread using the heap changes, as it does the block. A span in the global huge span
 //  list leaves it for the move and is added again after, as another thread freeing a neighbour in the list would
-//  write into the old mapping. Returns the new block, or 0 if the block cannot be remapped.
+//  write into the old mapping. The moved pages stay committed, only the grown range is committed. Returns the new
+//  block, or 0 if the block cannot be remapped.
 static void*
 span_huge_remap(span_t* span, size_t size) {
 	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset || span->configured ||
@@ -5616,16 +5678,15 @@ span_huge_remap(span_t* span, size_t size) {
 	else if (global_tracked)
 		span_huge_global_add(span);
 #endif
+	size_t old_committed = span_huge_committed(span);
 #if ENABLE_DECOMMIT
 	if (os_commit_on_demand())
-		global_memory_interface->memory_commit(span, alloc_size);
+		global_memory_interface->memory_commit(pointer_offset(span, old_committed), alloc_size - old_committed);
 #endif
-	size_t old_committed = span_huge_committed(span);
 	size_t old_request = (size_t)span->page_request * span->page_size;
 #if ENABLE_STATISTICS
 	// mremap released the old mapping, account for it as os_munmap does
 	statistics_sub_saturating(&global_statistics.page_mapped, old_mapped_size / global_config.page_size);
-	statistics_sub_saturating(&global_statistics.page_active, old_mapped_size / global_config.page_size);
 	statistics_sub_saturating(&global_statistics.huge_alloc, old_committed);
 #endif
 	span->page_count = (uint32_t)(alloc_size / span->page_size);
@@ -5920,6 +5981,9 @@ heap_free_all(heap_t* heap) {
 		span_t* span = heap->span_partial[itype];
 		while (span) {
 			span_t* span_next = span->next;
+#if ENABLE_STATISTICS
+			statistics_span_unmap(span);
+#endif
 			span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 			span = span_next;
 		}
@@ -5935,6 +5999,9 @@ heap_free_all(heap_t* heap) {
 	span_t* span = heap->span_full;
 	while (span) {
 		span_t* span_next = span->next;
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
+#endif
 		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 		span = span_next;
 	}
@@ -5955,6 +6022,9 @@ heap_free_all(heap_t* heap) {
 #if HUGE_CACHE_SLOT_COUNT
 		if (!span->configured)
 			huge_cache_live_sub(span_huge_committed(span), (size_t)span->page_request * span->page_size);
+#endif
+#if ENABLE_STATISTICS
+		statistics_span_unmap(span);
 #endif
 		span_memory_interface(span)->memory_unmap(span, span->offset, span->mapped_size);
 		span = span_next;
@@ -6757,6 +6827,10 @@ rpmalloc_finalize(void) {
 		global_heap_config_block = 0;
 		while (config_block) {
 			heap_config_block_t* block_next = config_block->next;
+#if ENABLE_STATISTICS
+			if (os_commit_on_demand())
+				statistics_unmap_active(global_memory_interface, config_block->mapped_size);
+#endif
 			global_memory_interface->memory_unmap(config_block, config_block->offset, config_block->mapped_size);
 			config_block = block_next;
 		}

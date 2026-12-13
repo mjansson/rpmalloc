@@ -243,6 +243,11 @@ rpmalloc_finalize with unmap_on_finalize unmaps the huge blocks still allocated 
 first class heaps released or made the heap of a thread, which stayed mapped. While unmap_on_finalize
 is set these blocks are kept in a list of their own, builds with the override have no list.
 
+The active memory statistic is no longer lowered by the whole mapping on an unmap, only by what the
+mapping committed and had counted, so it no longer drops to zero when a first class heap frees all
+while other memory stays committed. A huge block grown by a remap commits and counts only its grown
+range.
+
 
 2.0.1
 

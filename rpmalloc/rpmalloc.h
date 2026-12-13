@@ -125,9 +125,11 @@ typedef struct rpmalloc_global_statistics_t {
 	size_t committed;
 	//! Running counter of total amount of memory decommitted (only if ENABLE_STATISTICS=1)
 	size_t decommitted;
-	//! Current amount of virtual memory active and committed (only if ENABLE_STATISTICS=1)
+	//! Current amount of virtual memory active and committed: the memory committed on demand through the default
+	//  memory interface and not decommitted or unmapped since. Zero when decommit is disabled, memory of other memory
+	//  interfaces is not counted (only if ENABLE_STATISTICS=1)
 	size_t active;
-	//! Peak amount of virtual memory active and committed (only if ENABLE_STATISTICS=1)
+	//! Peak amount of virtual memory active and committed, counted as active is (only if ENABLE_STATISTICS=1)
 	size_t active_peak;
 	//! Current amount of memory allocated in huge block allocations, i.e blocks above the
 	//  largest size class (only if ENABLE_STATISTICS=1)
