@@ -6,7 +6,7 @@ allocators. The raw captured results and the plotting script live in the [benchm
 directory, so the graphs below can be regenerated and extended (see
 [Reproducing](#reproducing) below).
 
-All numbers were collected on a single machine:
+All numbers in this file were collected on a single machine:
 
 - 13th Gen Intel Core i7-13800H, 14 cores / 20 threads
 - 30 GiB RAM
@@ -49,7 +49,8 @@ The `allt` set exercises a mix of real programs and synthetic stress tests:
 - **glibc-simple, glibc-thread** - the glibc malloc microbenchmarks.
 
 rptest is the same benchmark used for the throughput-versus-threads graph in the
-[README](README.md); the suite runs it at a single fixed configuration.
+[README](README.md); the suite runs it at a single fixed configuration. The README graph comes
+from a separate sweep on another machine, see [benchmark/README.md](benchmark/README.md).
 
 ## Allocators
 
@@ -83,12 +84,14 @@ are those pinned by mimalloc-bench at the time of the run:
 
 ## Reproducing
 
-The graphs are generated from two captured result files in
+The graphs are generated from the captured result files in
 [benchmark/results](benchmark/results):
 
 - `mimalloc-bench-allt.csv` - the merged `allt` suite results, in the mimalloc-bench
   `benchres.csv` format (`benchmark allocator elapsed rss user sys page-faults page-reclaims`).
-- `rptest-threads.csv` - the rptest thread sweep used by the README graph.
+- `rptest-threads.csv` - the rptest thread sweep used by the README graph, measured on another
+  machine; [benchmark/README.md](benchmark/README.md) describes that sweep, and
+  `rptest-threads-runs.csv` holds its individual runs.
 
 To regenerate the `allt` data, build the allocators and benchmarks in a mimalloc-bench
 checkout and run the suite from `out/bench`:
