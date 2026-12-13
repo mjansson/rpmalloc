@@ -2939,6 +2939,208 @@ test_initialize_already(void) {
 	return 0;
 }
 
+#if !RPMALLOC_TEST_OVERRIDE
+static int
+test_thread_initialize_first(void) {
+	// Runs first, before anything initializes the allocator. A thread initialize as the first call initializes the
+	// allocator and gives the thread one heap, where the initialization took a thread heap that the call replaced
+	rpmalloc_thread_initialize();
+	int initialized = (rpmalloc_initialize_config(0, 0) == RPMALLOC_ALREADY_INITIALIZED);
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	rpmalloc_finalize();
+	if (!initialized)
+		return test_fail("Thread initialize as the first call did not initialize the allocator");
+	if (stats.heap_count > 1)
+		return test_fail("Thread initialize as the first call took two heaps");
+	printf("Thread initialize first tests passed\n");
+	return 0;
+}
+
+static void
+initialize_thread(void* argp) {
+	(void)sizeof(argp);
+	rpmalloc_thread_initialize();
+	void* block = rpmalloc(16);
+	rpfree(block);
+}
+
+static atomic_int initialize_race_ready;
+static atomic_int initialize_race_returned;
+static int initialize_race_heap_acquire;
+static int initialize_race_heap_failed;
+
+//! Wait until the initialization on the main thread has copied the configuration naming the argument as page name,
+//  then initialize the thread, or acquire, use and release a first class heap if initialize_race_heap_acquire is set,
+//  while the initialization runs. The page size is set from the start, as the previous initialization of the trial
+//  copied it back into the configuration and the finalize kept it. Reads the configuration while it is written, only
+//  to time the call, a data race a thread sanitizer reports
+static void
+initialize_race_thread(void* argp) {
+	const rpmalloc_config_t* config = rpmalloc_config();
+	atomic_store(&initialize_race_ready, 1);
+	while (!atomic_load(&initialize_race_returned) &&
+	       (*(const char* const volatile*)&config->page_name != (const char*)argp))
+		;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (initialize_race_heap_acquire) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		void* block = heap ? rpmalloc_heap_alloc(heap, 16) : 0;
+		initialize_race_heap_failed = !block;
+		if (block)
+			rpmalloc_heap_free(heap, block);
+		rpmalloc_heap_release(heap);
+		return;
+	}
+#endif
+	initialize_thread(0);
+}
+#endif
+
+static int
+test_initialize_after_finalize(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A heap acquire and a thread initialize after a finalize initialize the allocator again. They took a heap and
+	// left the allocator uninitialized, the next finalize doing nothing. The thread initializing the allocator again
+	// releases its heap at exit, it was taken as the main thread. The thread of the first initialization of the
+	// process, here the main thread, keeps its heap at exit
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	if (!heap)
+		return test_fail("Heap acquire after finalize failed");
+	if (rpmalloc_initialize_config(0, 0) != RPMALLOC_ALREADY_INITIALIZED)
+		return test_fail("Heap acquire after finalize did not initialize the allocator");
+	void* block = rpmalloc_heap_alloc(heap, 1000);
+	if (!block)
+		return test_fail("Allocation failed");
+	rpmalloc_heap_free(heap, block);
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+#endif
+	thread_arg targ;
+	targ.fn = initialize_thread;
+	targ.arg = 0;
+	thread_join(thread_run(&targ));
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	if (rpmalloc_initialize_config(0, 0) != RPMALLOC_ALREADY_INITIALIZED)
+		return test_fail("Thread initialize after finalize did not initialize the allocator");
+	if (stats.heap_count)
+		return test_fail("Heap of a thread initializing the allocator after finalize not released at thread exit");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Initialize after finalize tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_initialize_after_failure(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A thread initialize and a heap acquire after an initialization failed for huge pages initialize the allocator,
+	// on normal pages as the failure cleared enable_huge_pages. Skipped where huge pages are available
+	for (int iroute = 0; iroute < (RPMALLOC_FIRST_CLASS_HEAPS ? 2 : 1); ++iroute) {
+		rpmalloc_config_t config = {0};
+		config.enable_huge_pages = 1;
+		config.unmap_on_finalize = 1;
+		int result = rpmalloc_initialize_config(0, &config);
+		if (result == 0) {
+			rpmalloc_finalize();
+			memset(&config, 0, sizeof(config));
+			rpmalloc_initialize_config(0, &config);
+			rpmalloc_finalize();
+			printf("Initialize after failure test skipped (huge pages available)\n");
+			return 0;
+		}
+		if (result != -1)
+			return test_fail("Allocator already initialized at the start of the initialize after failure test");
+		if (iroute == 0) {
+			rpmalloc_thread_initialize();
+			if (!rpmalloc_is_thread_initialized())
+				return test_fail("Thread initialize after a failed initialization did not initialize the thread");
+		}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		if (iroute == 1) {
+			rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+			if (!heap)
+				return test_fail("Heap acquire after a failed initialization failed");
+			rpmalloc_heap_release(heap);
+		}
+#endif
+		if (rpmalloc_initialize_config(0, 0) != RPMALLOC_ALREADY_INITIALIZED)
+			return test_fail("Allocator not initialized after a failed initialization");
+		if (rpmalloc_config()->enable_huge_pages)
+			return test_fail("Huge pages enabled after a failed initialization");
+		rpmalloc_finalize();
+	}
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Initialize after failure tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_initialize_race(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A thread initialize while another thread initializes the allocator waits for the initialization, a thread
+	// heap taken before it registered the thread exit destructor was never released. With first class heaps every
+	// other trial races a heap acquire, which waits for the initialization too, where it took a heap while the
+	// initialization ran. The heap acquire trials pass without the wait as well, the acquire racing the initialization
+	// shows only under a thread sanitizer. Needs a second hardware thread
+	if (hardware_threads < 2) {
+		printf("Initialize race test skipped (one hardware thread)\n");
+		return 0;
+	}
+	static const char race_page_name[] = "rpmalloc-initialize-race";
+	static const unsigned int variant_count = RPMALLOC_FIRST_CLASS_HEAPS ? 2 : 1;
+	rpmalloc_config_t config;
+	for (unsigned int itrial = 0; itrial < 16 * variant_count; ++itrial) {
+		memset(&config, 0, sizeof(config));
+		config.unmap_on_finalize = 1;
+		rpmalloc_initialize_config(0, &config);
+		rpmalloc_finalize();
+		atomic_store(&initialize_race_ready, 0);
+		atomic_store(&initialize_race_returned, 0);
+		initialize_race_heap_acquire = (int)(itrial % variant_count);
+		initialize_race_heap_failed = 0;
+		thread_arg targ;
+		targ.fn = initialize_race_thread;
+		targ.arg = (void*)(uintptr_t)race_page_name;
+		uintptr_t thread = thread_run(&targ);
+		if (!thread)
+			return test_fail("Unable to create thread");
+		while (!atomic_load(&initialize_race_ready))
+			thread_yield();
+		config.page_name = race_page_name;
+		int result = rpmalloc_initialize_config(0, &config);
+		atomic_store(&initialize_race_returned, 1);
+		thread_join(thread);
+		rpmalloc_global_statistics_t stats;
+		rpmalloc_global_statistics(&stats);
+		rpmalloc_finalize();
+		if (result != 0)
+			return test_fail("Initialization raced by a thread initialize or a heap acquire not done");
+		if (initialize_race_heap_failed)
+			return test_fail("Heap acquired during the initialization failed to allocate");
+		if (stats.heap_count > 1)
+			return test_fail("Heap a thread took during the initialization not released");
+	}
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Initialize race tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_huge_pages(void) {
 	rpmalloc_config_t config = {0};
@@ -4965,6 +5167,238 @@ test_custom_decommit_zero(void) {
 	}
 #endif
 	printf("Custom interface decommit tests passed\n");
+	return 0;
+}
+
+static int
+test_map_only_interface(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// A global memory interface with only map and unmap functions has its memory used as mapped with decommit
+	// enabled, the blocks of heap structures too, which were committed with the missing commit function. First the
+	// heaps are kept from an initialization with the default interface, so only a block of heap configuration entries
+	// is mapped and committed, then every heap structure is mapped through the interface. The interface unmaps with
+	// munmap or VirtualFree(MEM_RELEASE), and both also release the mappings of the default interface, so it can run
+	// over heaps the default interface mapped
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	config.unmap_on_finalize = 0;
+	rpmalloc_initialize_config(0, &config);
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_release(rpmalloc_heap_acquire());
+#endif
+	rpmalloc_finalize();
+
+	rpmalloc_interface_t iface = {0};
+#if defined(_WIN32)
+	iface.memory_map = test_commit_fail_map;
+	iface.memory_unmap = test_commit_fail_unmap;
+	size_t* map_count = &test_commit_fail_maps;
+#else
+	iface.memory_map = test_keep_map;
+	iface.memory_unmap = test_keep_unmap;
+	size_t* map_count = &test_keep_maps;
+#endif
+	config.unmap_on_finalize = 1;
+	*map_count = 0;
+	if (rpmalloc_initialize_config(&iface, &config) != 0)
+		return test_fail("Initialize with a map and unmap only interface failed");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_config_t heap_config = {0, "rpmalloc-map-only-test"};
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	void* heap_block = heap ? rpmalloc_heap_alloc(heap, 1000) : 0;
+	if (!heap_block)
+		return test_fail("Allocation from a configured heap failed with a map and unmap only interface");
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+#endif
+	rpmalloc_finalize();
+
+	if (rpmalloc_initialize_config(&iface, &config) != 0)
+		return test_fail("Initialize with a map and unmap only interface failed");
+	static const size_t size[] = {16, 1000, 20000, 200000, 1024 * 1024, 3 * 1024 * 1024, 64 * 1024 * 1024};
+	enum { SIZES = sizeof(size) / sizeof(size[0]) };
+	void* block[SIZES];
+	for (int iloop = 0; iloop < 2; ++iloop) {
+		for (int isize = 0; isize < SIZES; ++isize) {
+			block[isize] = iloop ? rpcalloc(1, size[isize]) : rpmalloc(size[isize]);
+			if (!block[isize])
+				return test_fail("Allocation failed with a map and unmap only interface");
+			const unsigned char* bytes = block[isize];
+			for (size_t ibyte = 0; iloop && (ibyte < size[isize]); ibyte += 1021) {
+				if (bytes[ibyte])
+					return test_fail("Zeroed allocation not zeroed with a map and unmap only interface");
+			}
+			memset(block[isize], 0x5a, size[isize]);
+		}
+		for (int isize = 0; isize < SIZES; ++isize)
+			rpfree(block[isize]);
+		rpmalloc_thread_collect_unused();
+	}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	for (int iheap = 0; iheap < 2; ++iheap) {
+		heap = iheap ? rpmalloc_heap_acquire_ex(&heap_config) : rpmalloc_heap_acquire();
+		heap_block = heap ? rpmalloc_heap_alloc(heap, 200000) : 0;
+		if (!heap_block)
+			return test_fail("Allocation from a first class heap failed with a map and unmap only interface");
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+	}
+#endif
+	rpmalloc_thread_trim();
+	int used = (*map_count != 0);
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	if (!used)
+		return test_fail("Map and unmap only interface not used");
+	printf("Map and unmap only interface tests passed\n");
+#endif
+	return 0;
+}
+
+#if !RPMALLOC_TEST_OVERRIDE
+static int test_interface_fail_calls;
+
+static int
+test_interface_map_fail(size_t size) {
+	(void)sizeof(size);
+	++test_interface_fail_calls;
+	return 0;
+}
+
+static const rpmalloc_interface_t test_const_interface = {0, 0, 0, 0, test_interface_map_fail, 0};
+
+//! Initialize with an interface on the stack, out of scope once this returns. Called through a pointer so it is not
+//  inlined, and the next call overwrites the stack of the interface
+static int
+test_interface_initialize_scoped(void) {
+	rpmalloc_interface_t scoped;
+	memset(&scoped, 0, sizeof(scoped));
+	scoped.map_fail_callback = test_interface_map_fail;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	if (rpmalloc_initialize_config(&scoped, &config) != 0)
+		return -1;
+	return (scoped.memory_map || scoped.memory_commit || scoped.memory_decommit || scoped.memory_unmap) ? -2 : 0;
+}
+
+static void
+test_interface_overwrite_stack(void) {
+	volatile unsigned char stack[1024];
+	for (size_t ibyte = 0; ibyte < sizeof(stack); ++ibyte)
+		stack[ibyte] = 0xa5;
+}
+
+static void* volatile test_interface_block;
+
+//! A map of a quarter of the address space, which cannot succeed on 64-bit platforms, reaches the map fail callback of
+//  the interface in use. Passes where the map succeeds
+static int
+test_interface_map_fails(void) {
+	test_interface_fail_calls = 0;
+	test_interface_block = rpmalloc((size_t)-1 >> 2);
+	if (test_interface_block) {
+		rpfree(test_interface_block);
+		test_interface_block = 0;
+		return 1;
+	}
+	return test_interface_fail_calls ? 1 : 0;
+}
+#endif
+
+static int
+test_interface_copy(void) {
+#if !RPMALLOC_TEST_OVERRIDE
+	// The memory interface is copied at initialization, so a const interface in read-only memory and one going out of
+	// scope after the call work and are never changed. The default functions were written to the interface, which
+	// crashed for one in read-only memory, and the allocator kept a pointer to it. An interface without memory_map and
+	// memory_unmap is no longer filled in, so a heap acquire rejects it also when it was passed to the initialization
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	if (rpmalloc_initialize(&test_const_interface) != 0)
+		return test_fail("Initialize with a const interface failed");
+	void* block = rpmalloc(64 * 1024 * 1024);
+	if (!block)
+		return test_fail("Allocation failed with a const interface");
+	rpfree(block);
+	if (!test_interface_map_fails())
+		return test_fail("Map fail callback of a const interface not called");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_config_t const_heap_config = {&test_const_interface, 0};
+	errno = 0;
+	if (rpmalloc_heap_acquire_ex(&const_heap_config) || (errno != EINVAL))
+		return test_fail("Heap acquired with the initialization interface without memory_map and memory_unmap");
+#endif
+	rpmalloc_finalize();
+
+	int (*volatile initialize_scoped)(void) = test_interface_initialize_scoped;
+	void (*volatile overwrite_stack)(void) = test_interface_overwrite_stack;
+	int result = initialize_scoped();
+	if (result == -1)
+		return test_fail("Initialize with an interface on the stack failed");
+	if (result == -2)
+		return test_fail("Initialize wrote to the memory interface");
+	overwrite_stack();
+	static const size_t size[] = {16, 1000, 20000, 200000, 64 * 1024 * 1024};
+	for (size_t isize = 0; isize < sizeof(size) / sizeof(size[0]); ++isize) {
+		block = rpmalloc(size[isize]);
+		if (!block)
+			return test_fail("Allocation failed with an interface out of scope");
+		memset(block, 0x5a, size[isize]);
+		rpfree(block);
+	}
+	if (!test_interface_map_fails())
+		return test_fail("Map fail callback of an interface out of scope not called");
+	rpmalloc_finalize();
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	// A heap acquired with the interface passed to the initialization is configured with it like with any other
+	// interface, its huge blocks bypass the huge block cache and are unmapped when freed
+	rpmalloc_interface_t iface = {0};
+	iface.memory_map = test_commit_fail_map;
+	iface.memory_unmap = test_commit_fail_unmap;
+	rpmalloc_initialize_config(&iface, &config);
+	rpmalloc_heap_config_t heap_config = {&iface, 0};
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	block = heap ? rpmalloc_heap_alloc(heap, 16 * 1024 * 1024) : 0;
+	if (!block)
+		return test_fail("Allocation from a heap configured with the global interface failed");
+	size_t unmaps = test_commit_fail_unmaps;
+	rpmalloc_heap_free(heap, block);
+	if (test_commit_fail_unmaps != unmaps + 1)
+		return test_fail("Huge block of a heap configured with the interface passed to initialize not unmapped");
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+
+	// A heap configured with only a page name maps through the default interface, and a span it keeps across a
+	// finalize is unmapped through it after an initialization with another interface. The span recorded the copy of
+	// the interface, which that initialization overwrote
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_heap_config_t name_config = {0, "rpmalloc-interface-copy-test"};
+	heap = rpmalloc_heap_acquire_ex(&name_config);
+	block = heap ? rpmalloc_heap_alloc(heap, 1000) : 0;
+	if (!block)
+		return test_fail("Allocation from a heap configured with a page name failed");
+	rpmalloc_heap_free(heap, block);
+	rpmalloc_finalize();
+	rpmalloc_initialize_config(&iface, &config);
+	unmaps = test_commit_fail_unmaps;
+	rpmalloc_heap_release(heap);
+	if (test_commit_fail_unmaps != unmaps)
+		return test_fail("Span of a heap configured with a page name unmapped through a later interface");
+	rpmalloc_finalize();
+#endif
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Memory interface copy tests passed\n");
+#endif
 	return 0;
 }
 
@@ -7912,6 +8346,10 @@ test_run(int argc, char** argv) {
 				test_loop_scale = (unsigned int)value;
 		}
 	}
+#if !RPMALLOC_TEST_OVERRIDE
+	if (test_thread_initialize_first())
+		return -1;
+#endif
 	// Runs first, while the heap has no free pages of the medium-large page type left by other tests
 	if (test_page_decommit_other_type())
 		return -1;
@@ -7989,6 +8427,12 @@ test_run(int argc, char** argv) {
 		return -1;
 	if (test_initialize_already())
 		return -1;
+	if (test_initialize_after_finalize())
+		return -1;
+	if (test_initialize_after_failure())
+		return -1;
+	if (test_initialize_race())
+		return -1;
 	if (test_huge_pages())
 		return -1;
 	if (test_transparent_huge_pages())
@@ -8034,6 +8478,10 @@ test_run(int argc, char** argv) {
 	if (test_page_decommit())
 		return -1;
 	if (test_custom_decommit_zero())
+		return -1;
+	if (test_map_only_interface())
+		return -1;
+	if (test_interface_copy())
 		return -1;
 	if (test_heap_map_fail())
 		return -1;

@@ -183,9 +183,8 @@ typedef struct rpmalloc_interface_t {
 	//  it can be called by multiple threads simultaneously.
 	void* (*memory_map)(size_t size, size_t alignment, size_t* offset, size_t* mapped_size);
 	//! Commit a range of memory pages. Return non-zero if the operation failed and the address range could not be
-	//  committed. Must be set in the global memory interface unless decommit is disabled, as the library commits the
-	//  memory of its heap structures with it. Unless both memory_commit and memory_decommit are set, spans and huge
-	//  blocks are used as mapped and never decommitted.
+	//  committed. Unless both memory_commit and memory_decommit are set, memory is used as mapped and never
+	//  decommitted.
 	int (*memory_commit)(void* address, size_t size);
 	//! Decommit a range of memory pages. Return non-zero if the operation failed and the address range could not be
 	//  decommitted. The pages may keep their content, zeroed allocations take recommitted pages as zero only with the
@@ -211,7 +210,8 @@ typedef struct rpmalloc_interface_t {
 	//  failed check as a build without asserts would. It can be called inside the allocator, holding locks or while
 	//  mapping memory, so it must not call into rpmalloc, which with the standard library override includes anything
 	//  that allocates, such as printf. Only the callback of the global memory interface is called, asserts failing
-	//  before the allocator is initialized call the standard assert()
+	//  before the first initialization call the standard assert(), and after a finalize the callback of the latest
+	//  initialization is still called
 	void (*error_callback)(const char* message);
 } rpmalloc_interface_t;
 
@@ -285,7 +285,7 @@ typedef struct rpmalloc_config_t {
 //  initialization failed. The heap of the calling thread is created here or on demand: if its memory cannot be
 //  mapped, the allocations of the thread return null, each retrying to get a heap
 RPMALLOC_EXPORT int
-rpmalloc_initialize(rpmalloc_interface_t* memory_interface);
+rpmalloc_initialize(const rpmalloc_interface_t* memory_interface);
 
 //! Returned by rpmalloc_initialize_config when the allocator was already initialized, the memory interface and
 //  configuration passed were not applied
@@ -293,14 +293,21 @@ rpmalloc_initialize(rpmalloc_interface_t* memory_interface);
 
 //! Initialize allocator and the calling thread with the given memory interface and configuration. A null memory
 //  interface uses the default implementation, a null configuration the current one (the defaults, or the
-//  configuration in effect after an earlier initialization). The memory interface is used in place, not copied, and
-//  must stay valid while the allocator uses it. If it lacks memory_map or memory_unmap the default functions are
-//  written to it. Returns 0 if the allocator was initialized with them, RPMALLOC_ALREADY_INITIALIZED if it was
-//  already initialized (by an earlier call or an allocation, also on another thread) and they were not applied, and
-//  -1 if initialization failed (huge pages requested but not available), leaving the allocator uninitialized. The
-//  configuration in effect is copied back to config if not null
+//  configuration in effect after an earlier initialization). The memory interface is copied and not changed, so it can
+//  be const or go out of scope after the call, and changing it afterwards has no effect. If it lacks memory_map or
+//  memory_unmap the default functions are used for all four memory functions. Returns 0 if the allocator was
+//  initialized with them, RPMALLOC_ALREADY_INITIALIZED if it was already initialized (by an earlier call or an
+//  allocation, also on another thread) and they were not applied, and -1 if initialization failed (huge pages
+//  requested but not available), leaving the allocator uninitialized and enable_huge_pages cleared in the
+//  configuration in effect, so the next initialization runs on normal pages. An allocation whose implicit
+//  initialization fails this way returns null. The configuration in effect is copied back to config if not null.
+//  Memory mapped through the global memory interface, the default one or one passed to an initialization, that a
+//  finalize keeps (heap memory without unmap_on_finalize, huge blocks still allocated) is unmapped through the
+//  interface of the latest initialization, so initializing again with a different interface while such memory is live
+//  is not supported. The spans and huge blocks that the default functions mapped for a first class heap configured with
+//  only a page name are excepted, they are unmapped through the default functions
 RPMALLOC_EXPORT int
-rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config);
+rpmalloc_initialize_config(const rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config);
 
 //! Get allocator configuration in effect
 RPMALLOC_EXPORT const rpmalloc_config_t*
@@ -308,16 +315,26 @@ rpmalloc_config(void);
 
 //! Finalize allocator and the calling thread, and unmap the cached huge block mappings. Does nothing if the allocator
 //  is not initialized. The memory of the heaps is unmapped only with unmap_on_finalize, after which no block may be
-//  used. Huge blocks still allocated by the heap of a thread, or by a released first class heap, stay mapped
+//  used. Huge blocks still allocated by the heap of a thread, or by a released first class heap, stay mapped. Memory
+//  it keeps that was mapped through the global memory interface, the default one or one passed to the initialization,
+//  is unmapped through the interface of the latest initialization, except the spans and huge blocks that the default
+//  functions mapped for a first class heap configured with only a page name, which are unmapped through the default
+//  functions, see rpmalloc_initialize_config. The configuration in effect is kept for later initializations without a
+//  configuration, the implicit initialization of an allocation, a thread initialize or a heap acquire included, so one
+//  with huge pages in use requests them again
 RPMALLOC_EXPORT void
 rpmalloc_finalize(void);
 
-//! Initialize allocator for calling thread
+//! Initialize allocator for calling thread. Initializes the allocator first if it is not initialized, also after
+//  rpmalloc_finalize, as an allocation does, or waits for another thread initializing it
 RPMALLOC_EXPORT void
 rpmalloc_thread_initialize(void);
 
 //! Finalize allocator for calling thread, releasing its heap for reuse by other threads. Done automatically at
-//  thread exit, except for the thread that initialized the allocator
+//  thread exit, except for the thread that made the first initialization of the process and a later thread given its
+//  thread pointer, which are taken as the main thread and keep their heap at exit even if they are not the main
+//  thread of the process, also after rpmalloc_finalize. Another thread initializing the allocator again after
+//  rpmalloc_finalize releases its heap at exit
 RPMALLOC_EXPORT void
 rpmalloc_thread_finalize(void);
 
@@ -464,9 +481,11 @@ rpmalloc_linker_reference(void);
 typedef struct heap_t rpmalloc_heap_t;
 
 //! Acquire a new heap. Will reuse a released first class heap holding no live block or a heap not used yet, or else
-//  map memory for new heaps. Returns null if the memory for a new heap cannot be mapped. Heap API is implemented with
-//  the strict assumption that only one single thread will call heap functions for a given heap at any given time,
-//  frees of its blocks with rpfree included, no functions are thread safe.
+//  map memory for new heaps. Initializes the allocator first if it is not initialized, as rpmalloc_thread_initialize
+//  does. Returns null if the memory for a new heap cannot be mapped, or if that initialization fails (huge pages
+//  requested but not available, see rpmalloc_initialize_config). Heap API is implemented with the strict assumption
+//  that only one single thread will call heap functions for a given heap at any given time, frees of its blocks with
+//  rpfree included, no functions are thread safe.
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire(void);
 
@@ -488,9 +507,10 @@ typedef struct rpmalloc_heap_config_t {
 //  thread, and its huge blocks bypass the huge block cache. A released heap holding no live block, huge blocks aside,
 //  unmaps its memory through its interface on release, one still holding blocks is never reused and keeps its memory
 //  until a finalize with unmap_on_finalize. The memory interface must stay valid until every span and huge block of
-//  the heap is unmapped. A null config, or one without interface and page name, acquires a heap as
-//  rpmalloc_heap_acquire does. Returns null if the heap cannot be created, with errno EINVAL if the memory interface
-//  lacks memory_map or memory_unmap
+//  the heap is unmapped. An interface passed to the initialization also configures a heap, the allocator maps with a
+//  copy of that one. A null config, or one without interface and page name, acquires a heap as rpmalloc_heap_acquire
+//  does. Returns null if the heap cannot be created, with errno EINVAL if the memory interface lacks memory_map or
+//  memory_unmap
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config);
 

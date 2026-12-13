@@ -297,7 +297,7 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #define rpmalloc_assert(truth, message)                                                      \
 	do {                                                                                     \
 		if (!(truth)) {                                                                      \
-			if (global_memory_interface && global_memory_interface->error_callback)          \
+			if (global_memory_interface->error_callback)                                     \
 				global_memory_interface->error_callback(message " (" #truth ") at " __FILE__ \
 				                                        ":" RPMALLOC_TOSTRING(__LINE__));    \
 			else                                                                             \
@@ -1098,10 +1098,14 @@ static atomic_uint global_heap_id = 1;
 #define RPMALLOC_INIT_RUNNING 1
 #define RPMALLOC_INIT_DONE 2
 static atomic_int global_rpmalloc_init_state;
-static rpmalloc_interface_t* global_memory_interface;
-static rpmalloc_interface_t global_memory_interface_default;
+//! Memory interface in use, a copy of the one passed to the initialization, which can then be const or short-lived.
+//  Spans compare interfaces by address to tell the global interface from the one of a configured heap, so an interface
+//  passed to rpmalloc_heap_acquire_ex configures the heap also if it was passed to the initialization
+static rpmalloc_interface_t global_memory_interface_copy;
+#define global_memory_interface ((const rpmalloc_interface_t*)&global_memory_interface_copy)
 static rpmalloc_config_t global_config = {.enable_thp = ENABLE_THP};
-//! Thread that initialized the allocator, taken as the main thread by the thread destructor
+//! Thread of the first initialization of the process, taken as the main thread by the thread destructor. Kept across a
+//  finalize, so another thread initializing the allocator again releases its heap at exit
 static uintptr_t global_main_thread_id;
 //! Set when the module is unloaded or the process exits, the thread destructor is not registered again
 static int global_module_detached;
@@ -1993,17 +1997,24 @@ span_memory_interface(const span_t* span) {
 	return span->configured ? span->memory_interface : global_memory_interface;
 }
 
-//! Check if the memory interface commits and decommits, without which a span is used as mapped
+//! Check if the memory interface commits and decommits, without which a span, a huge block or a block of heap
+//  structures is used as mapped
 static inline int
 memory_interface_commit_on_demand(const rpmalloc_interface_t* memory_interface) {
 	return os_commit_on_demand() && memory_interface->memory_commit && memory_interface->memory_decommit;
 }
 
-//! Set up the memory interface and page name of a fresh span mapping
+//! Set up the memory interface and page name of a fresh span mapping. A span mapped through the global interface
+//  holding the default functions records a constant default interface rather than the global copy, which the next
+//  initialization overwrites, so a span of a heap configured with only a page name kept across a finalize is unmapped
+//  through the default functions that mapped it
 static void
 span_set_memory_interface(span_t* span, size_t size, const rpmalloc_interface_t* memory_interface,
                           const char* page_name) {
+	static const rpmalloc_interface_t os_memory_interface = {os_mmap, os_mcommit, os_mdecommit, os_munmap, 0, 0};
 	span->configured = (memory_interface != global_memory_interface) || (page_name != 0);
+	if ((memory_interface == global_memory_interface) && (memory_interface->memory_map == os_mmap))
+		memory_interface = &os_memory_interface;
 	span->memory_interface = memory_interface;
 	if (page_name && (memory_interface->memory_map == os_mmap))
 		os_set_page_name_to(span, size, page_name);
@@ -3651,7 +3662,8 @@ heap_config_entry_allocate(void) {
 	size_t mapped_size = 0;
 	heap_config_block_t* block = memory_interface_map(block_size, 0, &offset, &mapped_size);
 #if ENABLE_DECOMMIT
-	if (block && os_commit_on_demand() && (global_memory_interface->memory_commit(block, block_size) != 0)) {
+	if (block && memory_interface_commit_on_demand(global_memory_interface) &&
+	    (global_memory_interface->memory_commit(block, block_size) != 0)) {
 		global_memory_interface->memory_unmap(block, offset, mapped_size);
 		block = 0;
 	}
@@ -3721,12 +3733,9 @@ heap_initialize(void* block) {
 //  again for a size class. A new mapping is carved into as many heaps as fit, the extras joining the pristine heaps,
 //  rather than mapping (and with huge pages committing) a page per heap. Only the first heap records the mapping,
 //  and unmaps it at finalize. Creation is serialized through global_heap_creating, so a burst of thread starts maps
-//  one block while the other requests wait for its heaps
+//  one block while the other requests wait for its heaps. The callers have initialized the allocator
 static heap_t*
 heap_allocate_new(int first_class) {
-	if (!global_config.page_size)
-		rpmalloc_initialize(0);
-
 	heap_lock_acquire();
 	uint32_t spin = 0;
 	while (1) {
@@ -3792,7 +3801,8 @@ heap_allocate_new(int first_class) {
 	size_t mapped_size = 0;
 	block_t* block = memory_interface_map(block_size, 0, &offset, &mapped_size);
 #if ENABLE_DECOMMIT
-	if (block && os_commit_on_demand() && (global_memory_interface->memory_commit(block, block_size) != 0)) {
+	if (block && memory_interface_commit_on_demand(global_memory_interface) &&
+	    (global_memory_interface->memory_commit(block, block_size) != 0)) {
 		global_memory_interface->memory_unmap(block, offset, mapped_size);
 		block = 0;
 	}
@@ -4908,9 +4918,9 @@ heap_page_commit_check(heap_t* heap, uint32_t page_type) {
 }
 
 
-//! Give a thread without a heap, not yet initialized or with its heap idle, its heap and retry. If the heap block
-//  cannot be mapped the thread keeps the fallback heap and the allocation fails. Out of line so the page path keeps
-//  no registers for it
+//! Give a thread without a heap, not yet initialized or with its heap idle, its heap and retry. If the initialization
+//  fails (huge pages of the configuration kept by a finalize not available) or the heap block cannot be mapped, the
+//  thread keeps the fallback heap and the allocation fails. Out of line so the page path keeps no registers for it
 static NOINLINE page_t*
 heap_get_page_thread_init(uint32_t size_class) {
 	rpmalloc_initialize(0);
@@ -5258,7 +5268,7 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 }
 
 //! Huge block allocation path. A thread without a heap, not yet initialized or with its heap idle, takes its heap
-//  first, the allocation fails if the heap block could not be mapped
+//  first, the allocation fails if the initialization failed or the heap block could not be mapped
 static NOINLINE RPMALLOC_ALLOCATOR void*
 heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 	if (global_thread.chain_count != 0)
@@ -6158,10 +6168,10 @@ os_parse_decimal(const char* text) {
 #endif
 
 static int
-rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config);
+rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config);
 
 extern int
-rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config) {
+rpmalloc_initialize_config(const rpmalloc_interface_t* memory_interface, rpmalloc_config_t* config) {
 	int result = rpmalloc_initialize_with(memory_interface, config);
 	if (config)
 		*config = global_config;
@@ -6169,22 +6179,22 @@ rpmalloc_initialize_config(rpmalloc_interface_t* memory_interface, rpmalloc_conf
 }
 
 extern int
-rpmalloc_initialize(rpmalloc_interface_t* memory_interface) {
+rpmalloc_initialize(const rpmalloc_interface_t* memory_interface) {
 	int result = rpmalloc_initialize_with(memory_interface, 0);
 	return (result == RPMALLOC_ALREADY_INITIALIZED) ? 0 : result;
 }
 
 //! Initialize the allocator with the given configuration, or the current one if null. If the allocator is already
 //  initialized, also by another thread initializing it concurrently, returns RPMALLOC_ALREADY_INITIALIZED without
-//  applying the memory interface and configuration. Only the initializing thread copies the configuration, once no
-//  other thread can be initializing it. Returns -1 if huge pages were requested but are not available, leaving the
-//  allocator uninitialized and enable_huge_pages cleared so the caller can initialize again without them. With
-//  ENABLE_OVERRIDE unmap_on_finalize is cleared, the C runtime's own allocations stay in use after a finalize. Huge
-//  block mappings are sized and advised for transparent huge pages only if the huge page size is a multiple of the
-//  page size and at most 2MiB, larger ones (32MiB and 512MiB with 16KiB and 64KiB page kernels) would round every
-//  huge block up to one
+//  applying the memory interface and configuration. Only the initializing thread copies the configuration and the
+//  memory interface, once no other thread can be initializing it. Returns -1 if huge pages were requested but are not
+//  available, leaving the allocator uninitialized and enable_huge_pages cleared so the caller can initialize again
+//  without them. With ENABLE_OVERRIDE unmap_on_finalize is cleared, the C runtime's own allocations stay in use after a
+//  finalize. Huge block mappings are sized and advised for transparent huge pages only if the huge page size is a
+//  multiple of the page size and at most 2MiB, larger ones (32MiB and 512MiB with 16KiB and 64KiB page kernels) would
+//  round every huge block up to one
 static int
-rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config) {
+rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpmalloc_config_t* config) {
 	for (;;) {
 		int state = atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire);
 		if (state == RPMALLOC_INIT_DONE) {
@@ -6209,12 +6219,15 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 
 	const int huge_pages_requested = global_config.enable_huge_pages;
 
-	global_memory_interface = memory_interface ? memory_interface : &global_memory_interface_default;
-	if (!global_memory_interface->memory_map || !global_memory_interface->memory_unmap) {
-		global_memory_interface->memory_map = os_mmap;
-		global_memory_interface->memory_commit = os_mcommit;
-		global_memory_interface->memory_decommit = os_mdecommit;
-		global_memory_interface->memory_unmap = os_munmap;
+	if (memory_interface)
+		global_memory_interface_copy = *memory_interface;
+	else
+		memset(&global_memory_interface_copy, 0, sizeof(global_memory_interface_copy));
+	if (!global_memory_interface_copy.memory_map || !global_memory_interface_copy.memory_unmap) {
+		global_memory_interface_copy.memory_map = os_mmap;
+		global_memory_interface_copy.memory_commit = os_mcommit;
+		global_memory_interface_copy.memory_decommit = os_mdecommit;
+		global_memory_interface_copy.memory_unmap = os_munmap;
 	}
 
 #if ENABLE_OVERRIDE
@@ -6492,7 +6505,8 @@ rpmalloc_initialize_with(rpmalloc_interface_t* memory_interface, const rpmalloc_
 		pthread_key_created = (pthread_key_create(&pthread_key, rpmalloc_thread_destructor) == 0);
 #endif
 
-	global_main_thread_id = get_thread_id();
+	if (!global_main_thread_id)
+		global_main_thread_id = get_thread_id();
 	global_heap_orphan.owner_thread = ORPHAN_HEAP_OWNER;
 
 	atomic_store_explicit(&global_rpmalloc_init_state, RPMALLOC_INIT_DONE, memory_order_release);
@@ -6688,14 +6702,19 @@ rpmalloc_finalize(void) {
 #endif
 
 	global_heap_creating = 0;
-	global_main_thread_id = 0;
 	atomic_store_explicit(&global_rpmalloc_init_state, RPMALLOC_INIT_UNINIT, memory_order_release);
 }
 
+//! Unless the allocator is initialized, as while another thread initializes it, after a finalize or after a failed
+//  initialization, the thread initializes it or waits for its initialization, which ends by taking the thread heap
+//  here. A heap taken before the thread exit destructor is registered would never be released, and the acquire load
+//  pairing with the release store of the done state makes the global setup visible to the thread
 extern void
 rpmalloc_thread_initialize(void) {
 	if (get_thread_heap() == global_heap_default) {
-		if (global_thread.idle_heap)
+		if (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE)
+			rpmalloc_initialize(0);
+		else if (global_thread.idle_heap)
 			heap_idle_attach(global_thread.idle_heap);
 		else
 			get_thread_heap_allocate();
@@ -7256,9 +7275,13 @@ rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats) {
 
 //! The heap must hold no block, or rpmalloc_heap_free_all would free blocks allocated before the acquire, so
 //  heap_allocate(1) never returns a released heap with live blocks. A zero owner thread makes the caller of the heap
-//  functions its owner. Returns null if the heap block cannot be mapped
+//  functions its owner. Unless the allocator is initialized the caller initializes it or waits for it, as in
+//  rpmalloc_thread_initialize. Returns null if the initialization fails or the heap block cannot be mapped
 rpmalloc_heap_t*
 rpmalloc_heap_acquire(void) {
+	if ((atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE) &&
+	    (rpmalloc_initialize(0) != 0))
+		return 0;
 	heap_t* heap = heap_allocate(1);
 	if (UNEXPECTED(heap == 0))
 		return 0;
