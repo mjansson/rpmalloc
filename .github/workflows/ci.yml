@@ -53,6 +53,18 @@ jobs:
             found=1; echo "::group::$b"; "$b"; echo "::endgroup::"
           done
           [ "$found" -eq 1 ] || { echo "no test binaries found"; exit 1; }
+      # rpmalloc.h has a last branch for compilers that define none of __clang__, __GNUC__ and _MSC_VER: compile
+      # rpmalloc.c with clang posing as one, in the default configuration without the override, which on glibc needs
+      # GCC, Clang or TinyCC, and in the test configuration
+      - name: Compile as an unknown compiler
+        if: matrix.toolchain == 'clang'
+        run: |
+          set -eu
+          for defs in "-DENABLE_OVERRIDE=0" "$RP_DEFS"; do
+            clang -std=c11 -O2 -D_GNU_SOURCE -Wno-builtin-macro-redefined -Wno-static-in-inline -U__clang__ \
+              -U__clang_major__ -U__clang_minor__ -U__clang_patchlevel__ -U__GNUC__ -U__GNUC_MINOR__ \
+              -U__GNUC_PATCHLEVEL__ $defs $RP_INC -c rpmalloc/rpmalloc.c -o unknown-compiler.o
+          done
 
   # ---------------------------------------------------------------------------
   # Alpine Linux (musl libc), gcc + clang, build and run the ninja suite in a

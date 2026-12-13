@@ -61,7 +61,10 @@ extern "C" {
 #define RPMALLOC_CDECL __cdecl
 #else
 #define RPMALLOC_EXPORT
+#define RPMALLOC_RESTRICT
 #define RPMALLOC_ALLOCATOR
+// C11 alignment, glibc defines __attribute__ away for compilers it does not know
+#define RPMALLOC_CACHE_ALIGNED _Alignas(RPMALLOC_CACHE_LINE_SIZE)
 #define RPMALLOC_ATTRIB_MALLOC
 #define RPMALLOC_ATTRIB_ALLOC_SIZE(size)
 #define RPMALLOC_ATTRIB_ALLOC_SIZE2(count, size)

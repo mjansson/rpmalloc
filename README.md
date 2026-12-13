@@ -85,7 +85,7 @@ Integer safety checks on all calls are enabled if __ENABLE_VALIDATE_ARGS__ is de
 
 Asserts are enabled if __ENABLE_ASSERTS__ is defined to 1 (default is 0, or disabled), either on compile command line or by setting the value in `rpmalloc.c`.
 
-The overrides of standard library malloc entry points in __malloc.c__ are enabled if __ENABLE_OVERRIDE__ is defined to 1 (this is the default). With the override the `unmap_on_finalize` configuration option is ignored, as rpmalloc then backs memory the C runtime still uses after finalize.
+The overrides of standard library malloc entry points in __malloc.c__ are enabled if __ENABLE_OVERRIDE__ is defined to 1 (this is the default). With the override the `unmap_on_finalize` configuration option is ignored, as rpmalloc then backs memory the C runtime still uses after finalize. With glibc the override needs GCC, Clang or TinyCC: glibc defines `__attribute__` away for other compilers, which drops the aliases the override is made of, and the program keeps the glibc allocator.
 
 To enable support for first class heaps, define __RPMALLOC_FIRST_CLASS_HEAPS__ to 1 (default is 0, or disabled).
 
