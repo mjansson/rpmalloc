@@ -529,8 +529,8 @@ rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config);
 
 //! Release a heap (does NOT free the memory allocated by the heap, use rpmalloc_heap_free_all before releasing the
 //  heap). Releasing a heap will enable it to be reused by other threads, a heap still holding blocks other than huge
-//  blocks only as the heap of a thread, and not at all if it has its own memory interface or page name. Huge blocks
-//  still allocated can then be freed by any thread. Safe to pass a null pointer.
+//  blocks only as the heap of a thread, and not at all if it has its own memory interface or page name. Blocks still
+//  allocated can then be freed by any thread, also while another thread takes the heap. Safe to pass a null pointer.
 RPMALLOC_EXPORT void
 rpmalloc_heap_release(rpmalloc_heap_t* heap);
 

@@ -809,6 +809,9 @@ typedef struct page_slot_t {
 //! Owner thread ID of the orphan heap, which no thread owns. Non-zero, as a zero owner marks a first class heap
 //  without a thread, which the free path treats as owned by the caller
 #define ORPHAN_HEAP_OWNER ((uintptr_t)1)
+//! Owner thread ID of a released first class heap until a thread or a first class request takes it. Non-zero, so the
+//  blocks it still holds are freed through the cross-thread path, from any thread and while a thread takes the heap
+#define RELEASED_HEAP_OWNER ((uintptr_t)1)
 
 //! A span holds pages of one type, or a single huge block. It starts with the slot table and the page structures. A
 //  span committing on demand commits the slot table when mapped and the page structures as its pages are initialized.
@@ -862,7 +865,8 @@ struct span_t {
 struct heap_t {
 	union {
 		struct {
-			//! Owning thread ID, zero for a first class heap that is not the heap of a thread
+			//! Owning thread ID, zero for a first class heap that is not the heap of a thread, RELEASED_HEAP_OWNER
+			//  for a released first class heap
 			uintptr_t owner_thread;
 			//! Blocks other threads freed into full pages, per page type
 			atomic_uintptr_t thread_free[4];
@@ -4090,6 +4094,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 	}
 #endif
 	if (heap->first_class) {
+		heap->owner_thread = RELEASED_HEAP_OWNER;
 #if RPMALLOC_FIRST_CLASS_HEAPS
 		if (UNEXPECTED(heap->first_class & HEAP_CONFIGURED)) {
 			if (heap_has_spans(heap)) {

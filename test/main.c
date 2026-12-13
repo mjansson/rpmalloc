@@ -4115,6 +4115,198 @@ test_released_heap_batching(void) {
 	return 0;
 }
 
+#if !RPMALLOC_TEST_OVERRIDE
+static void
+test_initialize_unmapped(void);
+#endif
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+
+enum { RELEASED_FREE_BLOCKS = 1024, RELEASED_ADOPT_BLOCKS = 2048, RELEASED_FREE_THREADS = 2 };
+
+typedef struct released_free_test_t {
+	void* leftover[RELEASED_FREE_BLOCKS];
+	uint64_t* adopted[RELEASED_ADOPT_BLOCKS];
+	rpmalloc_heap_t* heap;
+	//! Number of freeing threads freeing the leftover blocks of the current iteration
+	int free_threads;
+	//! Iteration the threads get ready for, and the iteration started once all are ready
+	atomic_int iteration;
+	atomic_int go;
+	atomic_int free_ready[RELEASED_FREE_THREADS];
+	atomic_int free_done[RELEASED_FREE_THREADS];
+	atomic_int adopt_ready;
+	atomic_int adopt_done;
+	atomic_int quit;
+	int adopted_count;
+	int corrupt_count;
+} released_free_test_t;
+
+typedef struct released_free_thread_arg_t {
+	released_free_test_t* test;
+	int index;
+} released_free_thread_arg_t;
+
+static void
+released_free_wait(atomic_int* value, int expected) {
+	while (atomic_load(value) != expected)
+		thread_yield();
+}
+
+static void
+released_free_thread(void* argp) {
+	released_free_thread_arg_t* arg = argp;
+	released_free_test_t* test = arg->test;
+	rpmalloc_thread_initialize();
+	atomic_store(&test->free_done[arg->index], 0);
+	int seen = 0;
+	while (!atomic_load(&test->quit)) {
+		int iteration = atomic_load(&test->iteration);
+		if (iteration == seen) {
+			thread_yield();
+			continue;
+		}
+		seen = iteration;
+		atomic_store(&test->free_ready[arg->index], iteration);
+		released_free_wait(&test->go, iteration);
+		for (int iblock = RELEASED_FREE_BLOCKS - 1 - arg->index; (arg->index < test->free_threads) && (iblock >= 0);
+		     iblock -= test->free_threads)
+			rpfree(test->leftover[iblock]);
+		atomic_store(&test->free_done[arg->index], iteration);
+	}
+}
+
+//! The thread takes the released heap as its thread heap at its first allocation, and stays alive until the test
+//  ends so that its heap is not queued for the next iteration's thread to take instead
+static void
+released_adopt_thread(void* argp) {
+	released_free_test_t* test = argp;
+	int iteration = atomic_load(&test->iteration);
+	atomic_store(&test->adopt_ready, iteration);
+	released_free_wait(&test->go, iteration);
+	int corrupt = 0;
+	for (int iblock = 0; iblock < RELEASED_ADOPT_BLOCKS; ++iblock) {
+		uint64_t* block = rpmalloc(64);
+		test->adopted[iblock] = block;
+		if (!block) {
+			corrupt = 1;
+			continue;
+		}
+		block[1] = ((uint64_t)iteration << 32) | (uint64_t)iblock;
+		block[2] = ~block[1];
+	}
+	for (int iblock = 0; iblock < RELEASED_ADOPT_BLOCKS; ++iblock) {
+		uint64_t* block = test->adopted[iblock];
+		if (block && ((block[1] != (((uint64_t)iteration << 32) | (uint64_t)iblock)) || (block[2] != ~block[1])))
+			corrupt = 1;
+	}
+	if (test->adopted[0] && (rpmalloc_get_heap_for_ptr(test->adopted[0]) == test->heap))
+		++test->adopted_count;
+	if (corrupt) {
+		++test->corrupt_count;
+	} else {
+		for (int iblock = 0; iblock < RELEASED_ADOPT_BLOCKS; ++iblock)
+			rpfree(test->adopted[iblock]);
+	}
+	atomic_store(&test->adopt_done, iteration);
+	while (!atomic_load(&test->quit))
+		thread_sleep(10);
+}
+
+#endif
+
+static int
+test_released_heap_free(void) {
+	// The blocks a first class heap still holds when released are freed by other threads, either one thread while a
+	// new thread takes the released heap as its thread heap at its first allocation, or two threads at once before a
+	// new thread takes it. A released heap is freed into through the cross-thread path, a free taken as local raced
+	// with the allocations of the new thread and handed out blocks twice. Starts from unmapped heaps so the released
+	// heap is the only one in the heap queue (the override build cannot unmap at finalize, threads may take other
+	// heaps first)
+#if RPMALLOC_FIRST_CLASS_HEAPS
+#if !RPMALLOC_TEST_OVERRIDE
+	test_initialize_unmapped();
+#else
+	rpmalloc_initialize(0);
+#endif
+	static released_free_test_t test;
+	memset(&test, 0, sizeof(test));
+	// Each iteration keeps a thread and the span of its heap, 256MiB of address space
+	const int iterations = (sizeof(void*) > 4) ? (int)test_scale(128) : 2;
+	enum { MAX_ITERATIONS = 2 * 128 };
+	static uintptr_t adopt_thread[MAX_ITERATIONS];
+	static thread_arg adopt_arg[MAX_ITERATIONS];
+	released_free_thread_arg_t free_arg[RELEASED_FREE_THREADS];
+	thread_arg free_targ[RELEASED_FREE_THREADS];
+	uintptr_t free_thread[RELEASED_FREE_THREADS];
+	for (int ithread = 0; ithread < RELEASED_FREE_THREADS; ++ithread) {
+		free_arg[ithread].test = &test;
+		free_arg[ithread].index = ithread;
+		free_targ[ithread].fn = released_free_thread;
+		free_targ[ithread].arg = &free_arg[ithread];
+		atomic_store(&test.free_done[ithread], -1);
+		free_thread[ithread] = thread_run(&free_targ[ithread]);
+		if (!free_thread[ithread])
+			return test_fail("Failed to start thread in released heap free test");
+		// The freeing thread takes its heap before a heap is released
+		released_free_wait(&test.free_done[ithread], 0);
+	}
+
+	int thread_count = 0;
+	for (int iteration = 1; iteration <= 2 * iterations; ++iteration) {
+		int two_threads = (iteration > iterations);
+		test.free_threads = two_threads ? 2 : 1;
+		test.heap = rpmalloc_heap_acquire();
+		if (!test.heap)
+			return test_fail("Heap acquire failed");
+		for (int iblock = 0; iblock < RELEASED_FREE_BLOCKS; ++iblock) {
+			test.leftover[iblock] = rpmalloc_heap_alloc(test.heap, 64);
+			if (!test.leftover[iblock])
+				return test_fail("Allocation failed");
+		}
+		rpmalloc_heap_release(test.heap);
+
+		atomic_store(&test.iteration, iteration);
+		adopt_arg[thread_count].fn = released_adopt_thread;
+		adopt_arg[thread_count].arg = &test;
+		if (!two_threads) {
+			adopt_thread[thread_count] = thread_run(&adopt_arg[thread_count]);
+			if (!adopt_thread[thread_count])
+				return test_fail("Failed to start thread in released heap free test");
+			released_free_wait(&test.adopt_ready, iteration);
+		}
+		for (int ithread = 0; ithread < RELEASED_FREE_THREADS; ++ithread)
+			released_free_wait(&test.free_ready[ithread], iteration);
+		atomic_store(&test.go, iteration);
+		for (int ithread = 0; ithread < RELEASED_FREE_THREADS; ++ithread)
+			released_free_wait(&test.free_done[ithread], iteration);
+		if (two_threads) {
+			adopt_thread[thread_count] = thread_run(&adopt_arg[thread_count]);
+			if (!adopt_thread[thread_count])
+				return test_fail("Failed to start thread in released heap free test");
+		}
+		++thread_count;
+		released_free_wait(&test.adopt_done, iteration);
+		if (test.corrupt_count)
+			break;
+	}
+
+	atomic_store(&test.quit, 1);
+	for (int ithread = 0; ithread < RELEASED_FREE_THREADS; ++ithread)
+		thread_join(free_thread[ithread]);
+	for (int ithread = 0; ithread < thread_count; ++ithread)
+		thread_join(adopt_thread[ithread]);
+	if (test.corrupt_count)
+		return test_fail("Blocks handed out twice by a released first class heap freed into by other threads");
+	rpmalloc_finalize();
+	if (!test.adopted_count)
+		printf("Released heap free test skipped (other heaps taken)\n");
+	else
+		printf("Released heap free tests passed\n");
+#endif
+	return 0;
+}
+
 typedef struct chain_test_arg_t {
 	void** blocks;
 	size_t count;
@@ -6151,11 +6343,6 @@ test_collect_crossthread(void) {
 	printf("Cross thread collect tests passed\n");
 	return 0;
 }
-
-#if !RPMALLOC_TEST_OVERRIDE
-static void
-test_initialize_unmapped(void);
-#endif
 
 static int
 test_page_commit_parts(void) {
@@ -8685,6 +8872,8 @@ test_run(int argc, char** argv) {
 	if (test_remote_free_flush())
 		return -1;
 	if (test_released_heap_batching())
+		return -1;
+	if (test_released_heap_free())
 		return -1;
 	if (test_heap_switch_flush())
 		return -1;
