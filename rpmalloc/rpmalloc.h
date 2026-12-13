@@ -346,8 +346,14 @@ RPMALLOC_EXPORT void
 rpmalloc_thread_finalize(void);
 
 //! Perform deferred deallocations pending for the calling thread heap: collect the blocks other threads freed into
-//  its full pages, and decommit its free pages beyond the retain count right away. Cheap enough to call often, it
-//  leaves the heap the free blocks and pages it keeps for its next allocations
+//  its full pages, and decommit its free pages beyond the retain count right away. It leaves the heap the free blocks
+//  and pages it keeps for its next allocations, and is cheap enough to call often while no heap is retired. With first
+//  class heaps, while a heap from rpmalloc_heap_acquire_ex released holding blocks is retired (see
+//  rpmalloc_heap_acquire_ex), each call also tries the global heap lock once and never waits for it. A call that gets
+//  the lock sweeps one retired heap, holding the lock for a time that grows with the blocks other threads freed into
+//  that heap since its last sweep, then decommits or unmaps memory through the interface of that heap after dropping
+//  the lock. With no heap retired the call only tests a flag for it. rpmalloc_thread_collect_unused and
+//  rpmalloc_thread_trim do the same
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect(void);
 
@@ -355,7 +361,7 @@ rpmalloc_thread_collect(void);
 //  pages, the free blocks it keeps for its next allocations and the pages left without used blocks, including the
 //  last available page of each size class, and decommit its free pages beyond the few small and medium-small pages
 //  it keeps for reuse. For a thread about to wait for work or stop allocating for a while, its next allocations
-//  initialize pages again
+//  initialize pages again. Sweeps a retired heap as rpmalloc_thread_collect does
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect_unused(void);
 
@@ -364,7 +370,8 @@ rpmalloc_thread_collect_unused(void);
 //  blocks. With disable_decommit set the pages stay committed and only their physical memory is released (default
 //  memory interface without huge pages only). The huge block cache is shared by all threads, the cached mappings of
 //  every thread are released. For a program giving memory back at a moment it chooses, as between phases of work or
-//  after a temporary peak, its next allocations fault the pages in again
+//  after a temporary peak, its next allocations fault the pages in again. Sweeps a retired heap as
+//  rpmalloc_thread_collect does
 RPMALLOC_EXPORT void
 rpmalloc_thread_trim(void);
 
@@ -515,22 +522,30 @@ typedef struct rpmalloc_heap_config_t {
 } rpmalloc_heap_config_t;
 
 //! Acquire a first class heap with its own memory interface and page name, so a heap can be backed by memory the
-//  program provides while the other heaps use the global interface, and heaps can be told apart in the process
-//  memory maps. The memory of a heap with a memory interface or page name is never handed to another heap or a
-//  thread, and its huge blocks bypass the huge block cache. A released heap holding no live block, huge blocks aside,
-//  unmaps its memory through its interface on release, one still holding blocks is never reused and keeps its memory
-//  until a finalize with unmap_on_finalize. The memory interface must stay valid until every span and huge block of
-//  the heap is unmapped. An interface passed to the initialization also configures a heap, the allocator maps with a
-//  copy of that one. A null config, or one without interface and page name, acquires a heap as rpmalloc_heap_acquire
-//  does. Returns null if the heap cannot be created, with errno EINVAL if the memory interface lacks memory_map or
+//  program provides while the other heaps use the global interface, and heaps can be told apart in the process memory
+//  maps. The memory of a heap with a memory interface or page name is never handed to another heap or a thread, and its
+//  huge blocks bypass the huge block cache. A released heap holding no live block, huge blocks aside, unmaps its memory
+//  through its interface on release. One still holding blocks is retired: it is not reused while they are live, and
+//  unless it has the RPMALLOC_DECOMMIT_OFF policy it keeps no free page committed. Its release decommits the free pages
+//  it holds through its interface, and a sweep, collecting the blocks other threads freed into a retired heap under the
+//  global heap lock, decommits the pages they leave free the same way after dropping the lock. Once the blocks are all
+//  freed, the next sweep of the heap unmaps its memory through its interface and makes it reusable. Every heap release,
+//  by rpmalloc_heap_release, rpmalloc_heap_thread_set_current, rpmalloc_thread_finalize or a thread exit, sweeps one
+//  retired heap, round robin, and so does each rpmalloc_thread_collect, rpmalloc_thread_collect_unused or
+//  rpmalloc_thread_trim call that gets the global heap lock on its one try. A finalize with unmap_on_finalize unmaps
+//  the memory of the heaps still retired. The memory interface must stay valid until every span and huge block of the
+//  heap is unmapped. An interface passed to the initialization also configures a heap, the allocator maps with a copy
+//  of that one. A null config, or one without interface and page name, acquires a heap as rpmalloc_heap_acquire does.
+//  Returns null if the heap cannot be created, with errno EINVAL if the memory interface lacks memory_map or
 //  memory_unmap
 RPMALLOC_EXPORT rpmalloc_heap_t*
 rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config);
 
 //! Release a heap (does NOT free the memory allocated by the heap, use rpmalloc_heap_free_all before releasing the
 //  heap). Releasing a heap will enable it to be reused by other threads, a heap still holding blocks other than huge
-//  blocks only as the heap of a thread, and not at all if it has its own memory interface or page name. Blocks still
-//  allocated can then be freed by any thread, also while another thread takes the heap. Safe to pass a null pointer.
+//  blocks only as the heap of a thread, or if it has its own memory interface or page name only once its blocks are
+//  freed and a sweep unmapped its memory (see rpmalloc_heap_acquire_ex). Blocks still allocated can then be freed by
+//  any thread, also while another thread takes the heap. Safe to pass a null pointer.
 RPMALLOC_EXPORT void
 rpmalloc_heap_release(rpmalloc_heap_t* heap);
 

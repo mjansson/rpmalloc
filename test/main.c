@@ -1695,7 +1695,7 @@ test_heap_huge_pages(void) {
 
 #if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
 //! Regions mapped by the counting memory interface of the heap configuration test
-#define HEAP_CONFIG_REGION_MAX 256
+#define HEAP_CONFIG_REGION_MAX 1024
 static uintptr_t heap_config_region[HEAP_CONFIG_REGION_MAX][2];
 static atomic_int heap_config_region_count;
 static atomic_int heap_config_map_count;
@@ -1974,7 +1974,8 @@ test_heap_config(void) {
 		rpmalloc_heap_release(commit_heap);
 	}
 
-	// A released configured heap holding memory is never handed to a thread
+	// A released configured heap holding memory is never handed to a thread. Once its blocks are freed, the next
+	// collect sweeps it, unmapping its memory, and the next acquire reuses it
 	heap = rpmalloc_heap_acquire_ex(&heap_config);
 	void* kept = rpmalloc_heap_alloc(heap, 1000);
 	void* kept_huge = rpmalloc_heap_alloc(heap, 16 * mib);
@@ -1997,6 +1998,13 @@ test_heap_config(void) {
 	if (atomic_load(&heap_config_unmap_count) != unmapped + 1)
 		return test_fail("Huge block of released configured heap not unmapped with its memory interface");
 	rpfree(kept);
+	rpmalloc_thread_collect();
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of released configured heap not unmapped by a sweep after its last free");
+	reused = rpmalloc_heap_acquire();
+	if (reused != heap)
+		return test_fail("Released configured heap not reused after a sweep found its blocks freed");
+	rpmalloc_heap_release(reused);
 	rpmalloc_finalize();
 	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
 		return test_fail("Memory of released configured heap not unmapped at finalize");
@@ -2040,6 +2048,7 @@ test_initialize_unmapped(void);
 typedef struct heap_switch_release_arg_t {
 	const rpmalloc_heap_config_t* config;
 	int finalize;
+	int fill;
 	const char* failure;
 } heap_switch_release_arg_t;
 
@@ -2097,18 +2106,26 @@ heap_switch_window_free_thread(void* argp) {
 
 //! Another thread frees the only used block of a page of the configured heap set as the thread heap, and is held
 //  after it queued the page, before it pushes the page to the pending list of the heap. The thread then switches
-//  heap or finalizes, releasing the heap while the page counts no used block outside its thread free list
+//  heap or finalizes, releasing the heap while the page counts no used block outside its thread free list, and
+//  sweeps the retired heap while the other thread is still held. With fill set the thread first fills the queued
+//  page, taking the freed block back, so the page is full and still queued, and frees every block of the heap from
+//  its next heap before the sweep
 static void
 heap_switch_window_thread(void* argp) {
 	heap_switch_release_arg_t* arg = argp;
+	enum { FILL_BLOCKS = 64 };
+	void* fill[FILL_BLOCKS];
 	rpmalloc_thread_initialize();
+	// Each collect sweeps one retired heap, the heaps of the earlier runs are unmapped before this heap is retired
+	for (int icollect = 0; icollect < 4; ++icollect)
+		rpmalloc_thread_collect();
 	rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire_ex(arg->config));
 	void* block = rpmalloc(3000);
 	if (!block || !heap_config_inside(block)) {
 		arg->failure = "Allocation from configured heap set as thread heap failed";
 		return;
 	}
-	atomic_store(&rpmalloc_test_pending_push_delay_ms, 400);
+	atomic_store(&rpmalloc_test_pending_push_delay_ms, 500);
 	thread_arg targ;
 	targ.fn = heap_switch_window_free_thread;
 	targ.arg = block;
@@ -2117,10 +2134,21 @@ heap_switch_window_thread(void* argp) {
 		arg->failure = "Failed to start thread in heap switch release test";
 		return;
 	}
-	thread_sleep(100);
+	// The other thread takes the delay when it is held in the push
+	for (int iwait = 0; atomic_load(&rpmalloc_test_pending_push_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int unmapped = atomic_load(&heap_config_unmap_count);
+	for (int iblock = 0; arg->fill && (iblock < FILL_BLOCKS); ++iblock)
+		fill[iblock] = rpmalloc(3000);
 	if (!arg->finalize)
 		rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire());
+	for (int iblock = 0; arg->fill && (iblock < FILL_BLOCKS); ++iblock)
+		rpfree(fill[iblock]);
 	rpmalloc_thread_finalize();
+	for (int icollect = 0; icollect < 4; ++icollect)
+		rpmalloc_thread_collect();
+	if (atomic_load(&heap_config_unmap_count) != unmapped)
+		arg->failure = "Memory of configured heap unmapped while a free of its last used block was held";
 	thread_join(thread);
 }
 #endif
@@ -2131,14 +2159,15 @@ test_heap_switch_release(void) {
 	// A heap switched away from with rpmalloc_heap_thread_set_current is released as rpmalloc_heap_release does: a
 	// configured heap whose blocks are all freed unmaps its memory through its interface, and a first class heap whose
 	// blocks are all freed is reused by the next acquire. A page queued by a free of its last used block that is not
-	// yet pushed to the pending list of the heap is live, the freeing thread still writes the page and reads the heap
+	// yet pushed to the pending list of the heap is live, the freeing thread still writes the page and reads the heap,
+	// also once the heap filled the page again and its blocks were freed
 #if RPMALLOC_FIRST_CLASS_HEAPS
 #if !RPMALLOC_TEST_OVERRIDE
 	test_initialize_unmapped();
 #else
 	rpmalloc_initialize(0);
 #endif
-	heap_switch_release_arg_t arg = {0, 0, 0};
+	heap_switch_release_arg_t arg = {0, 0, 0, 0};
 #if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
 	atomic_store(&heap_config_region_count, 0);
 	atomic_store(&heap_config_map_count, 0);
@@ -2160,8 +2189,9 @@ test_heap_switch_release(void) {
 		return test_fail(arg.failure);
 
 #if RPMALLOC_TEST_YIELD_POINTS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
-	for (int finalize = 0; finalize < 2; ++finalize) {
-		arg.finalize = finalize;
+	for (int mode = 0; mode < 3; ++mode) {
+		arg.finalize = (mode == 1);
+		arg.fill = (mode == 2);
 		targ.fn = heap_switch_window_thread;
 		thread = thread_run(&targ);
 		if (!thread)
@@ -2170,6 +2200,10 @@ test_heap_switch_release(void) {
 		if (arg.failure)
 			return test_fail(arg.failure);
 	}
+	// The heap of the last run stays retired until a sweep after the held free
+	rpmalloc_thread_collect();
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of retired configured heap not unmapped by a sweep after its last free");
 #endif
 	rpmalloc_finalize();
 #if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
@@ -2177,6 +2211,630 @@ test_heap_switch_release(void) {
 		return test_fail("Memory of released configured heap not unmapped at finalize");
 #endif
 	printf("Heap switch release tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+enum {
+	SWEEP_RELEASERS = 2,
+	SWEEP_FREERS = 4,
+	SWEEP_MAX_ROUNDS = 64,
+	SWEEP_FULL_BLOCKS = 1024,
+	SWEEP_SMALL_BLOCKS = 1500,
+	SWEEP_BLOCKS = SWEEP_SMALL_BLOCKS + 64,
+	SWEEP_SLOTS = SWEEP_RELEASERS * SWEEP_MAX_ROUNDS * SWEEP_BLOCKS
+};
+
+typedef struct heap_sweep_test_t {
+	const rpmalloc_heap_config_t* config;
+	unsigned int rounds;
+	//! Blocks of released heaps handed to the freeing threads, each slot set once by a releasing thread
+	atomic_uintptr_t slot[SWEEP_SLOTS];
+	atomic_uint slot_reserved;
+	atomic_uint slot_claimed;
+	unsigned int slot_count;
+	atomic_int failed;
+} heap_sweep_test_t;
+
+static heap_sweep_test_t heap_sweep_test;
+
+static size_t
+heap_sweep_size(size_t iblock) {
+	return (iblock < SWEEP_SMALL_BLOCKS) ? 64 : ((iblock & 1) ? 3000 : 20000);
+}
+
+//! Whether the block is handed to the freeing threads. The first 64 byte blocks fill pages that are full when the heap
+//  is released, the other blocks share partly used pages with blocks the releasing thread frees itself
+static int
+heap_sweep_handed(size_t iblock) {
+	return (iblock < SWEEP_FULL_BLOCKS) || (iblock % 3);
+}
+
+//! Releases configured heaps holding blocks, after freeing some of them itself, and hands the rest to the freeing
+//  threads, each block holding its index and a fill of it. Each release sweeps a retired heap
+static void
+heap_sweep_release_thread(void* argp) {
+	heap_sweep_test_t* test = argp;
+	void** block = rpmalloc(sizeof(void*) * SWEEP_BLOCKS);
+	if (!block) {
+		atomic_store(&test->failed, 1);
+		return;
+	}
+	unsigned int handed = 0;
+	for (size_t iblock = 0; iblock < SWEEP_BLOCKS; ++iblock)
+		handed += heap_sweep_handed(iblock) ? 1 : 0;
+	for (unsigned int iround = 0; iround < test->rounds; ++iround) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(test->config);
+		unsigned int first = atomic_fetch_add(&test->slot_reserved, handed);
+		for (size_t iblock = 0; iblock < SWEEP_BLOCKS; ++iblock) {
+			size_t size = heap_sweep_size(iblock);
+			block[iblock] = heap ? rpmalloc_heap_alloc(heap, size) : 0;
+			if (!block[iblock] || (!iblock && !heap_config_inside(block[iblock]))) {
+				// The freeing threads take a null slot as a failure and stop waiting for it
+				atomic_store(&test->failed, 1);
+				break;
+			}
+			*(uint64_t*)block[iblock] = iblock;
+			memset((char*)block[iblock] + sizeof(uint64_t), (int)(iblock & 0xFF), size - sizeof(uint64_t));
+		}
+		if (atomic_load(&test->failed))
+			break;
+		for (size_t iblock = 0; iblock < SWEEP_BLOCKS; ++iblock) {
+			if (!heap_sweep_handed(iblock))
+				rpmalloc_heap_free(heap, block[iblock]);
+		}
+		rpmalloc_heap_release(heap);
+		for (size_t iblock = 0; iblock < SWEEP_BLOCKS; ++iblock) {
+			if (heap_sweep_handed(iblock))
+				atomic_store(&test->slot[first++], (uintptr_t)block[iblock]);
+		}
+	}
+	rpfree(block);
+	rpmalloc_thread_finalize();
+}
+
+//! Frees the blocks handed over in the order the releasing threads reserved them, checking their content first, and
+//  collects every 64 frees, sweeping a retired heap
+static void
+heap_sweep_free_thread(void* argp) {
+	heap_sweep_test_t* test = argp;
+	unsigned int freed = 0;
+	while (!atomic_load(&test->failed)) {
+		unsigned int islot = atomic_fetch_add(&test->slot_claimed, 1);
+		if (islot >= test->slot_count)
+			break;
+		uintptr_t value;
+		while (!(value = atomic_load(&test->slot[islot])) && !atomic_load(&test->failed))
+			thread_yield();
+		unsigned char* data = (unsigned char*)value;
+		if (!data)
+			break;
+		uint64_t iblock = *(uint64_t*)data;
+		size_t size = (iblock < SWEEP_BLOCKS) ? heap_sweep_size((size_t)iblock) : 0;
+		for (size_t ibyte = sizeof(uint64_t); size && (ibyte < size); ibyte += 61) {
+			if (data[ibyte] != (unsigned char)(iblock & 0xFF))
+				size = 0;
+		}
+		if (!size || (data[size - 1] != (unsigned char)(iblock & 0xFF))) {
+			atomic_store(&test->failed, 2);
+			break;
+		}
+		rpfree(data);
+		if (!(++freed % 64))
+			rpmalloc_thread_collect();
+	}
+	rpmalloc_thread_finalize();
+}
+#endif
+
+static int
+test_heap_retired_sweep(void) {
+	// Configured heaps released holding blocks are retired, and swept by the releases and the thread collect and
+	// trim calls for the blocks other threads free: a heap left with no live block has its memory unmapped through
+	// its interface and is reused. Releasing threads release heaps while freeing threads free their blocks into full
+	// pages and partly used pages and collect, and new heaps take the swept ones, so a heap unmapped while a block of
+	// it was live, or a free into it after it was unmapped, shows as changed content or a crash
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// Each retired heap keeps a span of each page type, 512MiB of address space as the counting interface maps them
+	if (sizeof(void*) < 8) {
+		printf("Retired heap sweep test skipped (address space)\n");
+		return 0;
+	}
+	test_initialize_unmapped();
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_unmap = heap_config_unmap;
+	rpmalloc_heap_config_t heap_config = {&memory_interface, 0};
+
+	heap_sweep_test_t* test = &heap_sweep_test;
+	memset(test, 0, sizeof(*test));
+	test->config = &heap_config;
+	test->rounds = test_scale(SWEEP_MAX_ROUNDS);
+	unsigned int handed = 0;
+	for (size_t iblock = 0; iblock < SWEEP_BLOCKS; ++iblock)
+		handed += heap_sweep_handed(iblock) ? 1 : 0;
+	test->slot_count = SWEEP_RELEASERS * test->rounds * handed;
+
+	thread_arg targ[SWEEP_RELEASERS + SWEEP_FREERS];
+	uintptr_t thread[SWEEP_RELEASERS + SWEEP_FREERS];
+	for (int ithread = 0; ithread < SWEEP_RELEASERS + SWEEP_FREERS; ++ithread) {
+		targ[ithread].fn = (ithread < SWEEP_RELEASERS) ? heap_sweep_release_thread : heap_sweep_free_thread;
+		targ[ithread].arg = test;
+		thread[ithread] = thread_run(&targ[ithread]);
+		if (!thread[ithread])
+			return test_fail("Failed to start thread in retired heap sweep test");
+	}
+	for (int ithread = 0; ithread < SWEEP_RELEASERS + SWEEP_FREERS; ++ithread)
+		thread_join(thread[ithread]);
+	if (atomic_load(&test->failed) == 1)
+		return test_fail("Allocation from configured heap failed in retired heap sweep test");
+	if (atomic_load(&test->failed))
+		return test_fail("Block of a retired configured heap changed before it was freed");
+
+	// Every block is freed, a collect per retired heap sweeps them all
+	for (unsigned int iheap = 0; iheap <= SWEEP_RELEASERS * test->rounds; ++iheap)
+		rpmalloc_thread_collect();
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of retired configured heaps not unmapped by sweeps once their blocks were freed");
+	rpmalloc_finalize();
+	printf("Retired heap sweep tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+enum { RELEASE_SWEEP_HEAPS = 8 };
+
+typedef struct heap_release_sweep_arg_t {
+	const rpmalloc_heap_config_t* config;
+	void* block;
+} heap_release_sweep_arg_t;
+
+//! Takes a configured heap as its thread heap and exits holding a block of it, retiring the heap
+static void
+heap_release_sweep_exit_thread(void* argp) {
+	heap_release_sweep_arg_t* arg = argp;
+	rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire_ex(arg->config));
+	arg->block = rpmalloc(1000);
+}
+
+//! Exits with a thread heap of its own, releasing it
+static void
+heap_release_sweep_plain_thread(void* argp) {
+	(void)sizeof(argp);
+	rpfree(rpmalloc(1000));
+}
+#endif
+
+static int
+test_heap_retired_release_sweep(void) {
+	// Every heap release sweeps a retired heap, also a release by a switch of the thread heap and by a thread exit:
+	// configured heaps retired holding a block, by switching the thread heap to null and by thread exit, are unmapped
+	// once their blocks are freed by the sweeps of later switches and thread exits, with no collect call
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// Each retired heap keeps a span of each page type, 512MiB of address space as the counting interface maps them
+	if (sizeof(void*) < 8) {
+		printf("Retired heap release sweep test skipped (address space)\n");
+		return 0;
+	}
+	test_initialize_unmapped();
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_unmap = heap_config_unmap;
+	rpmalloc_heap_config_t heap_config = {&memory_interface, 0};
+
+	void* block[RELEASE_SWEEP_HEAPS];
+	for (int iheap = 0; iheap < RELEASE_SWEEP_HEAPS; ++iheap) {
+		rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire_ex(&heap_config));
+		block[iheap] = rpmalloc(1000);
+		if (!block[iheap] || !heap_config_inside(block[iheap]))
+			return test_fail("Allocation from configured heap set as thread heap failed");
+		rpmalloc_heap_thread_set_current(0);
+	}
+	if (atomic_load(&heap_config_unmap_count) == atomic_load(&heap_config_map_count))
+		return test_fail("Configured heap switched away from holding a block not retired");
+	for (int iheap = 0; iheap < RELEASE_SWEEP_HEAPS; ++iheap)
+		rpfree(block[iheap]);
+	for (int iswitch = 0; iswitch <= RELEASE_SWEEP_HEAPS; ++iswitch) {
+		rpmalloc_heap_thread_set_current(rpmalloc_heap_acquire());
+		rpmalloc_heap_thread_set_current(0);
+	}
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Configured heaps retired by a switch not unmapped by the sweeps of later switches");
+
+	heap_release_sweep_arg_t arg[RELEASE_SWEEP_HEAPS];
+	thread_arg targ[RELEASE_SWEEP_HEAPS];
+	for (int iheap = 0; iheap < RELEASE_SWEEP_HEAPS; ++iheap) {
+		arg[iheap].config = &heap_config;
+		arg[iheap].block = 0;
+		targ[iheap].fn = heap_release_sweep_exit_thread;
+		targ[iheap].arg = &arg[iheap];
+		uintptr_t thread = thread_run(&targ[iheap]);
+		if (!thread)
+			return test_fail("Failed to start thread in retired heap release sweep test");
+		thread_join(thread);
+		if (!arg[iheap].block || !heap_config_inside(arg[iheap].block))
+			return test_fail("Allocation from configured heap set as thread heap failed");
+	}
+	if (atomic_load(&heap_config_unmap_count) == atomic_load(&heap_config_map_count))
+		return test_fail("Configured heap of an exited thread holding a block not retired");
+	for (int iheap = 0; iheap < RELEASE_SWEEP_HEAPS; ++iheap)
+		rpfree(arg[iheap].block);
+	for (int ithread = 0; ithread <= RELEASE_SWEEP_HEAPS; ++ithread) {
+		targ[0].fn = heap_release_sweep_plain_thread;
+		targ[0].arg = 0;
+		uintptr_t thread = thread_run(&targ[0]);
+		if (!thread)
+			return test_fail("Failed to start thread in retired heap release sweep test");
+		thread_join(thread);
+	}
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Configured heaps retired by thread exit not unmapped by the sweeps of later thread exits");
+	rpmalloc_finalize();
+	printf("Retired heap release sweep tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE && RPMALLOC_TEST_YIELD_POINTS
+extern atomic_uint rpmalloc_test_sweep_hold;
+
+//! Releases a heap, whose release sweeps the retired heap and is held by the test with the heap lock held
+static void
+heap_retired_hold_thread(void* argp) {
+	(void)sizeof(argp);
+	rpmalloc_heap_release(rpmalloc_heap_acquire());
+	rpmalloc_thread_finalize();
+}
+#endif
+
+static int
+test_heap_retired_collect_try(void) {
+	// While a heap is retired the thread collect and trim calls only try the heap lock, skipping their sweep while
+	// another thread holds it: with the sweep of a heap release held under the lock, they all return while it is
+	// still held, and once the lock is free a collect sweeps the heap again
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE && RPMALLOC_TEST_YIELD_POINTS
+	test_initialize_unmapped();
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_unmap = heap_config_unmap;
+	rpmalloc_heap_config_t heap_config = {&memory_interface, 0};
+
+	rpfree(rpmalloc(1000));
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	void* block = rpmalloc_heap_alloc(heap, 1000);
+	if (!block || !heap_config_inside(block))
+		return test_fail("Allocation from configured heap failed");
+	rpmalloc_heap_release(heap);
+
+	atomic_store(&rpmalloc_test_sweep_hold, 1);
+	thread_arg targ;
+	targ.fn = heap_retired_hold_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	if (!thread)
+		return test_fail("Failed to start thread in retired heap collect test");
+	for (int iwait = 0; (atomic_load(&rpmalloc_test_sweep_hold) != 2) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = (atomic_load(&rpmalloc_test_sweep_hold) == 2);
+	for (int icall = 0; held && (icall < 1000); ++icall) {
+		rpmalloc_thread_collect();
+		rpmalloc_thread_collect_unused();
+		rpmalloc_thread_trim();
+	}
+	int still_held = (atomic_load(&rpmalloc_test_sweep_hold) == 2);
+	atomic_store(&rpmalloc_test_sweep_hold, 0);
+	thread_join(thread);
+	if (!held)
+		return test_fail("Sweep of a heap release not held in retired heap collect test");
+	if (!still_held)
+		return test_fail("Thread collect or trim call waited for a sweep holding the heap lock");
+
+	rpfree(block);
+	rpmalloc_thread_collect();
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Retired heap not unmapped by a collect once the heap lock was free");
+	rpmalloc_finalize();
+	printf("Retired heap collect tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+//! Blocks of the retired heap decommit tests, of one size class of each page type, filling several pages: small (64KiB
+//  pages), medium small (1MiB), medium large (4MiB) and large (16MiB)
+enum { RETIRED_DECOMMIT_CLASSES = 4, RETIRED_DECOMMIT_BLOCKS = 4096, RETIRED_DECOMMIT_RANGES = 1024 };
+static const size_t heap_retired_decommit_size[RETIRED_DECOMMIT_CLASSES] = {1000, 6000, 40000, 300000};
+static const size_t heap_retired_decommit_count[RETIRED_DECOMMIT_CLASSES] = {4096, 512, 256, 112};
+static void* heap_retired_decommit_block[RETIRED_DECOMMIT_CLASSES][RETIRED_DECOMMIT_BLOCKS];
+//! Bytes committed through the memory interface of the retired heap decommit tests, less those decommitted
+static atomic_size_t heap_retired_committed;
+//! Ranges decommitted through the interface, one per decommit call, since the count was reset
+static uintptr_t heap_retired_range[RETIRED_DECOMMIT_RANGES][2];
+static atomic_int heap_retired_range_count;
+
+static int
+heap_retired_commit(void* address, size_t size) {
+	(void)sizeof(address);
+	atomic_fetch_add(&heap_retired_committed, size);
+	return 0;
+}
+
+static int
+heap_retired_decommit(void* address, size_t size) {
+	if (madvise(address, size, MADV_DONTNEED))
+		return 1;
+	int irange = atomic_fetch_add(&heap_retired_range_count, 1);
+	if (irange < RETIRED_DECOMMIT_RANGES) {
+		heap_retired_range[irange][0] = (uintptr_t)address;
+		heap_retired_range[irange][1] = (uintptr_t)address + size;
+	}
+	atomic_fetch_sub(&heap_retired_committed, size);
+	return 0;
+}
+
+//! Allocate the blocks of the retired heap decommit tests from the heap, filled with a pattern
+static int
+heap_retired_decommit_fill(rpmalloc_heap_t* heap) {
+	for (int iclass = 0; iclass < RETIRED_DECOMMIT_CLASSES; ++iclass) {
+		for (size_t iblock = 0; iblock < heap_retired_decommit_count[iclass]; ++iblock) {
+			void* block = rpmalloc_heap_alloc(heap, heap_retired_decommit_size[iclass]);
+			if (!block)
+				return 1;
+			memset(block, 0x3c, heap_retired_decommit_size[iclass]);
+			heap_retired_decommit_block[iclass][iblock] = block;
+		}
+	}
+	return 0;
+}
+
+//! Count the blocks of the size classes up to the given one, other than the first block, kept live, and the blocks in
+//  its page, that the decommits since the range count was reset covered, or did not cover
+static size_t
+heap_retired_decommit_blocks(int class_count, int covered_wanted) {
+	int range_count = atomic_load(&heap_retired_range_count);
+	if (range_count > RETIRED_DECOMMIT_RANGES)
+		range_count = RETIRED_DECOMMIT_RANGES;
+	const uintptr_t page_mask = ~(uintptr_t)(64 * 1024 - 1);
+	uintptr_t kept_page = (uintptr_t)heap_retired_decommit_block[0][0] & page_mask;
+	size_t count = 0;
+	for (int iclass = 0; iclass < class_count; ++iclass) {
+		for (size_t iblock = 0; iblock < heap_retired_decommit_count[iclass]; ++iblock) {
+			uintptr_t start = (uintptr_t)heap_retired_decommit_block[iclass][iblock];
+			uintptr_t end = start + heap_retired_decommit_size[iclass];
+			if (!iclass && ((start & page_mask) == kept_page))
+				continue;
+			int covered = 0;
+			for (int irange = 0; (irange < range_count) && !covered; ++irange)
+				covered = (start >= heap_retired_range[irange][0]) && (end <= heap_retired_range[irange][1]);
+			count += (covered == covered_wanted) ? 1 : 0;
+		}
+	}
+	return count;
+}
+
+//! Check that the first block, kept live, still holds its pattern
+static int
+heap_retired_decommit_kept_intact(void) {
+	const unsigned char* kept = heap_retired_decommit_block[0][0];
+	for (size_t ibyte = 0; ibyte < heap_retired_decommit_size[0]; ++ibyte) {
+		if (kept[ibyte] != 0x3c)
+			return 0;
+	}
+	return 1;
+}
+
+//! Frees every block of the retired heap but the first
+static void
+heap_retired_decommit_thread(void* argp) {
+	(void)sizeof(argp);
+	for (int iclass = 0; iclass < RETIRED_DECOMMIT_CLASSES; ++iclass) {
+		for (size_t iblock = iclass ? 0 : 1; iblock < heap_retired_decommit_count[iclass]; ++iblock)
+			rpfree(heap_retired_decommit_block[iclass][iblock]);
+	}
+	rpmalloc_thread_finalize();
+}
+
+static long long
+test_outstanding_blocks(void);
+#endif
+
+static int
+test_heap_retired_decommit(void) {
+	// A retired heap still holding a block decommits through its interface every page a sweep frees, the last
+	// available page of its size class included, unless its decommit policy is off, and each run of contiguous pages
+	// with one call: with one block left of a heap filling pages of each page type, a sweep after another thread freed
+	// the other blocks decommits all their pages, those of each page type in one call, and with the off policy none.
+	// The blocks a sweep collects leave the deferred blocks the leak detection subtracts. A build that does not commit
+	// on demand (ENABLE_DECOMMIT=0) commits and decommits nothing
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// Each page type takes a span, 512MiB of address space as the counting interface maps them
+	if (sizeof(void*) < 8) {
+		printf("Retired heap decommit test skipped (address space)\n");
+		return 0;
+	}
+	test_initialize_unmapped();
+	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+		rpmalloc_finalize();
+		printf("Retired heap decommit test skipped\n");
+		return 0;
+	}
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_commit = heap_retired_commit;
+	memory_interface.memory_decommit = heap_retired_decommit;
+	memory_interface.memory_unmap = heap_config_unmap;
+	rpmalloc_heap_config_t heap_config = {&memory_interface, 0};
+
+	long long freed_count = -1;
+	for (int iclass = 0; iclass < RETIRED_DECOMMIT_CLASSES; ++iclass)
+		freed_count += (long long)heap_retired_decommit_count[iclass];
+	for (int policy = RPMALLOC_DECOMMIT_DEFAULT; policy <= RPMALLOC_DECOMMIT_OFF; ++policy) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+		if (!heap)
+			return test_fail("Heap acquire with configuration failed");
+		rpmalloc_heap_set_decommit_policy(heap, policy);
+		if (heap_retired_decommit_fill(heap))
+			return test_fail("Allocation from configured heap failed");
+		rpmalloc_heap_release(heap);
+		size_t committed = atomic_load(&heap_retired_committed);
+		long long outstanding = test_outstanding_blocks();
+
+		atomic_store(&heap_retired_range_count, 0);
+		thread_arg targ;
+		targ.fn = heap_retired_decommit_thread;
+		targ.arg = 0;
+		uintptr_t thread = thread_run(&targ);
+		if (!thread)
+			return test_fail("Failed to start thread in retired heap decommit test");
+		thread_join(thread);
+		rpmalloc_thread_collect();
+		int calls = atomic_load(&heap_retired_range_count);
+		if ((policy == RPMALLOC_DECOMMIT_OFF) && calls)
+			return test_fail("Retired heap with decommit policy off decommitted free pages");
+		if ((policy != RPMALLOC_DECOMMIT_OFF) && committed) {
+			if (heap_retired_decommit_blocks(RETIRED_DECOMMIT_CLASSES, 0))
+				return test_fail("Free page of a retired heap not decommitted after a sweep");
+			if (calls > RETIRED_DECOMMIT_CLASSES)
+				return test_fail("Contiguous free pages of a retired heap not decommitted in one call");
+		}
+		if ((outstanding >= 0) && (test_outstanding_blocks() != (outstanding - freed_count)))
+			return test_fail("Blocks a sweep collected still subtracted as deferred by the leak detection");
+		if (!heap_retired_decommit_kept_intact())
+			return test_fail("Block of a retired heap changed by the decommit of its free pages");
+
+		rpfree(heap_retired_decommit_block[0][0]);
+		rpmalloc_thread_collect();
+		if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+			return test_fail("Memory of retired heap not unmapped by a sweep after its last free");
+	}
+#if RPMALLOC_HEAP_STATISTICS
+	// With heap statistics a huge block the heap allocated as the heap of a thread counts in it until freed, keeping it
+	// retired once all its other blocks are freed, and the sweep freeing those decommits their pages all the same
+	rpmalloc_heap_t* huge_heap = rpmalloc_heap_acquire_ex(&heap_config);
+	if (!huge_heap || heap_retired_decommit_fill(huge_heap))
+		return test_fail("Allocation from configured heap failed");
+	rpmalloc_heap_thread_set_current(huge_heap);
+	void* huge = rpmalloc(4 * 1024 * 1024);
+	rpmalloc_heap_thread_set_current(0);
+	if (!huge)
+		return test_fail("Huge allocation from configured thread heap failed");
+	size_t committed = atomic_load(&heap_retired_committed);
+	atomic_store(&heap_retired_range_count, 0);
+	for (int iclass = 0; iclass < RETIRED_DECOMMIT_CLASSES; ++iclass) {
+		for (size_t iblock = 0; iblock < heap_retired_decommit_count[iclass]; ++iblock)
+			rpfree(heap_retired_decommit_block[iclass][iblock]);
+	}
+	rpmalloc_thread_collect();
+	if (committed && heap_retired_decommit_blocks(RETIRED_DECOMMIT_CLASSES, 0))
+		return test_fail("Free page of a retired heap kept by a huge block not decommitted after a sweep");
+	rpfree(huge);
+	rpmalloc_thread_collect();
+	if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+		return test_fail("Memory of retired heap not unmapped by a sweep after its huge block was freed");
+#endif
+	rpmalloc_finalize();
+	printf("Retired heap decommit tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_heap_retired_release_decommit(void) {
+	// A configured heap retired at its release, still holding a block, decommits the free pages it holds through its
+	// interface right away, unless its decommit policy is off: with one block left of a heap that filled pages of each
+	// page type and freed the other blocks itself, the release decommits all their pages, before any sweep. With the
+	// off policy it decommits none of the small and medium small pages, the release trimming the medium large and
+	// large free pages beyond the overflow threshold under any policy. A heap configured with only a page name maps
+	// through the default functions, whose commits the active memory counts, and once a sweep unmapped it after its
+	// last free the active memory is back where it was before the heap allocated. A build that does not commit on
+	// demand (ENABLE_DECOMMIT=0) commits and decommits nothing
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
+	// Each page type takes a span, 512MiB of address space as the counting interface maps them
+	if (sizeof(void*) < 8) {
+		printf("Retired heap release decommit test skipped (address space)\n");
+		return 0;
+	}
+	test_initialize_unmapped();
+	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+		rpmalloc_finalize();
+		printf("Retired heap release decommit test skipped\n");
+		return 0;
+	}
+	atomic_store(&heap_config_region_count, 0);
+	atomic_store(&heap_config_map_count, 0);
+	atomic_store(&heap_config_unmap_count, 0);
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = heap_config_map;
+	memory_interface.memory_commit = heap_retired_commit;
+	memory_interface.memory_decommit = heap_retired_decommit;
+	memory_interface.memory_unmap = heap_config_unmap;
+	rpmalloc_heap_config_t heap_config = {&memory_interface, 0};
+
+	for (int policy = RPMALLOC_DECOMMIT_DEFAULT; policy <= RPMALLOC_DECOMMIT_OFF; ++policy) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+		if (!heap)
+			return test_fail("Heap acquire with configuration failed");
+		// The off policy keeps the pages committed as they are freed, for the release to find them
+		rpmalloc_heap_set_decommit_policy(heap, RPMALLOC_DECOMMIT_OFF);
+		if (heap_retired_decommit_fill(heap))
+			return test_fail("Allocation from configured heap failed");
+		for (int iclass = 0; iclass < RETIRED_DECOMMIT_CLASSES; ++iclass) {
+			for (size_t iblock = iclass ? 0 : 1; iblock < heap_retired_decommit_count[iclass]; ++iblock)
+				rpmalloc_heap_free(heap, heap_retired_decommit_block[iclass][iblock]);
+		}
+		rpmalloc_heap_set_decommit_policy(heap, policy);
+		size_t committed = atomic_load(&heap_retired_committed);
+		atomic_store(&heap_retired_range_count, 0);
+		rpmalloc_heap_release(heap);
+		if ((policy == RPMALLOC_DECOMMIT_OFF) && heap_retired_decommit_blocks(2, 1))
+			return test_fail("Configured heap with decommit policy off decommitted free pages at its retirement");
+		if ((policy != RPMALLOC_DECOMMIT_OFF) && committed && heap_retired_decommit_blocks(RETIRED_DECOMMIT_CLASSES, 0))
+			return test_fail("Free page of a configured heap not decommitted at its retirement");
+		if (!heap_retired_decommit_kept_intact())
+			return test_fail("Block of a retired heap changed by the decommit of its free pages");
+
+		rpfree(heap_retired_decommit_block[0][0]);
+		rpmalloc_thread_collect();
+		if (atomic_load(&heap_config_unmap_count) != atomic_load(&heap_config_map_count))
+			return test_fail("Memory of retired heap not unmapped by a sweep after its last free");
+	}
+
+	// The first round maps the heap structures the second reuses
+	rpmalloc_heap_config_t named_config = {0, "rpmalloc-test-retired"};
+	for (int iround = 0; iround < 2; ++iround) {
+		rpmalloc_global_statistics_t before;
+		rpmalloc_global_statistics(&before);
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&named_config);
+		if (!heap || heap_retired_decommit_fill(heap))
+			return test_fail("Allocation from heap configured with a page name failed");
+		for (int iclass = 0; iclass < RETIRED_DECOMMIT_CLASSES; ++iclass) {
+			for (size_t iblock = iclass ? 0 : 1; iblock < heap_retired_decommit_count[iclass]; ++iblock)
+				rpmalloc_heap_free(heap, heap_retired_decommit_block[iclass][iblock]);
+		}
+		rpmalloc_heap_release(heap);
+		rpfree(heap_retired_decommit_block[0][0]);
+		rpmalloc_thread_collect();
+		rpmalloc_global_statistics_t after;
+		rpmalloc_global_statistics(&after);
+		if (iround && (after.active != before.active))
+			return test_fail("Active memory not back at its value before a retired heap once a sweep unmapped it");
+	}
+	rpmalloc_finalize();
+	printf("Retired heap release decommit tests passed\n");
 #endif
 	return 0;
 }
@@ -9198,6 +9856,16 @@ test_run(int argc, char** argv) {
 	if (test_heap_config())
 		return -1;
 	if (test_heap_switch_release())
+		return -1;
+	if (test_heap_retired_sweep())
+		return -1;
+	if (test_heap_retired_release_sweep())
+		return -1;
+	if (test_heap_retired_collect_try())
+		return -1;
+	if (test_heap_retired_decommit())
+		return -1;
+	if (test_heap_retired_release_decommit())
 		return -1;
 	if (test_reserve_only())
 		return -1;
