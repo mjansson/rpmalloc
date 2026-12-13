@@ -651,8 +651,10 @@ test_sweep_hold(void) {
 
 #if defined(__GNUC__) || defined(__clang__)
 
-#define EXPECTED(x) __builtin_expect((x), 1)
-#define UNEXPECTED(x) __builtin_expect((x), 0)
+//! The condition is made 0 or 1 first, __builtin_expect takes a long, which drops the upper 32 bits of a 64-bit flag
+//  test where long is 32 bits (Windows, 32-bit targets)
+#define EXPECTED(x) __builtin_expect(!!(x), 1)
+#define UNEXPECTED(x) __builtin_expect(!!(x), 0)
 //! Cache line alignment of the entry points and the out of line allocation slow path and cross-thread free functions.
 //  Moved across fetch block boundaries by unrelated code changes, they swung the speed of tight allocation loops by up
 //  to 12% and of cross-thread frees by 15%
