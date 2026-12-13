@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: Unlicense OR MIT
  */
 
-// Makes pvalloc the first allocation of the process, and in a child process valloc, before anything initialized the
-// allocator: pvalloc divided by the page size, still zero, and valloc did not align a block above 2MiB. Both align
-// to the system page
+// Makes pvalloc the first allocation of the process, and in child processes valloc and malloc_good_size of a huge size
+// the first call, before anything initialized the allocator: pvalloc and malloc_good_size divided by the page size,
+// still zero, and valloc did not align a block above 2MiB. valloc and pvalloc align to the system page
 
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
@@ -41,6 +41,9 @@ rpvalloc(size_t size);
 extern void*
 rppvalloc(size_t size);
 
+extern size_t
+rpmalloc_good_size(size_t size);
+
 static size_t
 test_system_page_size(void) {
 #if defined(_WIN32)
@@ -65,7 +68,7 @@ test_page_aligned(const char* name, void* block, size_t size, size_t page_size) 
 int
 main(void) {
 	if (rpmalloc_config()->page_size) {
-		printf("First allocation valloc and pvalloc test skipped (allocator already initialized)\n");
+		printf("First call valloc, pvalloc and malloc_good_size tests skipped (allocator already initialized)\n");
 		return 0;
 	}
 	const size_t page_size = test_system_page_size();
@@ -77,10 +80,29 @@ main(void) {
 	}
 	if (!pid) {
 		const size_t size = 4 * 1024 * 1024;
+		size_t good_size = rpmalloc_good_size(size);
+		if ((good_size < size) || !rpmalloc_config()->page_size) {
+			fprintf(stderr, "FAIL: first call malloc_good_size returned %u for %u bytes\n", (unsigned int)good_size,
+			        (unsigned int)size);
+			_exit(1);
+		}
+		_exit(0);
+	}
+	int status = 0;
+	if ((waitpid(pid, &status, 0) != pid) || !WIFEXITED(status) || WEXITSTATUS(status)) {
+		fprintf(stderr, "FAIL: first call malloc_good_size did not return\n");
+		return 1;
+	}
+	pid = fork();
+	if (pid < 0) {
+		fprintf(stderr, "FAIL: fork failed\n");
+		return 1;
+	}
+	if (!pid) {
+		const size_t size = 4 * 1024 * 1024;
 		void* block = rpvalloc(size);
 		_exit(test_page_aligned("valloc", block, size, page_size));
 	}
-	int status = 0;
 	if ((waitpid(pid, &status, 0) != pid) || !WIFEXITED(status) || WEXITSTATUS(status))
 		return 1;
 #endif
@@ -88,6 +110,6 @@ main(void) {
 	if (test_page_aligned("pvalloc", block, page_size, page_size))
 		return 1;
 	rpfree(block);
-	printf("First allocation valloc and pvalloc tests passed\n");
+	printf("First call valloc, pvalloc and malloc_good_size tests passed\n");
 	return 0;
 }

@@ -346,6 +346,14 @@ fails, as on the BSDs and macOS, on every platform. It was realloc, which keeps 
 caller assigning the result to its only pointer to the block leaked it. A null block is an
 allocation, and a size of zero reallocates as realloc does, keeping a block that fits.
 
+malloc_good_size of the standard library override returns a size above PTRDIFF_MAX, which every
+allocation fails, as it is. Its rounding up wrapped around near SIZE_MAX, where
+malloc_good_size(SIZE_MAX) returned 3840. It initializes the allocator before rounding a huge size
+up to the page size, which as the first call of a process was zero and the division by it crashed.
+With transparent huge pages it rounds a huge size up as the mapping does, to the huge page size
+where that adds at most an eighth, so it returns the usable size of the block, where it returned a
+size rounded to the page size below it.
+
 
 2.0.1
 

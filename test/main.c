@@ -431,6 +431,12 @@ rpreallocf(void* ptr, size_t size);
 extern void*
 reallocf(void* ptr, size_t size);
 
+extern size_t
+rpmalloc_good_size(size_t size);
+
+extern size_t
+malloc_good_size(size_t size);
+
 extern int
 rpreallocarr(void* ptrp, size_t count, size_t size);
 
@@ -794,6 +800,48 @@ test_reallocf(void) {
 	}
 	rpmalloc_finalize();
 	printf("reallocf tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_good_size(void) {
+#if RPMALLOC_TEST_OVERRIDE
+	// malloc_good_size returns the size an allocation rounds up to, the usable size of a new block of the size, also
+	// with transparent huge pages, where it returned a size rounded to the page size below the usable size of a block
+	// its mapping rounded to the huge page size. A size above PTRDIFF_MAX comes back as it is: near SIZE_MAX the
+	// rounding up wrapped around, returning 3840 for SIZE_MAX. Without transparent huge pages the second pass repeats
+	// the first
+	size_t (*volatile functions[2])(size_t) = {rpmalloc_good_size, malloc_good_size};
+	static const size_t sizes[] = {0, 1, 16, 1000, 1025, 40000, 262144, 2097152, 2097153, 3964928, 7864320,
+	                               20971523};
+	volatile size_t limit_sizes[4];
+	limit_sizes[0] = (size_t)PTRDIFF_MAX + 1;
+	limit_sizes[1] = SIZE_MAX - (256 * 1024 * 1024);
+	limit_sizes[2] = SIZE_MAX - 1;
+	limit_sizes[3] = SIZE_MAX;
+	for (int ithp = 0; ithp < 2; ++ithp) {
+		rpmalloc_config_t config = {0};
+		config.enable_thp = ithp;
+		rpmalloc_initialize_config(0, &config);
+		for (int ifunc = 0; ifunc < 2; ++ifunc) {
+			for (size_t isize = 0; isize < sizeof(sizes) / sizeof(sizes[0]); ++isize) {
+				size_t good_size = functions[ifunc](sizes[isize]);
+				void* block = rpmalloc(sizes[isize]);
+				if (!block || (good_size < sizes[isize]) || (rpmalloc_usable_size(block) != good_size))
+					return test_fail("malloc_good_size did not return the size an allocation rounds up to");
+				rpfree(block);
+			}
+			if (functions[ifunc]((size_t)PTRDIFF_MAX) < (size_t)PTRDIFF_MAX)
+				return test_fail("malloc_good_size of the size limit returned a smaller size");
+			for (size_t isize = 0; isize < sizeof(limit_sizes) / sizeof(limit_sizes[0]); ++isize) {
+				if (functions[ifunc](limit_sizes[isize]) != limit_sizes[isize])
+					return test_fail("malloc_good_size above the size limit did not return the size");
+			}
+		}
+		rpmalloc_finalize();
+	}
+	printf("malloc_good_size tests passed\n");
 #endif
 	return 0;
 }
@@ -10588,6 +10636,8 @@ test_run(int argc, char** argv) {
 	if (test_size_limit())
 		return -1;
 	if (test_reallocf())
+		return -1;
+	if (test_good_size())
 		return -1;
 	if (test_posix_memalign())
 		return -1;

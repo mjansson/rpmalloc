@@ -79,13 +79,20 @@ static void rpfree_aligned_nothrow(void* p, size_t align, rp_nothrow_t t) { (voi
 
 #endif
 
+// Initialize the allocator unless done, for the functions reading the page size, which can be the first call into the
+// allocator of the process
+static void
+rpoverride_initialize(void) {
+	if (UNEXPECTED(atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE))
+		rpmalloc_initialize(0);
+}
+
 // The alignment of valloc and pvalloc, the system page as with glibc, initializing the allocator first as valloc or
 // pvalloc can be the first allocation of the process. With huge pages os_page_size is the huge page size, an alignment
 // the aligned allocation refuses
 static size_t
 rpvalloc_page_size(void) {
-	if (UNEXPECTED(atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE))
-		rpmalloc_initialize(0);
+	rpoverride_initialize();
 	return os_system_page_size;
 }
 
@@ -149,12 +156,21 @@ rpreallocf(void* ptr, size_t size) {
 	return rpreallocf_move(ptr, size);
 }
 
+// The size an allocation of the given size by the calling thread rounds up to, the usable size of a new block of that
+// size. A huge size is rounded up as its mapping is, to the page size or, for the transparent huge pages of the heap,
+// to the huge page size where that adds at most an eighth, so the allocator is initialized first, as this can be the
+// first call into it. A size above HUGE_BLOCK_SIZE_LIMIT, which every allocation fails, is returned as it is, the
+// rounding up would wrap around
 extern inline size_t RPMALLOC_CDECL
 rpmalloc_good_size(size_t size) {
+	if (size > HUGE_BLOCK_SIZE_LIMIT)
+		return size;
 	uint32_t size_class = get_size_class(size);
 	if (size_class < SIZE_CLASS_COUNT)
 		return global_size_class[size_class].block_size;
-	return get_page_aligned_size(size + HUGE_HEADER_SIZE) - HUGE_HEADER_SIZE;
+	rpoverride_initialize();
+	int thp = ((heap_huge_advice(get_thread_heap()) & HUGE_ADVICE_THP) != 0);
+	return get_huge_aligned_size(size + HUGE_HEADER_SIZE, thp) - HUGE_HEADER_SIZE;
 }
 
 extern inline int RPMALLOC_CDECL
