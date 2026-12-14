@@ -67,6 +67,33 @@ jobs:
           done
 
   # ---------------------------------------------------------------------------
+  # Linux 32-bit x86 (-m32), gcc + clang, build and run the ninja suite
+  # ---------------------------------------------------------------------------
+  linux-x86:
+    name: linux-x86-${{ matrix.toolchain }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install ninja and the 32-bit C and C++ libraries
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcc-multilib g++-multilib
+      - name: Configure and build
+        run: |
+          python3 configure.py -c release -a x86 --toolchain ${{ matrix.toolchain }}
+          ninja
+      - name: Run tests
+        run: |
+          set -eu
+          found=0
+          for b in $(find bin -type f -name 'rpmalloc-test*'); do
+            found=1; echo "::group::$b"; "$b"; echo "::endgroup::"
+          done
+          [ "$found" -eq 1 ] || { echo "no test binaries found"; exit 1; }
+
+  # ---------------------------------------------------------------------------
   # Alpine Linux (musl libc), gcc + clang, build and run the ninja suite in a
   # container (checkout on the host; build in the container via docker).
   # ---------------------------------------------------------------------------
