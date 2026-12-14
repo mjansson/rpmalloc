@@ -303,13 +303,14 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 	} while (0)
 #endif
 
-//! Store num * size in total, returning non-zero on overflow
+//! Store num * size in total, returning non-zero on overflow. The type generic builtin takes size_t as it is, which
+//  is unsigned int on 32-bit Linux, where the unsigned long pointer of __builtin_umull_overflow does not match it
 static inline int
 size_mul_overflow(size_t num, size_t size, size_t* total) {
 #if PLATFORM_WINDOWS
 	return (SizeTMult(num, size, total) != S_OK);
 #else
-	return __builtin_umull_overflow(num, size, total);
+	return __builtin_mul_overflow(num, size, total);
 #endif
 }
 
