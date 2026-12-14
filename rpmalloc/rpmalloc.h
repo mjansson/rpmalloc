@@ -23,8 +23,7 @@
 #define RPMALLOC_VERSION_MAJOR 2
 #define RPMALLOC_VERSION_MINOR 1
 #define RPMALLOC_VERSION_PATCH 0
-#define RPMALLOC_VERSION_NUMBER \
-	(RPMALLOC_VERSION_MAJOR * 10000 + RPMALLOC_VERSION_MINOR * 100 + RPMALLOC_VERSION_PATCH)
+#define RPMALLOC_VERSION_NUMBER (RPMALLOC_VERSION_MAJOR * 10000 + RPMALLOC_VERSION_MINOR * 100 + RPMALLOC_VERSION_PATCH)
 
 #include <stddef.h>
 
@@ -256,7 +255,8 @@ typedef struct rpmalloc_config_t {
 	//! Disable decommitting unused pages. If set to non-zero, mappings are committed in full
 	//  when mapped and free pages are kept committed (rpmalloc_thread_trim can still release
 	//  their physical memory), and reserve_only is ignored. Set by the allocator when huge
-	//  pages cannot be decommitted (Windows, older Linux kernels).
+	//  pages cannot be decommitted (Windows, older Linux kernels), and in builds with
+	//  ENABLE_DECOMMIT=0.
 	int disable_decommit;
 	//! Name of the memory mappings for systems supporting it (Linux), to be able to distinguish
 	//  among anonymous regions. Default memory interface only, the string must stay valid
@@ -431,7 +431,9 @@ rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats);
 //  With leak detection it reads the spans of every heap while holding the heap lock, so every call taking the lock
 //  waits meanwhile: threads starting or exiting, first class heaps acquired, released or made the heap of a thread,
 //  rpmalloc_reap_idle_heaps, and a first class heap with its own memory interface or page name mapping a span or a
-//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, which unmaps spans the dump reads
+//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, which unmaps spans the dump reads. The size
+//  class table sums the counters of the heaps in use, its PeakAlloc column the peak of each heap: it can exceed the
+//  most blocks of the class live at once, as for two heaps each peaking at 1000 blocks at different times it is 2000
 RPMALLOC_EXPORT void
 rpmalloc_dump_statistics(void* file);
 
@@ -589,15 +591,14 @@ rpmalloc_heap_aligned_calloc(rpmalloc_heap_t* heap, size_t alignment, size_t num
 //! Reallocate the given block to at least the given size, with optional control flags (see RPMALLOC_NO_PRESERVE and
 //  RPMALLOC_GROW_OR_FAIL). The memory block MUST be allocated by the same heap given to this function.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned int flags)
-    RPMALLOC_ATTRIB_ALLOC_SIZE(3);
+rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned int flags) RPMALLOC_ATTRIB_ALLOC_SIZE(3);
 
 //! Reallocate the given block to at least the given size, with optional control flags (see RPMALLOC_NO_PRESERVE and
 //  RPMALLOC_GROW_OR_FAIL). The memory block MUST be allocated by the same heap given to this function. The returned
 //  block will have the requested alignment. Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment, size_t size,
-                              unsigned int flags) RPMALLOC_ATTRIB_ALLOC_SIZE(4);
+rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment, size_t size, unsigned int flags)
+    RPMALLOC_ATTRIB_ALLOC_SIZE(4);
 
 //! Free the given memory block from the given heap. The memory block MUST be allocated
 //  by the same heap given to this function.
@@ -648,9 +649,13 @@ struct rpmalloc_heap_statistics_t {
 };
 
 //! Get heap statistics, all zero unless RPMALLOC_HEAP_STATISTICS is non-zero. A block of a thread heap freed by
-//  another thread stays counted until the owner thread collects it, on its next refill or collect call; blocks of a
-//  first class heap and huge blocks are uncounted when freed. The counters are updated by the owner without
-//  synchronization, call this from the owner thread or while the heap is not in use
+//  another thread stays counted until the owner thread takes it back, once the freeing thread has handed it over. The
+//  owner takes back the blocks freed into a full page, and those of a page whose last used block another thread freed
+//  (the free blocks the owner set aside from the page for its next allocations count as used), when it refills a size
+//  class or calls rpmalloc_thread_collect, and any other block once it has allocated the free blocks it holds of its
+//  page and allocates from the page again. rpmalloc_thread_collect_unused and rpmalloc_thread_trim take back every
+//  block handed over. Blocks of a first class heap and huge blocks are uncounted when freed. The counters are updated
+//  by the owner without synchronization, call this from the owner thread or while the heap is not in use
 RPMALLOC_EXPORT struct rpmalloc_heap_statistics_t
 rpmalloc_heap_statistics(rpmalloc_heap_t* heap);
 

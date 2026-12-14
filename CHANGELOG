@@ -365,6 +365,9 @@ An invalid alignment fails with EINVAL before the size is checked, also where th
 of an aligned calloc overflows. ENABLE_VALIDATE_ARGS is no longer used. An alignment of zero is
 still no alignment.
 
+Builds with ENABLE_DECOMMIT=0 report decommit as disabled, with disable_decommit set in the
+configuration, and skip the decommit bookkeeping of free pages, which could decommit nothing.
+
 
 2.0.1
 

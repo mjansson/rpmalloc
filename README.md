@@ -93,7 +93,7 @@ To use transparent huge pages by default in system mode `madvise`, define __ENAB
 
 When building rpmalloc as a Windows DLL define __ENABLE_DYNAMIC_LINK__ to 1 (default is 0), the DLL then initializes the allocator when loaded, finalizes it when unloaded (not at process termination), and initializes and finalizes threads as they attach and detach.
 
-To never decommit or never unmap memory, define __ENABLE_DECOMMIT__ or __ENABLE_UNMAP__ to 0 (default is 1).
+To never decommit or never unmap memory, define __ENABLE_DECOMMIT__ or __ENABLE_UNMAP__ to 0 (default is 1). With __ENABLE_DECOMMIT__ at 0 the `disable_decommit` configuration option is set at initialization.
 
 Tuning values can be overridden on the compile command line, among them __PAGE_DECOMMIT_DELAY_MS__ (default 250), the delay before a heap decommits the free pages it has not reused beyond the few it keeps, __HEAP_ORPHAN_DELAY_MS__ (1000), the time a released heap keeps its pages before handing them to the orphan lists, __THREAD_FREE_CHAIN_LIMIT_BYTES__ (256KiB), the blocks a thread chains for a page of another heap before handing them over, and __HUGE_CACHE_SLOT_COUNT__ (32), the number of huge block cache entries, 0 to disable the cache.
 

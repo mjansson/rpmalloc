@@ -807,7 +807,8 @@ test_reallocf(void) {
 static int
 test_good_size(void) {
 #if RPMALLOC_TEST_OVERRIDE
-	// malloc_good_size returns the size an allocation rounds up to, the usable size of a new block of the size, also
+	// malloc_good_size returns the size an allocation rounds up to, the usable size of a new block of the size, for
+	// every size up to 2KiB, across the tiny sizes up to 1KiB that take their size class as the allocation does, also
 	// with transparent huge pages, where it returned a size rounded to the page size below the usable size of a block
 	// its mapping rounded to the huge page size. A size above PTRDIFF_MAX comes back as it is: near SIZE_MAX the
 	// rounding up wrapped around, returning 3840 for SIZE_MAX. Without transparent huge pages the second pass repeats
@@ -825,6 +826,12 @@ test_good_size(void) {
 		config.enable_thp = ithp;
 		rpmalloc_initialize_config(0, &config);
 		for (int ifunc = 0; ifunc < 2; ++ifunc) {
+			for (size_t size = 0; size <= 2048; ++size) {
+				void* block = rpmalloc(size);
+				if (!block || (rpmalloc_usable_size(block) != functions[ifunc](size)))
+					return test_fail("malloc_good_size of a size up to 2KiB not the usable size of its block");
+				rpfree(block);
+			}
 			for (size_t isize = 0; isize < sizeof(sizes) / sizeof(sizes[0]); ++isize) {
 				size_t good_size = functions[ifunc](sizes[isize]);
 				void* block = rpmalloc(sizes[isize]);
@@ -2435,8 +2442,10 @@ test_heap_config(void) {
 	}
 
 	// A heap with an interface that commits and decommits commits its pages with it as they are used, decommits them
-	// with it on trim, and does not take decommitted pages as zero filled
+	// with it on trim, and does not take decommitted pages as zero filled. With decommit disabled, as in a build with
+	// ENABLE_DECOMMIT=0, it commits and decommits nothing
 	{
+		int decommit = !rpmalloc_config()->disable_decommit;
 		rpmalloc_interface_t commit_interface = memory_interface;
 		commit_interface.memory_commit = heap_config_commit;
 		commit_interface.memory_decommit = heap_config_decommit;
@@ -2452,13 +2461,13 @@ test_heap_config(void) {
 				return test_fail("Allocation from configured heap failed");
 			memset(blocks[iblock], 0x77, 200000);
 		}
-		if (atomic_load(&heap_config_commit_count) == commits)
+		if (decommit && (atomic_load(&heap_config_commit_count) == commits))
 			return test_fail("Pages of configured heap not committed with its memory interface");
 		for (int iblock = 0; iblock < 64; ++iblock)
 			rpmalloc_heap_free(commit_heap, blocks[iblock]);
 		int decommits = atomic_load(&heap_config_decommit_count);
 		rpmalloc_heap_trim(commit_heap);
-		if (atomic_load(&heap_config_decommit_count) == decommits)
+		if (decommit && (atomic_load(&heap_config_decommit_count) == decommits))
 			return test_fail("Pages of configured heap not decommitted with its memory interface");
 		for (int iblock = 0; iblock < 64; ++iblock) {
 			unsigned char* zeroed = rpmalloc_heap_calloc(commit_heap, 1, 200000);
@@ -3162,7 +3171,7 @@ test_heap_retired_decommit(void) {
 		return 0;
 	}
 	test_initialize_unmapped();
-	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+	if (rpmalloc_config()->page_size > 65536) {
 		rpmalloc_finalize();
 		printf("Retired heap decommit test skipped\n");
 		return 0;
@@ -3267,7 +3276,7 @@ test_heap_retired_release_decommit(void) {
 		return 0;
 	}
 	test_initialize_unmapped();
-	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+	if (rpmalloc_config()->page_size > 65536) {
 		rpmalloc_finalize();
 		printf("Retired heap release decommit test skipped\n");
 		return 0;
@@ -3659,9 +3668,17 @@ test_heap_statistics(void) {
 		rpmalloc_heap_release(next);
 	}
 
-	// Blocks of a thread heap freed by another thread are counted until the owner collects them, then uncounted once
+	// Blocks of a thread heap freed by another thread are counted until the owner collects them, then uncounted once.
+	// Without the override the allocations collect them, as the main thread heap holds no free blocks in the pages
+	// they take from, which would survive the rpmalloc_finalize of an earlier test. With the override the thread heap
+	// also holds blocks of the C runtime and of earlier tests, some freed by other threads and not yet collected, and
+	// the allocations may take free blocks of other pages, leaving the blocks freed by the other thread in the thread
+	// free list of their page: rpmalloc_thread_collect_unused collects them all before each count
 	rpmalloc_heap_t* thread_heap = rpmalloc_get_heap_for_ptr(local = rpmalloc(16));
 	rpfree(local);
+#if RPMALLOC_TEST_OVERRIDE
+	rpmalloc_thread_collect_unused();
+#endif
 	stats = rpmalloc_heap_statistics(thread_heap);
 	size_t baseline = stats.allocated_size;
 	static const size_t thread_size[4] = {64, 3000, 40000, 300000};
@@ -3674,7 +3691,7 @@ test_heap_statistics(void) {
 		arg.huge = 0;
 		thread = thread_run(&targ);
 		thread_join(thread);
-		// Allocating again collects the blocks freed by the other thread
+		// Without the override allocating again collects the blocks freed by the other thread
 		for (unsigned int iblock = 0; iblock < 64; ++iblock) {
 			arg.block[iblock] = rpmalloc(thread_size[isize]);
 			if (!arg.block[iblock])
@@ -3682,6 +3699,9 @@ test_heap_statistics(void) {
 		}
 		for (unsigned int iblock = 0; iblock < 64; ++iblock)
 			rpfree(arg.block[iblock]);
+#if RPMALLOC_TEST_OVERRIDE
+		rpmalloc_thread_collect_unused();
+#endif
 		stats = rpmalloc_heap_statistics(thread_heap);
 		if (stats.allocated_size != baseline)
 			return test_fail("Thread heap blocks freed by other thread not uncounted exactly once");
@@ -3847,11 +3867,7 @@ test_grow_or_fail_huge(void) {
 	// A size no longer huge keeps the block at the same address and shrinks it in place, decommitting the tail as a
 	// size that stays huge does, where it kept all of the block committed. The block then grows in place within its
 	// mapping again, also to a size that is not huge. Without statistics the committed bytes read zero
-#if !defined(ENABLE_DECOMMIT) || ENABLE_DECOMMIT
 	int decommit = !rpmalloc_config()->disable_decommit;
-#else
-	int decommit = 0;
-#endif
 	rpmalloc_global_statistics(&before);
 	if (rpaligned_realloc(block, 0, mib, 0, RPMALLOC_GROW_OR_FAIL) != block)
 		return test_fail("Grow-or-fail shrink of a huge block to a large size did not keep the block");
@@ -4629,13 +4645,17 @@ test_initialize_already(void) {
 		return test_fail("Initialize without a configuration of an initialized allocator did not return zero");
 	rpmalloc_finalize();
 #if !RPMALLOC_TEST_OVERRIDE
-	// Applied once the allocator is finalized
+	// Applied once the allocator is finalized. A build with ENABLE_DECOMMIT=0 forces disable_decommit, so
+	// unmap_on_finalize is checked too, toggled from the configuration in effect
+	int unmap_on_finalize = !rpmalloc_config()->unmap_on_finalize;
 	memset(&config, 0, sizeof(config));
 	config.disable_decommit = 1;
+	config.unmap_on_finalize = unmap_on_finalize;
 	result = rpmalloc_initialize_config(0, &config);
 	if (result != 0)
 		return test_fail("Initialize of a finalized allocator did not apply the configuration");
-	if (!config.disable_decommit || !rpmalloc_config()->disable_decommit)
+	if (!config.disable_decommit || !rpmalloc_config()->disable_decommit ||
+	    (config.unmap_on_finalize != unmap_on_finalize) || (rpmalloc_config()->unmap_on_finalize != unmap_on_finalize))
 		return test_fail("Initialize did not apply the configuration");
 	rpmalloc_finalize();
 	memset(&config, 0, sizeof(config));
@@ -6840,7 +6860,8 @@ test_decommit_policy(void) {
 	// collect, also past the decommit delay, and a heap with the immediate policy decommits free pages beyond the
 	// retain count as they are freed. A heap reset follows the policy: with the off policy the pages it frees stay
 	// committed past the decommit delay, through a page of another type and a second reset, and with the immediate
-	// policy those beyond the retain count are decommitted at the reset. Skipped when the interface is not in use
+	// policy those beyond the retain count are decommitted at the reset. Skipped when the interface is not in use or
+	// decommit is disabled
 	rpmalloc_interface_t iface = {0};
 	iface.memory_map = test_keep_map;
 	iface.memory_unmap = test_map_fail_unmap;
@@ -6956,7 +6977,7 @@ test_page_size_decommit(void) {
 	// A page type the size of the page size is decommitted as the larger page types are, its page structure is in the
 	// span metadata. With a 64KiB page size, as on 64KiB page kernels, a collect decommits the free small pages, and
 	// with the immediate policy a burst reusing them decommits them again as they are freed, leaving none for a
-	// collect. Skipped when the page size is not in use
+	// collect. Skipped when the page size is not in use or decommit is disabled
 	rpmalloc_interface_t iface = {0};
 	rpmalloc_config_t config = {0};
 	config.unmap_on_finalize = 1;
@@ -7756,8 +7777,11 @@ test_huge_cache(void) {
 	// larger request and grows in place up to it. A cached mapping is evicted when cached plus live huge bytes exceed
 	// the recent peak of live huge bytes plus the headroom or the cached bytes exceed the cached limit, or trimmed by
 	// the excess if it holds more, and unmapped by a collect or the page refill path once idle for an epoch. A request
-	// missing the cache while it holds mappings too large for it takes the bytes it commits out of the cache.
+	// missing the cache while it holds mappings too large for it takes the bytes it commits out of the cache. With
+	// decommit disabled, as in a build with ENABLE_DECOMMIT=0, mappings cannot decommit and are reused for requests of
+	// at least half their committed size, and the parts decommitting, trimming or committing a mapping are skipped
 	rpmalloc_initialize(0);
+	int decommit = !rpmalloc_config()->disable_decommit;
 	rpmalloc_global_statistics_t baseline;
 	rpmalloc_global_statistics(&baseline);
 	rpmalloc_global_statistics_t before;
@@ -7775,20 +7799,21 @@ test_huge_cache(void) {
 	memset(block, 0x5a, 48 * mib);
 	rpfree(block);
 
-	char* reuse = rpmalloc(20 * mib);
+	const size_t reuse_size = decommit ? (20 * mib) : (25 * mib);
+	char* reuse = rpmalloc(reuse_size);
 	if (reuse != block)
 		return test_fail("Cached huge mapping not reused for a smaller request");
 	size_t usable_size = rpmalloc_usable_size(reuse);
-	if ((usable_size < (20 * mib)) || (usable_size > ((20 * mib) + test_huge_slack())))
+	if ((usable_size < reuse_size) || (usable_size > (reuse_size + test_huge_slack())))
 		return test_fail("Reused huge mapping has bad usable size");
-	memset(reuse, 0x11, 20 * mib);
+	memset(reuse, 0x11, reuse_size);
 
 	char* grown = rprealloc(reuse, 40 * mib);
 	if (grown != block)
 		return test_fail("Huge block not grown in place within its mapping");
 	if (rpmalloc_usable_size(grown) < (40 * mib))
 		return test_fail("Grown huge block has bad usable size");
-	for (size_t ibyte = 0; ibyte < (20 * mib); ibyte += 4093) {
+	for (size_t ibyte = 0; ibyte < reuse_size; ibyte += 4093) {
 		if (grown[ibyte] != 0x11)
 			return test_fail("Data not preserved by in place huge block growth");
 	}
@@ -7886,23 +7911,25 @@ test_huge_cache(void) {
 
 	// A reused mapping decommits its tail beyond twice the request, a later calloc reusing it commits part of the
 	// tail again, which must read as zero along with the cleared previously committed pages
-	char* dirty = rpmalloc(64 * mib);
-	if (!dirty)
-		return test_fail("Huge allocation failed");
-	memset(dirty, 0x77, 64 * mib);
-	rpfree(dirty);
-	char* shrunk = rpmalloc(28 * mib);
-	if (shrunk != dirty)
-		return test_fail("Cached huge mapping not reused for a smaller request");
-	rpfree(shrunk);
-	zeroed = rpcalloc(1, 60 * mib);
-	if ((void*)zeroed != (void*)dirty)
-		return test_fail("Cached huge mapping not reused for calloc beyond its committed size");
-	for (size_t ibyte = 0; ibyte < (60 * mib); ibyte += 509) {
-		if (zeroed[ibyte])
-			return test_fail("Reused huge mapping not zeroed by calloc beyond its committed size");
+	if (decommit) {
+		char* dirty = rpmalloc(64 * mib);
+		if (!dirty)
+			return test_fail("Huge allocation failed");
+		memset(dirty, 0x77, 64 * mib);
+		rpfree(dirty);
+		char* shrunk = rpmalloc(28 * mib);
+		if (shrunk != dirty)
+			return test_fail("Cached huge mapping not reused for a smaller request");
+		rpfree(shrunk);
+		zeroed = rpcalloc(1, 60 * mib);
+		if ((void*)zeroed != (void*)dirty)
+			return test_fail("Cached huge mapping not reused for calloc beyond its committed size");
+		for (size_t ibyte = 0; ibyte < (60 * mib); ibyte += 509) {
+			if (zeroed[ibyte])
+				return test_fail("Reused huge mapping not zeroed by calloc beyond its committed size");
+		}
+		rpfree(zeroed);
 	}
-	rpfree(zeroed);
 
 	// A block held live through epochs without any huge block allocation or free counts in the peak when freed,
 	// and is cached (only the idle cached mappings are unmapped)
@@ -7934,7 +7961,7 @@ test_huge_cache(void) {
 		if (shrunk_large[ibyte] != 0x44)
 			return test_fail("Data not preserved by in place huge block shrink");
 	}
-	if (before.huge_alloc && (after.huge_alloc > (before.huge_alloc - (60 * mib))))
+	if (decommit && before.huge_alloc && (after.huge_alloc > (before.huge_alloc - (60 * mib))))
 		return test_fail("Huge block shrunk in place did not decommit its tail");
 	rpfree(shrunk_large);
 	if (!test_huge_alloc_restored(baseline.huge_alloc))
@@ -7977,7 +8004,7 @@ test_huge_cache(void) {
 	block = rpmalloc(48 * mib);
 	if (!block)
 		return test_fail("Huge allocation failed");
-	if (test_commit_fail_maps) {
+	if (test_commit_fail_maps && decommit) {
 		rpfree(block);
 		reuse = rpmalloc(20 * mib);
 		if (reuse != block)
@@ -8030,7 +8057,7 @@ test_huge_cache(void) {
 		second = rpmalloc(200 * mib);
 		if (!first || !second)
 			return test_fail("Huge allocation failed");
-		if (!test_commit_fail_maps) {
+		if (!test_commit_fail_maps || !decommit) {
 			rpfree(first);
 			rpfree(second);
 			printf("Huge cache trim test skipped\n");
@@ -8083,8 +8110,8 @@ test_huge_cache(void) {
 			return test_fail("Huge allocation failed");
 		if ((second == first) || (test_commit_fail_maps != (maps_before + 1)))
 			return test_fail("Cached huge mapping reused for a request below two fifths of its size");
-		if ((test_commit_fail_unmaps != unmaps_before) ||
-		    ((test_commit_fail_decommitted - decommitted_before) < (20 * mib)))
+		if (decommit && ((test_commit_fail_unmaps != unmaps_before) ||
+		                 ((test_commit_fail_decommitted - decommitted_before) < (20 * mib))))
 			return test_fail("Cached huge mapping too large for a request missing the cache not trimmed by it");
 		rpfree(second);
 	} else {

@@ -287,34 +287,20 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 //! A failed assert calls the error callback of the global memory interface if set, with the message, the condition
 //  and the source location in one string literal, else the standard assert() with the message and the condition. The
 //  condition is evaluated once, and if the callback returns, execution continues past the check
-#define rpmalloc_assert(truth, message)                                                      \
-	do {                                                                                     \
-		if (!(truth)) {                                                                      \
-			if (global_memory_interface->error_callback)                                     \
-				global_memory_interface->error_callback(message " (" #truth ") at " __FILE__ \
-				                                        ":" RPMALLOC_TOSTRING(__LINE__));    \
-			else                                                                             \
-				assert(0 && (message " (" #truth ")"));                                      \
-		}                                                                                    \
+#define rpmalloc_assert(truth, message)                                                           \
+	do {                                                                                          \
+		if (!(truth)) {                                                                           \
+			if (global_memory_interface->error_callback)                                          \
+				global_memory_interface->error_callback(message " (" #truth ") at " __FILE__      \
+				                                                ":" RPMALLOC_TOSTRING(__LINE__)); \
+			else                                                                                  \
+				assert(0 && (message " (" #truth ")"));                                           \
+		}                                                                                         \
 	} while (0)
 #else
 #define rpmalloc_assert(truth, message) \
 	do {                                \
 	} while (0)
-#endif
-
-#if defined(_MSC_VER)
-#define rpmalloc_assume(cond) __assume(cond)
-#elif defined(__clang__) && __has_builtin(__builtin_assume)
-#define rpmalloc_assume(cond) __builtin_assume(cond)
-#elif defined(__GNUC__)
-#define rpmalloc_assume(cond)           \
-	do {                                \
-		if (!__builtin_expect(cond, 0)) \
-			__builtin_unreachable();    \
-	} while (0)
-#else
-#define rpmalloc_assume(cond) 0
 #endif
 
 //! Store num * size in total, returning non-zero on overflow
@@ -370,18 +356,18 @@ typedef struct heap_size_use_t {
 	int32_t free_total;
 } heap_size_use_t;
 
-#define _rpmalloc_stat_inc_alloc(heap, class_idx)                       \
-	do {                                                                \
-		heap_size_use_t* _su = (heap)->size_use + (class_idx);          \
-		if (++_su->alloc_current > _su->alloc_peak)                     \
-			_su->alloc_peak = _su->alloc_current;                       \
-		++_su->alloc_total;                                             \
+#define _rpmalloc_stat_inc_alloc(heap, class_idx)              \
+	do {                                                       \
+		heap_size_use_t* _su = (heap)->size_use + (class_idx); \
+		if (++_su->alloc_current > _su->alloc_peak)            \
+			_su->alloc_peak = _su->alloc_current;              \
+		++_su->alloc_total;                                    \
 	} while (0)
-#define _rpmalloc_stat_add_free(heap, class_idx, count)                 \
-	do {                                                                \
-		heap_size_use_t* _su = (heap)->size_use + (class_idx);          \
-		_su->alloc_current -= (int32_t)(count);                         \
-		_su->free_total += (int32_t)(count);                            \
+#define _rpmalloc_stat_add_free(heap, class_idx, count)        \
+	do {                                                       \
+		heap_size_use_t* _su = (heap)->size_use + (class_idx); \
+		_su->alloc_current -= (int32_t)(count);                \
+		_su->free_total += (int32_t)(count);                   \
 	} while (0)
 #define _rpmalloc_stat_inc_span_map(heap, page_type) \
 	do {                                             \
@@ -438,37 +424,37 @@ typedef struct heap_statistics_t {
 #define _rpmalloc_heap_stat_huge_sub(heap, counter, size) \
 	atomic_fetch_sub_explicit(&(heap)->stats.huge_##counter, (size_t)(size), memory_order_relaxed)
 //! Skip a huge block detached from the statistics of its heap when the heap was released
-#define _rpmalloc_span_stat_huge_add(span, counter, size)                \
+#define _rpmalloc_span_stat_huge_add(span, counter, size)              \
 	do {                                                               \
 		if (!span_get_huge_page(span)->huge_stats_detached)            \
 			_rpmalloc_heap_stat_huge_add((span)->heap, counter, size); \
 	} while (0)
-#define _rpmalloc_span_stat_huge_sub(span, counter, size)                \
+#define _rpmalloc_span_stat_huge_sub(span, counter, size)              \
 	do {                                                               \
 		if (!span_get_huge_page(span)->huge_stats_detached)            \
 			_rpmalloc_heap_stat_huge_sub((span)->heap, counter, size); \
 	} while (0)
 #else
 #define _rpmalloc_heap_stat_blocks(heap, block_size, count) \
-	do {                                                   \
+	do {                                                    \
 	} while (0)
 #define _rpmalloc_heap_stat_add(heap, counter, size) \
-	do {                                            \
+	do {                                             \
 	} while (0)
 #define _rpmalloc_heap_stat_sub(heap, counter, size) \
-	do {                                            \
+	do {                                             \
 	} while (0)
 #define _rpmalloc_heap_stat_huge_add(heap, counter, size) \
-	do {                                                 \
+	do {                                                  \
 	} while (0)
 #define _rpmalloc_heap_stat_huge_sub(heap, counter, size) \
-	do {                                                 \
+	do {                                                  \
 	} while (0)
 #define _rpmalloc_span_stat_huge_add(span, counter, size) \
-	do {                                                 \
+	do {                                                  \
 	} while (0)
 #define _rpmalloc_span_stat_huge_sub(span, counter, size) \
-	do {                                                 \
+	do {                                                  \
 	} while (0)
 #endif
 
@@ -545,7 +531,7 @@ wait_spin(uint32_t* spin_count) {
 		return;
 	}
 #if defined(_MSC_VER)
-#if defined(_M_ARM64)
+#if defined(_M_ARM64) || defined(_M_ARM)
 	__yield();
 #else
 	_mm_pause();
@@ -1155,31 +1141,27 @@ static uintptr_t global_main_thread_id;
 static int global_module_detached;
 
 //! Size classes, block size and block count per page. Class 0, of zero size requests, duplicates class 1
-#define SCLASS(n) \
-	{ (n * SMALL_GRANULARITY), SMALL_PAGE_SIZE / (n * SMALL_GRANULARITY) }
-#define MSCLASS(n) \
-	{ (n * SMALL_GRANULARITY), MEDIUM_SMALL_PAGE_SIZE / (n * SMALL_GRANULARITY) }
-#define MLCLASS(n) \
-	{ (n * SMALL_GRANULARITY), MEDIUM_LARGE_PAGE_SIZE / (n * SMALL_GRANULARITY) }
-#define LCLASS(n) \
-	{ (n * SMALL_GRANULARITY), LARGE_PAGE_SIZE / (n * SMALL_GRANULARITY) }
+#define SCLASS(n) {(n * SMALL_GRANULARITY), SMALL_PAGE_SIZE / (n * SMALL_GRANULARITY)}
+#define MSCLASS(n) {(n * SMALL_GRANULARITY), MEDIUM_SMALL_PAGE_SIZE / (n * SMALL_GRANULARITY)}
+#define MLCLASS(n) {(n * SMALL_GRANULARITY), MEDIUM_LARGE_PAGE_SIZE / (n * SMALL_GRANULARITY)}
+#define LCLASS(n) {(n * SMALL_GRANULARITY), LARGE_PAGE_SIZE / (n * SMALL_GRANULARITY)}
 static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
-    SCLASS(1),      SCLASS(1),      SCLASS(2),      SCLASS(3),      SCLASS(4),      SCLASS(5),      SCLASS(6),
-    SCLASS(7),      SCLASS(8),      SCLASS(9),      SCLASS(10),     SCLASS(11),     SCLASS(12),     SCLASS(13),
-    SCLASS(14),     SCLASS(15),     SCLASS(16),     SCLASS(17),     SCLASS(18),     SCLASS(19),     SCLASS(20),
-    SCLASS(21),     SCLASS(22),     SCLASS(23),     SCLASS(24),     SCLASS(25),     SCLASS(26),     SCLASS(27),
-    SCLASS(28),     SCLASS(29),     SCLASS(30),     SCLASS(31),     SCLASS(32),     SCLASS(33),     SCLASS(34),
-    SCLASS(35),     SCLASS(36),     SCLASS(37),     SCLASS(38),     SCLASS(39),     SCLASS(40),     SCLASS(41),
-    SCLASS(42),     SCLASS(43),     SCLASS(44),     SCLASS(45),     SCLASS(46),     SCLASS(47),     SCLASS(48),
-    SCLASS(49),     SCLASS(50),     SCLASS(51),     SCLASS(52),     SCLASS(53),     SCLASS(54),     SCLASS(55),
-    SCLASS(56),     SCLASS(57),     SCLASS(58),     SCLASS(59),     SCLASS(60),     SCLASS(61),     SCLASS(62),
-    SCLASS(63),     SCLASS(64),     SCLASS(80),     SCLASS(96),     SCLASS(112),    SCLASS(128),    SCLASS(160),
-    SCLASS(192),    SCLASS(224),    SCLASS(256),    MSCLASS(320),   MSCLASS(384),   MSCLASS(448),   MSCLASS(512),
-    MSCLASS(640),   MSCLASS(768),   MSCLASS(896),   MSCLASS(1024),  MSCLASS(1280),  MSCLASS(1536),  MSCLASS(1792),
-    MSCLASS(2048),  MLCLASS(2560),  MLCLASS(3072),  MLCLASS(3584),  MLCLASS(4096),  MLCLASS(5120),  MLCLASS(6144),
-    MLCLASS(7168),  MLCLASS(8192),  MLCLASS(10240), MLCLASS(12288), MLCLASS(14336), MLCLASS(16384), LCLASS(20480),
-    LCLASS(24576),  LCLASS(28672),  LCLASS(32768),  LCLASS(40960),  LCLASS(49152),  LCLASS(57344),  LCLASS(65536),
-    LCLASS(81920),  LCLASS(98304),  LCLASS(114688), LCLASS(131072)};
+    SCLASS(1),     SCLASS(1),     SCLASS(2),      SCLASS(3),      SCLASS(4),      SCLASS(5),      SCLASS(6),
+    SCLASS(7),     SCLASS(8),     SCLASS(9),      SCLASS(10),     SCLASS(11),     SCLASS(12),     SCLASS(13),
+    SCLASS(14),    SCLASS(15),    SCLASS(16),     SCLASS(17),     SCLASS(18),     SCLASS(19),     SCLASS(20),
+    SCLASS(21),    SCLASS(22),    SCLASS(23),     SCLASS(24),     SCLASS(25),     SCLASS(26),     SCLASS(27),
+    SCLASS(28),    SCLASS(29),    SCLASS(30),     SCLASS(31),     SCLASS(32),     SCLASS(33),     SCLASS(34),
+    SCLASS(35),    SCLASS(36),    SCLASS(37),     SCLASS(38),     SCLASS(39),     SCLASS(40),     SCLASS(41),
+    SCLASS(42),    SCLASS(43),    SCLASS(44),     SCLASS(45),     SCLASS(46),     SCLASS(47),     SCLASS(48),
+    SCLASS(49),    SCLASS(50),    SCLASS(51),     SCLASS(52),     SCLASS(53),     SCLASS(54),     SCLASS(55),
+    SCLASS(56),    SCLASS(57),    SCLASS(58),     SCLASS(59),     SCLASS(60),     SCLASS(61),     SCLASS(62),
+    SCLASS(63),    SCLASS(64),    SCLASS(80),     SCLASS(96),     SCLASS(112),    SCLASS(128),    SCLASS(160),
+    SCLASS(192),   SCLASS(224),   SCLASS(256),    MSCLASS(320),   MSCLASS(384),   MSCLASS(448),   MSCLASS(512),
+    MSCLASS(640),  MSCLASS(768),  MSCLASS(896),   MSCLASS(1024),  MSCLASS(1280),  MSCLASS(1536),  MSCLASS(1792),
+    MSCLASS(2048), MLCLASS(2560), MLCLASS(3072),  MLCLASS(3584),  MLCLASS(4096),  MLCLASS(5120),  MLCLASS(6144),
+    MLCLASS(7168), MLCLASS(8192), MLCLASS(10240), MLCLASS(12288), MLCLASS(14336), MLCLASS(16384), LCLASS(20480),
+    LCLASS(24576), LCLASS(28672), LCLASS(32768),  LCLASS(40960),  LCLASS(49152),  LCLASS(57344),  LCLASS(65536),
+    LCLASS(81920), LCLASS(98304), LCLASS(114688), LCLASS(131072)};
 
 #ifndef PAGE_FULL_RETAIN
 //! Number of pages without free blocks a refill moves to the back of the available list before marking pages full
@@ -1461,7 +1443,7 @@ page_orphan_empty_add(page_t* page);
 static void
 page_orphan_sweep(uint64_t now);
 
-static inline int
+static inline void
 heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page);
 
 #ifndef HEAP_ORPHAN_DELAY_MS
@@ -1597,10 +1579,8 @@ heap_use_leave(heap_t* heap, int taken) {
 static void
 set_thread_heap(heap_t* heap) {
 	global_thread.heap = heap;
-	if (heap->id != 0) {
-		rpmalloc_assert(heap->id != 0, "Default heap being used");
+	if (heap->id != 0)
 		heap->owner_thread = get_thread_id();
-	}
 #if PLATFORM_WINDOWS
 	if (fls_key != FLS_OUT_OF_INDEXES)
 		FlsSetValue(fls_key, heap);
@@ -1632,24 +1612,20 @@ get_size_class_tiny(size_t size) {
 	return (((uint32_t)size + (SMALL_GRANULARITY - 1)) / SMALL_GRANULARITY);
 }
 
-//! Sizes up to 64 granules have one class per granule. Above that each power of two range of granules has four
-//  classes, picked by the two bits below the most significant bit of the granule count minus one. (N-1) ^ clz
-//  equals (N-1) - clz for clz below N, and compilers fold the xor into a bit scan (bsr) instead of a clz conversion
-//  and a subtract. A class of SIZE_CLASS_COUNT or above is a huge block
+//! Size class of a size above 64 granules (1024 bytes), smaller sizes take get_size_class_tiny. Each power of two
+//  range of granules has four classes, picked by the two bits below the most significant bit of the last granule
+//  index, the granule count minus one. (N-1) ^ clz equals (N-1) - clz for clz below N, and compilers fold the xor
+//  into a bit scan (bsr) instead of a clz conversion and a subtract. A class of SIZE_CLASS_COUNT or above is huge
 static inline uint32_t
 get_size_class(size_t size) {
-	uintptr_t minblock_count = (size + (SMALL_GRANULARITY - 1)) / SMALL_GRANULARITY;
-	if (size <= (SMALL_GRANULARITY * 64)) {
-		rpmalloc_assert(global_size_class[minblock_count].block_size >= size, "Size class misconfiguration");
-		return (uint32_t)(minblock_count ? minblock_count : 1);
-	}
-	--minblock_count;
+	rpmalloc_assert(size > (SMALL_GRANULARITY * 64), "Tiny size given to the size class of larger sizes");
+	uintptr_t last_granule = (size - 1) / SMALL_GRANULARITY;
 #if ARCH_64BIT
-	const uint32_t most_significant_bit = (uint32_t)(63 ^ rpmalloc_clz(minblock_count));
+	const uint32_t most_significant_bit = (uint32_t)(63 ^ rpmalloc_clz(last_granule));
 #else
-	const uint32_t most_significant_bit = (uint32_t)(31 ^ rpmalloc_clz(minblock_count));
+	const uint32_t most_significant_bit = (uint32_t)(31 ^ rpmalloc_clz(last_granule));
 #endif
-	const uint32_t subclass_bits = (minblock_count >> (most_significant_bit - 2)) & 0x03;
+	const uint32_t subclass_bits = (last_granule >> (most_significant_bit - 2)) & 0x03;
 	const uint32_t class_idx = (uint32_t)((most_significant_bit << 2) + subclass_bits) + 41;
 	rpmalloc_assert((class_idx >= SIZE_CLASS_COUNT) || (global_size_class[class_idx].block_size >= size),
 	                "Size class misconfiguration");
@@ -1735,7 +1711,7 @@ os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_siz
 #if ENABLE_DECOMMIT
 	DWORD do_commit = 0;
 	if (global_config.disable_decommit)
-	    do_commit = MEM_COMMIT;
+		do_commit = MEM_COMMIT;
 #else
 	DWORD do_commit = MEM_COMMIT;
 #endif
@@ -2326,10 +2302,10 @@ page_decommit_memory_pages(page_t* page) {
 //! Make a decommitted page usable again, its memory is committed in parts as its blocks are initialized. Where the
 //  OS zero fills decommitted memory the page is flagged zero for zeroed allocations, unless a custom memory interface
 //  decommitted it, which may keep the content
-static inline int
+static inline void
 page_commit_memory_pages(page_t* page) {
 	if (!page->is_decommitted)
-		return 0;
+		return;
 	page->is_decommitted = 0;
 #if ENABLE_DECOMMIT
 #if OS_DECOMMIT_ZEROES
@@ -2337,7 +2313,6 @@ page_commit_memory_pages(page_t* page) {
 		page->is_zero = 1;
 #endif
 #endif
-	return 0;
 }
 
 //! Unlink a page other than the head from the available list, whose head prev pointer is the tail
@@ -2421,23 +2396,6 @@ page_full_to_available(page_t* page) {
 	page_set_key(page, page_key(heap));
 	unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	atomic_store_explicit(&page->thread_free, token & THREAD_FREE_QUEUED, memory_order_release);
-}
-
-static void
-page_full_to_free_on_new_heap(page_t* page, heap_t* heap) {
-	rpmalloc_assert(heap->id, "Page full to free on default heap");
-	rpmalloc_assert(page->is_full == 1, "Page full flag internal failure");
-	rpmalloc_assert(page->is_decommitted == 0, "Page decommitted flag internal failure");
-	page->is_full = 0;
-	page->is_free = 1;
-	page->heap = heap;
-	atomic_store_explicit(&page->thread_free, 0, memory_order_release);
-	page->next = heap->page_free[page->page_type];
-	heap->page_free[page->page_type] = page;
-	if (!page->next)
-		heap->page_free_tail[page->page_type] = page;
-	if (++heap->page_free_commit_count[page->page_type] > global_page_free_retain[page->page_type])
-		heap_page_free_overflow(heap, page->page_type);
 }
 
 static void
@@ -3889,8 +3847,9 @@ heap_config_entry_allocate(void) {
 		return 0;
 	block->offset = offset;
 	block->mapped_size = mapped_size;
-	size_t header_size = sizeof(heap_config_entry_t) *
-	                     ((sizeof(heap_config_block_t) + sizeof(heap_config_entry_t) - 1) / sizeof(heap_config_entry_t));
+	size_t header_size =
+	    sizeof(heap_config_entry_t) *
+	    ((sizeof(heap_config_block_t) + sizeof(heap_config_entry_t) - 1) / sizeof(heap_config_entry_t));
 	size_t count = (block_size - header_size) / sizeof(heap_config_entry_t);
 	heap_config_entry_t* first = (heap_config_entry_t*)pointer_offset(block, header_size);
 	for (size_t ientry = 1; ientry < count; ++ientry)
@@ -3933,7 +3892,6 @@ heap_memory_interface(heap_t* heap, const char** page_name) {
 	return global_memory_interface;
 }
 
-
 static inline heap_t*
 heap_initialize(void* block) {
 	heap_t* heap = block;
@@ -3963,8 +3921,9 @@ heap_allocate_new(int first_class) {
 				global_heap_queue = heap->next;
 				// The top heap is orphaned only if every queued heap is, and if it is the oldest heap not orphaned
 				// the heaps below all are. The new top needs no prev link, the orphan pass never walks up from it
-				rpmalloc_assert(!global_heap_orphan_next || !atomic_load_explicit(&heap->orphaned, memory_order_relaxed),
-				                "Heap above the oldest heap not orphaned is orphaned");
+				rpmalloc_assert(
+				    !global_heap_orphan_next || !atomic_load_explicit(&heap->orphaned, memory_order_relaxed),
+				    "Heap above the oldest heap not orphaned is orphaned");
 				if (!global_heap_orphan_next)
 					atomic_store_explicit(&heap->orphaned, 0, memory_order_relaxed);
 				else if (global_heap_orphan_next == heap)
@@ -4533,9 +4492,10 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 				heap->next = global_heap_queue_first_class_empty;
 				global_heap_queue_first_class_empty = heap;
 			}
-		} else
-#endif
+		} else if (!empty) {
+#else
 		if (!empty) {
+#endif
 			heap->next = global_heap_queue_first_class;
 			global_heap_queue_first_class = heap;
 		} else {
@@ -5136,8 +5096,7 @@ heap_take_orphan_empty_page(heap_t* heap, uint32_t page_type, uint32_t size_clas
 	if (!page->is_decommitted)
 		heap->stats.committed_size += page->commit_size;
 #endif
-	if (heap_make_free_page_available(heap, size_class, page) != 0)
-		return 0;
+	heap_make_free_page_available(heap, size_class, page);
 	return page;
 }
 
@@ -5368,17 +5327,19 @@ heap_release_trim(heap_t* heap) {
 			heap->retired_used = heap_retire_pages(heap);
 			heap_release_free_pages(heap);
 		}
-	} else
+	} else if (queued) {
+#else
+	if (queued) {
 #endif
-	if (queued)
 		heap_release_free_pages(heap);
-	else
+	} else {
 		heap->release_trim = 1;
+	}
 	HEAP_USE_LEAVE(heap);
 	heap_release(heap, now, empty);
 }
 
-static inline int
+static inline void
 heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	page->size_class = (uint16_t)size_class;
 	page->block_size = global_size_class[size_class].block_size;
@@ -5409,9 +5370,7 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 		os_mpurge_reuse(page->block_start, page->commit_size);
 	}
 #endif
-	if (page->is_decommitted != 0)
-		return page_commit_memory_pages(page);
-	return 0;
+	page_commit_memory_pages(page);
 }
 
 //! Map a new span for the given page type, kept out of line from the page paths as it maps memory. A span committing
@@ -5520,7 +5479,6 @@ heap_page_commit_check(heap_t* heap, uint32_t page_type) {
 		heap_page_free_overflow_other(heap, page_type);
 }
 
-
 //! Give a thread without a heap, not yet initialized or with its heap idle, its heap and retry. If the initialization
 //  fails (huge pages of the configuration kept by a finalize not available) or the heap block cannot be mapped, the
 //  thread keeps the fallback heap and the allocation fails. Out of line so the page path keeps no registers for it
@@ -5618,8 +5576,7 @@ heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 			rpmalloc_assert(heap->page_free_commit_count[page_type] > 0, "Free committed page count out of sync");
 			heap_page_free_commit_dec(heap, page_type);
 		}
-		if (heap_make_free_page_available(heap, size_class, page) != 0)
-			return 0;
+		heap_make_free_page_available(heap, size_class, page);
 		if (recommit && heap_page_free_overflow_other_pending(heap, page_type))
 			heap_page_free_overflow_other(heap, page_type);
 		return page;
@@ -5649,8 +5606,9 @@ heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 	span_t* span = heap_get_span(heap, page_type);
 	if (EXPECTED(span != 0)) {
 		page = span_allocate_page(span);
-		if (!page || (heap_make_free_page_available(page->heap, size_class, page) != 0))
+		if (!page)
 			return 0;
+		heap_make_free_page_available(page->heap, size_class, page);
 		heap_page_commit_check(page->heap, page_type);
 	}
 
@@ -5808,9 +5766,9 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 		size_t offset = 0;
 		size_t mapped_size = 0;
 		int commit_on_demand = memory_interface_commit_on_demand(memory_interface);
-		size_t reserve_size = (commit_on_demand && (memory_interface->memory_map == os_mmap))
-		                          ? os_huge_reserve_size(alloc_size, thp)
-		                          : alloc_size;
+		size_t reserve_size = (commit_on_demand && (memory_interface->memory_map == os_mmap)) ?
+		                          os_huge_reserve_size(alloc_size, thp) :
+		                          alloc_size;
 		span = span_map(memory_interface, reserve_size, &offset, &mapped_size, commit_on_demand);
 #if ENABLE_DECOMMIT
 		if (span && commit_on_demand && (memory_interface->memory_commit(span, alloc_size) != 0)) {
@@ -6847,15 +6805,13 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 			return RPMALLOC_ALREADY_INITIALIZED;
 		}
 		if (state == RPMALLOC_INIT_RUNNING) {
-			while (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) ==
-			       RPMALLOC_INIT_RUNNING)
+			while (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) == RPMALLOC_INIT_RUNNING)
 				thread_yield();
 			continue;
 		}
 		int expected = RPMALLOC_INIT_UNINIT;
-		if (atomic_compare_exchange_strong_explicit(&global_rpmalloc_init_state, &expected,
-		                                            RPMALLOC_INIT_RUNNING, memory_order_acq_rel,
-		                                            memory_order_acquire))
+		if (atomic_compare_exchange_strong_explicit(&global_rpmalloc_init_state, &expected, RPMALLOC_INIT_RUNNING,
+		                                            memory_order_acq_rel, memory_order_acquire))
 			break;
 	}
 
@@ -6972,7 +6928,8 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 			CloseHandle(token);
 		}
 		// The builtin page geometry needs a power of two no larger than LARGE_PAGE_SIZE
-		if (os_huge_pages && ((large_page_minimum & (large_page_minimum - 1)) || (large_page_minimum > LARGE_PAGE_SIZE)))
+		if (os_huge_pages &&
+		    ((large_page_minimum & (large_page_minimum - 1)) || (large_page_minimum > LARGE_PAGE_SIZE)))
 			os_huge_pages = 0;
 		if (os_huge_pages) {
 			if (large_page_minimum > os_page_size)
@@ -7059,6 +7016,9 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 	if (global_config.enable_huge_pages)
 		global_config.disable_decommit = 1;
 #endif
+#if !ENABLE_DECOMMIT
+	global_config.disable_decommit = 1;
+#endif
 
 	os_reserve_only = 0;
 #if defined(__linux__) && ENABLE_DECOMMIT
@@ -7114,7 +7074,8 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 #endif
 		thp_always = (thp_mode == 2);
 		os_thp = thp_always || ((thp_mode == 1) && global_config.enable_thp);
-		os_thp_capable = (thp_mode != 0) && (os_thp_size >= global_config.page_size) && (os_thp_size <= (2 * 1024 * 1024));
+		os_thp_capable =
+		    (thp_mode != 0) && (os_thp_size >= global_config.page_size) && (os_thp_size <= (2 * 1024 * 1024));
 	}
 	if (global_config.disable_thp)
 		(void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
@@ -7128,8 +7089,9 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 		if ((os_thp_size >= global_config.page_size) && (os_thp_size <= (2 * 1024 * 1024)))
 			global_thp_mask |= (1U << PAGE_HUGE);
 		if (thp_always)
-			global_thp_nohuge_mask = ((1U << PAGE_SMALL) | (1U << PAGE_MEDIUM_SMALL) | (1U << PAGE_MEDIUM_LARGE) |
-			                          (1U << PAGE_LARGE)) & ~global_thp_mask;
+			global_thp_nohuge_mask =
+			    ((1U << PAGE_SMALL) | (1U << PAGE_MEDIUM_SMALL) | (1U << PAGE_MEDIUM_LARGE) | (1U << PAGE_LARGE)) &
+			    ~global_thp_mask;
 		size_t thp_page = os_thp_size / SMALL_PAGE_SIZE;
 		global_thp_small_page = (thp_page > SPAN_SMALL_FIRST_PAGE) ? (uint32_t)thp_page : SPAN_SMALL_FIRST_PAGE;
 	}
@@ -7178,11 +7140,10 @@ rpmalloc_config(void) {
 static long long
 statistics_outstanding_blocks(void) {
 	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
-	                                  global_heap_queue_first_class_empty, global_heap_pristine
+	                                  global_heap_queue_first_class_empty, global_heap_pristine};
 #if RPMALLOC_FIRST_CLASS_HEAPS
-	                                  , global_heap_configured
+	lists[HEAP_LIST_COUNT - 1] = global_heap_configured;
 #endif
-	};
 	long long outstanding = 0;
 	for (int ilist = 0; ilist < HEAP_LIST_COUNT; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
@@ -7216,11 +7177,10 @@ span_deferred_block_count(span_t* span) {
 static long long
 statistics_pending_deferred_blocks(void) {
 	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
-	                                  global_heap_queue_first_class_empty, global_heap_pristine
+	                                  global_heap_queue_first_class_empty, global_heap_pristine};
 #if RPMALLOC_FIRST_CLASS_HEAPS
-	                                  , global_heap_configured
+	lists[HEAP_LIST_COUNT - 1] = global_heap_configured;
 #endif
-	};
 	long long deferred = 0;
 	for (int ilist = 0; ilist < HEAP_LIST_COUNT; ++ilist) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
@@ -7252,12 +7212,10 @@ rpmalloc_finalize(void) {
 #endif
 
 #if ENABLE_LEAK_DETECTION && ENABLE_ASSERTS
-	rpmalloc_assert(statistics_outstanding_blocks() <= statistics_pending_deferred_blocks(),
-	                "Memory leak detected");
+	rpmalloc_assert(statistics_outstanding_blocks() <= statistics_pending_deferred_blocks(), "Memory leak detected");
 	rpmalloc_assert(atomic_load_explicit(&global_statistics.huge_alloc, memory_order_relaxed) == 0,
 	                "Memory leak detected");
 #endif
-
 
 	if (global_config.unmap_on_finalize) {
 #if !ENABLE_OVERRIDE
@@ -7701,7 +7659,6 @@ heap_set_decommit_policy(heap_t* heap, int policy) {
 	}
 }
 
-
 //! Collect the memory a heap holds without using it. A heap whose thread stops allocating keeps the free blocks of the
 //  pages it last allocated from in its local free lists, and the blocks other threads freed into its available pages
 //  in their thread free lists, both counted as used by the pages. A page whose blocks are all in those lists is
@@ -7916,7 +7873,7 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 	}
 
 	static const size_t page_type_size[4] = {SMALL_PAGE_SIZE, MEDIUM_SMALL_PAGE_SIZE, MEDIUM_LARGE_PAGE_SIZE,
-	                                          LARGE_PAGE_SIZE};
+	                                         LARGE_PAGE_SIZE};
 	for (uint32_t itype = 0; itype < 4; ++itype)
 		stats->spancache += (size_t)heap->page_free_commit_count[itype] * page_type_size[itype];
 
@@ -7984,9 +7941,8 @@ rpmalloc_dump_statistics(void* file) {
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
 		if (!size_use[iclass].alloc_total)
 			continue;
-		fprintf(file, "%9u %9d %9d %9d %9d %9u\n", iclass, size_use[iclass].alloc_current,
-		        size_use[iclass].alloc_peak, size_use[iclass].alloc_total, size_use[iclass].free_total,
-		        global_size_class[iclass].block_size);
+		fprintf(file, "%9u %9d %9d %9d %9d %9u\n", iclass, size_use[iclass].alloc_current, size_use[iclass].alloc_peak,
+		        size_use[iclass].alloc_total, size_use[iclass].free_total, global_size_class[iclass].block_size);
 	}
 	fprintf(file, "PageType  MapCalls\n");
 	for (uint32_t itype = 0; itype < 5; ++itype) {
@@ -8002,17 +7958,23 @@ rpmalloc_dump_statistics(void* file) {
 void
 rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats) {
 #if ENABLE_STATISTICS
-    stats->mapped = global_config.page_size * atomic_load_explicit(&global_statistics.page_mapped, memory_order_relaxed);
-    stats->mapped_peak = global_config.page_size * atomic_load_explicit(&global_statistics.page_mapped_peak, memory_order_relaxed);
-    stats->committed = global_config.page_size * atomic_load_explicit(&global_statistics.page_commit, memory_order_relaxed);
-    stats->decommitted = global_config.page_size * atomic_load_explicit(&global_statistics.page_decommit, memory_order_relaxed);
-    stats->active = global_config.page_size * atomic_load_explicit(&global_statistics.page_active, memory_order_relaxed);
-    stats->active_peak = global_config.page_size * atomic_load_explicit(&global_statistics.page_active_peak, memory_order_relaxed);
-    stats->huge_alloc = atomic_load_explicit(&global_statistics.huge_alloc, memory_order_relaxed);
-    stats->huge_alloc_peak = atomic_load_explicit(&global_statistics.huge_alloc_peak, memory_order_relaxed);
-    stats->heap_count = atomic_load_explicit(&global_statistics.heap_count, memory_order_relaxed);
+	stats->mapped =
+	    global_config.page_size * atomic_load_explicit(&global_statistics.page_mapped, memory_order_relaxed);
+	stats->mapped_peak =
+	    global_config.page_size * atomic_load_explicit(&global_statistics.page_mapped_peak, memory_order_relaxed);
+	stats->committed =
+	    global_config.page_size * atomic_load_explicit(&global_statistics.page_commit, memory_order_relaxed);
+	stats->decommitted =
+	    global_config.page_size * atomic_load_explicit(&global_statistics.page_decommit, memory_order_relaxed);
+	stats->active =
+	    global_config.page_size * atomic_load_explicit(&global_statistics.page_active, memory_order_relaxed);
+	stats->active_peak =
+	    global_config.page_size * atomic_load_explicit(&global_statistics.page_active_peak, memory_order_relaxed);
+	stats->huge_alloc = atomic_load_explicit(&global_statistics.huge_alloc, memory_order_relaxed);
+	stats->huge_alloc_peak = atomic_load_explicit(&global_statistics.huge_alloc_peak, memory_order_relaxed);
+	stats->heap_count = atomic_load_explicit(&global_statistics.heap_count, memory_order_relaxed);
 #else
-    memset(stats, 0, sizeof(rpmalloc_global_statistics_t));
+	memset(stats, 0, sizeof(rpmalloc_global_statistics_t));
 #endif
 }
 
@@ -8043,7 +8005,8 @@ rpmalloc_heap_t*
 rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config) {
 	if (!config || (!config->memory_interface && !config->page_name))
 		return rpmalloc_heap_acquire();
-	if (config->memory_interface && (!config->memory_interface->memory_map || !config->memory_interface->memory_unmap)) {
+	if (config->memory_interface &&
+	    (!config->memory_interface->memory_map || !config->memory_interface->memory_unmap)) {
 		errno = EINVAL;
 		return 0;
 	}
@@ -8247,10 +8210,10 @@ rpmalloc_heap_statistics(rpmalloc_heap_t* heap) {
 #if RPMALLOC_HEAP_STATISTICS
 	if (heap) {
 		struct rpmalloc_heap_statistics_t stats;
-		stats.allocated_size = heap->stats.allocated_size +
-		                       atomic_load_explicit(&heap->stats.huge_allocated_size, memory_order_relaxed);
-		stats.committed_size = heap->stats.committed_size +
-		                       atomic_load_explicit(&heap->stats.huge_committed_size, memory_order_relaxed);
+		stats.allocated_size =
+		    heap->stats.allocated_size + atomic_load_explicit(&heap->stats.huge_allocated_size, memory_order_relaxed);
+		stats.committed_size =
+		    heap->stats.committed_size + atomic_load_explicit(&heap->stats.huge_committed_size, memory_order_relaxed);
 		stats.mapped_size =
 		    heap->stats.mapped_size + atomic_load_explicit(&heap->stats.huge_mapped_size, memory_order_relaxed);
 		return stats;
