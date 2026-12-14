@@ -368,6 +368,12 @@ still no alignment.
 Builds with ENABLE_DECOMMIT=0 report decommit as disabled, with disable_decommit set in the
 configuration, and skip the decommit bookkeeping of free pages, which could decommit nothing.
 
+32-bit targets build and run again. Spans are 32MiB on 32-bit targets, the smallest span holding a
+large page. A heap maps a span for each page type it uses, and with 256MiB spans a few threads used
+up the address space. Slot table entries are padded to 16 bytes as on 64-bit targets, and the
+overflow check of the calloc functions compiles on 32-bit Linux, where gcc rejected its pointer
+type.
+
 
 2.0.1
 

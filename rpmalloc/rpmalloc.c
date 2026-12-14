@@ -244,7 +244,13 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #define LARGE_PAGE_SIZE (1 << LARGE_PAGE_SIZE_SHIFT)
 #define LARGE_PAGE_MASK (~((uintptr_t)LARGE_PAGE_SIZE - 1))
 
+//! A heap allocates from spans of its own, at least one for each page type it uses. A 32-bit address space holds only
+//  sixteen spans of 256MiB, so 32-bit targets take the smallest span holding a large page past its metadata page
+#if ARCH_64BIT
 #define SPAN_SIZE (256 * 1024 * 1024)
+#else
+#define SPAN_SIZE (32 * 1024 * 1024)
+#endif
 #define SPAN_MASK (~((uintptr_t)(SPAN_SIZE - 1)))
 
 //! A span is divided in slots of the small page size. The slot table at the span start maps each slot to the page
@@ -260,9 +266,13 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #define SPAN_HEAD_SLOT_COUNT 4
 //! The page structures of a span of pages are packed after the slot table, indexed by page
 #define SPAN_PAGE_ARRAY_OFFSET SPAN_SLOT_TABLE_SIZE
-//! The slot table and page structures of a span of small pages cover its first pages, which are not used
+//! The slot table and page structures of a span of small pages cover its first pages, which are not used, and so do
+//  the slots whose slot table entries the span header overlays, more than the metadata covers in a 32MiB span
 #define SPAN_SMALL_METADATA_SIZE (SPAN_PAGE_ARRAY_OFFSET + ((SPAN_SIZE / SMALL_PAGE_SIZE) * PAGE_HEADER_SIZE))
-#define SPAN_SMALL_FIRST_PAGE ((SPAN_SMALL_METADATA_SIZE + (SMALL_PAGE_SIZE - 1)) / SMALL_PAGE_SIZE)
+#define SPAN_SMALL_METADATA_PAGES ((SPAN_SMALL_METADATA_SIZE + (SMALL_PAGE_SIZE - 1)) / SMALL_PAGE_SIZE)
+#define SPAN_HEADER_SLOT_ENTRIES (SPAN_HEADER_SIZE >> SPAN_SLOT_ENTRY_SHIFT)
+#define SPAN_SMALL_FIRST_PAGE \
+	((SPAN_SMALL_METADATA_PAGES > SPAN_HEADER_SLOT_ENTRIES) ? SPAN_SMALL_METADATA_PAGES : SPAN_HEADER_SLOT_ENTRIES)
 //! Spans of larger pages keep the metadata in the first page, which is not used
 #define SPAN_FIRST_PAGE 1
 //! Spans committing on demand commit their metadata in chunks of this size, the slot table and the first chunk of
@@ -803,8 +813,8 @@ typedef struct page_slot_t {
 	//  freeing into the page read it while the owner updates it, and never find their own heap in it
 	atomic_uintptr_t key;
 #if ARCH_32BIT
-	//! Pads the entry to the 16 bytes of SPAN_SLOT_ENTRY_SHIFT, so the span header overlays the same eight entries,
-	//  of slots holding metadata, as on 64-bit
+	//! Pads the entry to the 16 bytes of SPAN_SLOT_ENTRY_SHIFT, so the span header overlays the same eight entries as
+	//  on 64-bit, of slots a span of small pages does not use (see SPAN_SMALL_FIRST_PAGE)
 	uintptr_t padding[2];
 #endif
 } page_slot_t;
@@ -991,6 +1001,7 @@ _Static_assert(SPAN_SMALL_METADATA_SIZE <= (SPAN_SMALL_FIRST_PAGE * SMALL_PAGE_S
 _Static_assert((SPAN_PAGE_ARRAY_OFFSET + ((SPAN_SIZE / MEDIUM_SMALL_PAGE_SIZE) * PAGE_HEADER_SIZE)) <=
                    (SPAN_FIRST_PAGE * MEDIUM_SMALL_PAGE_SIZE),
                "Span metadata overlaps pages");
+_Static_assert(SPAN_SIZE >= ((SPAN_FIRST_PAGE + 1) * LARGE_PAGE_SIZE), "Span does not hold a large page");
 // An aligned huge block starts at the first multiple of the alignment past the header, below the maximum alignment
 _Static_assert((RPMALLOC_MAX_ALIGNMENT <= (SPAN_HEAD_SLOT_COUNT << SPAN_SLOT_SHIFT)),
                "Huge block span head slots do not cover the largest alignment");

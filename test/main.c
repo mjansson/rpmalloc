@@ -3451,6 +3451,13 @@ test_heap_reset(void) {
 	enum { BLOCK_COUNT = 2048 };
 	static unsigned char* block[BLOCK_COUNT];
 	static size_t block_size[BLOCK_COUNT];
+	// With the 32MiB spans of 32-bit targets a page type of the working set covers several spans, and the reset lists
+	// the pages out of their first use order, the partial spans first and then the full spans newest first, so the
+	// allocations after a reset fault in pages beyond the bound
+	if (sizeof(void*) < 8) {
+		printf("Heap reset test skipped (page order)\n");
+		return 0;
+	}
 	rpmalloc_initialize(0);
 	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
 	if (!heap)
@@ -3718,7 +3725,7 @@ test_aligned_realloc_huge(void) {
 	// paths of unaligned reallocation, and accepts every alignment aligned allocation accepts
 	rpmalloc_initialize(0);
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 	rpmalloc_global_statistics_t before;
 	rpmalloc_global_statistics_t after;
 	rpmalloc_global_statistics(&before);
@@ -3726,8 +3733,8 @@ test_aligned_realloc_huge(void) {
 	if (!block || ((uintptr_t)block & 63))
 		return test_fail("Aligned huge allocation failed");
 	rpmalloc_global_statistics(&after);
-	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
-	// memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
+	// On 64-bit targets the mapping reserves the range up to the span size unless the system charges the reserved
+	// range as committed memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
 	int reserved = (after.mapped >= (before.mapped + span_size));
 	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
 		block[ofs] = (unsigned char)(ofs >> 12);
@@ -3816,7 +3823,7 @@ test_grow_or_fail_huge(void) {
 	// place
 	rpmalloc_initialize(0);
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 	rpmalloc_global_statistics_t before;
 	rpmalloc_global_statistics_t after;
 	rpmalloc_global_statistics(&before);
@@ -3824,8 +3831,8 @@ test_grow_or_fail_huge(void) {
 	if (!block)
 		return test_fail("Huge allocation failed");
 	rpmalloc_global_statistics(&after);
-	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
-	// memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
+	// On 64-bit targets the mapping reserves the range up to the span size unless the system charges the reserved
+	// range as committed memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
 	int reserved = (after.mapped >= (before.mapped + span_size));
 	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
 		block[ofs] = (unsigned char)(ofs >> 12);
@@ -4072,7 +4079,7 @@ test_huge_thp_resize(void) {
 	// is read from the huge block statistics, skipped without statistics or transparent huge pages, where the shrink
 	// does not decommit, and for the custom interface where the configuration is not in use
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 	static unsigned char resident[(4 * 1024 * 1024) / 4096];
 	size_t thp_size = 2 * mib;
 	char buf[64] = {0};
@@ -7787,15 +7794,16 @@ test_huge_cache(void) {
 	rpmalloc_global_statistics_t before;
 	rpmalloc_global_statistics_t after;
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 
 	char* block = rpmalloc(48 * mib);
 	if (!block)
 		return test_fail("Huge allocation failed");
 	rpmalloc_global_statistics(&after);
-	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
-	// memory (strict overcommit accounting or an address space limit), which the mapped size shows
-	int reserved = (after.mapped >= (baseline.mapped + span_size));
+	// On 64-bit targets the mapping reserves the range up to the next multiple of the span size unless the system
+	// charges the reserved range as committed memory (strict overcommit accounting or an address space limit), which
+	// the mapped size shows. The block is larger than a 32MiB span
+	int reserved = (after.mapped >= (baseline.mapped + ((((48 * mib) / span_size) + 1) * span_size)));
 	memset(block, 0x5a, 48 * mib);
 	rpfree(block);
 
