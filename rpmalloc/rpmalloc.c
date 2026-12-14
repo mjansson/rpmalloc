@@ -1712,6 +1712,39 @@ os_set_page_name(void* address, size_t size) {
 	os_set_page_name_to(address, size, os_huge_pages ? global_config.huge_page_name : global_config.page_name);
 }
 
+#if ARCH_32BIT && !PLATFORM_WINDOWS
+static void*
+os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail, int reserve);
+
+//! Map exactly a size of whole alignments at an alignment. As spans and huge blocks are unmapped, a 32-bit address
+//  space fragments into free ranges of the span size at span boundaries, which a map of the size plus the alignment
+//  does not fit while a map of the size does. The system places a map in the highest free range it fits, which need not
+//  start at an alignment, so a map off an alignment is held to keep the next map out of its range until a map starts at
+//  an alignment, and the held maps are then unmapped. A held map is address space other threads cannot map meanwhile,
+//  so at most four are held before falling back to the map of the size plus the alignment
+static void*
+os_mmap_aligned_exact(size_t size, size_t alignment, int reserve) {
+	void* held[4];
+	size_t held_count = 0;
+	void* ptr = 0;
+	while (held_count < (sizeof(held) / sizeof(held[0]))) {
+		size_t offset = 0;
+		size_t mapped_size = 0;
+		ptr = os_mmap_report(size, 0, &offset, &mapped_size, 0, reserve);
+		if (!ptr || !((uintptr_t)ptr & (uintptr_t)(alignment - 1)))
+			break;
+		held[held_count++] = ptr;
+		ptr = 0;
+	}
+	for (size_t iheld = 0; iheld < held_count; ++iheld)
+		munmap(held[iheld], size);
+#if ENABLE_STATISTICS
+	statistics_sub_saturating(&global_statistics.page_mapped, (held_count * size) / global_config.page_size);
+#endif
+	return ptr;
+}
+#endif
+
 //! Map memory, aligned to the alignment if not zero. Only a map with report_fail set calls the map fail callback, a
 //  caller recovering from the failure, as for the speculative target of a huge block remap, does not report it. A
 //  reserve map (Linux) has no access until committed, see os_mcommit. A huge page map that fails, as on fragmented
@@ -1719,10 +1752,21 @@ os_set_page_name(void* address, size_t size) {
 //  backed by transparent huge pages. Windows commits at map time only with decommit disabled, as committed pages count
 //  against the commit limit even untouched, and without VirtualAlloc2 (before Windows 10) keeps the alignment padding
 //  mapped, returning the part before the block in offset. Other platforms unmap the padding (whole mapping pages) not
-//  to hold unusable address space or huge page reservations, offset is zero. Offset is not written without an alignment
+//  to hold unusable address space or huge page reservations, offset is zero, and on 32-bit targets first map a size of
+//  whole alignments as is, see os_mmap_aligned_exact. Offset is not written without an alignment
 static void*
 os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail, int reserve) {
 	(void)sizeof(reserve);
+#if ARCH_32BIT && !PLATFORM_WINDOWS
+	if (alignment && !(size & (alignment - 1))) {
+		void* exact = os_mmap_aligned_exact(size, alignment, reserve);
+		if (exact) {
+			*offset = 0;
+			*mapped_size = size;
+			return exact;
+		}
+	}
+#endif
 	size_t map_size = size + alignment;
 #if PLATFORM_WINDOWS
 #if ENABLE_DECOMMIT

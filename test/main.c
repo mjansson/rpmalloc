@@ -7331,6 +7331,83 @@ test_huge_remap_fail(void) {
 	return 0;
 }
 
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE && (UINTPTR_MAX == UINT32_MAX)
+static int
+test_span_map_fail_callback(size_t size) {
+	(void)sizeof(size);
+	return 0;
+}
+#endif
+
+static int
+test_span_map_fragmented(void) {
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE && (UINTPTR_MAX == UINT32_MAX)
+	// A 32-bit address space whose only free ranges a span fits are of the span size at span boundaries, as unmapped
+	// spans and huge blocks leave it, has room for a span. A span was mapped with the size plus the alignment, which
+	// none of these ranges fits, so heaps ran out of address space with much of it free. The ranges are cut from an
+	// aligned mapping, and every other free range a span fits is filled first. A free range of the span size off a span
+	// boundary is left above them, where the system places a map of the span size first
+	const size_t span_size = 32 * 1024 * 1024;
+	enum { REGION_SPANS = 8, FILL_COUNT = 256 };
+	static void* fill[FILL_COUNT];
+	unsigned int fill_count = 0;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	rpmalloc_interface_t iface = {0};
+	iface.map_fail_callback = test_span_map_fail_callback;
+	rpmalloc_initialize_config(&iface, &config);
+	void* small = rpmalloc(64);
+	if (!small)
+		return test_fail("Allocation failed");
+
+	const int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+	size_t region_size = REGION_SPANS * span_size;
+	size_t mapped_size = region_size + (2 * span_size);
+	char* region = mmap(0, mapped_size + span_size, PROT_NONE, map_flags, -1, 0);
+	if (region == MAP_FAILED)
+		return test_fail("Failed to map the test region");
+	size_t padding = (span_size - ((uintptr_t)region & (span_size - 1))) & (span_size - 1);
+	if (padding)
+		munmap(region, padding);
+	munmap(region + padding + mapped_size, span_size - padding);
+	region += padding;
+	while (fill_count < FILL_COUNT) {
+		void* range = mmap(0, span_size, PROT_NONE, map_flags, -1, 0);
+		if (range == MAP_FAILED)
+			break;
+		fill[fill_count++] = range;
+	}
+	for (unsigned int ispan = 1; ispan < (REGION_SPANS - 1); ispan += 2)
+		munmap(region + (ispan * span_size), span_size);
+	munmap(region + region_size + (span_size / 2), span_size);
+
+	void* medium = rpmalloc(8000);
+
+	for (unsigned int ispan = 0; ispan < REGION_SPANS; ispan += 2)
+		munmap(region + (ispan * span_size), span_size);
+	munmap(region + ((REGION_SPANS - 1) * span_size), span_size);
+	munmap(region + region_size, 2 * span_size);
+	for (unsigned int ifill = 0; ifill < fill_count; ++ifill)
+		munmap(fill[ifill], span_size);
+	if (fill_count == FILL_COUNT)
+		return test_fail("Address space not filled");
+	if (!medium)
+		return test_fail("Span not mapped in a free range of the span size");
+	if (((uintptr_t)medium < (uintptr_t)region) || ((uintptr_t)medium >= (uintptr_t)(region + region_size)))
+		return test_fail("Span mapped outside the free ranges of the span size");
+	rpfree(medium);
+	rpfree(small);
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#endif
+	printf("Span map fragmented tests passed\n");
+	return 0;
+}
+
 #if defined(__linux__)
 static long
 test_minor_faults(void) {
@@ -10953,6 +11030,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_overlap_assert())
 		return -1;
 	if (test_huge_remap_fail())
+		return -1;
+	if (test_span_map_fragmented())
 		return -1;
 	if (test_huge_grow())
 		return -1;
