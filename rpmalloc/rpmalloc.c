@@ -303,20 +303,6 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 	} while (0)
 #endif
 
-#if defined(_MSC_VER)
-#define rpmalloc_assume(cond) __assume(cond)
-#elif defined(__clang__) && __has_builtin(__builtin_assume)
-#define rpmalloc_assume(cond) __builtin_assume(cond)
-#elif defined(__GNUC__)
-#define rpmalloc_assume(cond)           \
-	do {                                \
-		if (!__builtin_expect(cond, 0)) \
-			__builtin_unreachable();    \
-	} while (0)
-#else
-#define rpmalloc_assume(cond) 0
-#endif
-
 //! Store num * size in total, returning non-zero on overflow
 static inline int
 size_mul_overflow(size_t num, size_t size, size_t* total) {
@@ -545,7 +531,7 @@ wait_spin(uint32_t* spin_count) {
 		return;
 	}
 #if defined(_MSC_VER)
-#if defined(_M_ARM64)
+#if defined(_M_ARM64) || defined(_M_ARM)
 	__yield();
 #else
 	_mm_pause();
@@ -1461,7 +1447,7 @@ page_orphan_empty_add(page_t* page);
 static void
 page_orphan_sweep(uint64_t now);
 
-static inline int
+static inline void
 heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page);
 
 #ifndef HEAP_ORPHAN_DELAY_MS
@@ -1597,10 +1583,8 @@ heap_use_leave(heap_t* heap, int taken) {
 static void
 set_thread_heap(heap_t* heap) {
 	global_thread.heap = heap;
-	if (heap->id != 0) {
-		rpmalloc_assert(heap->id != 0, "Default heap being used");
+	if (heap->id != 0)
 		heap->owner_thread = get_thread_id();
-	}
 #if PLATFORM_WINDOWS
 	if (fls_key != FLS_OUT_OF_INDEXES)
 		FlsSetValue(fls_key, heap);
@@ -2326,10 +2310,10 @@ page_decommit_memory_pages(page_t* page) {
 //! Make a decommitted page usable again, its memory is committed in parts as its blocks are initialized. Where the
 //  OS zero fills decommitted memory the page is flagged zero for zeroed allocations, unless a custom memory interface
 //  decommitted it, which may keep the content
-static inline int
+static inline void
 page_commit_memory_pages(page_t* page) {
 	if (!page->is_decommitted)
-		return 0;
+		return;
 	page->is_decommitted = 0;
 #if ENABLE_DECOMMIT
 #if OS_DECOMMIT_ZEROES
@@ -2337,7 +2321,6 @@ page_commit_memory_pages(page_t* page) {
 		page->is_zero = 1;
 #endif
 #endif
-	return 0;
 }
 
 //! Unlink a page other than the head from the available list, whose head prev pointer is the tail
@@ -2421,23 +2404,6 @@ page_full_to_available(page_t* page) {
 	page_set_key(page, page_key(heap));
 	unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	atomic_store_explicit(&page->thread_free, token & THREAD_FREE_QUEUED, memory_order_release);
-}
-
-static void
-page_full_to_free_on_new_heap(page_t* page, heap_t* heap) {
-	rpmalloc_assert(heap->id, "Page full to free on default heap");
-	rpmalloc_assert(page->is_full == 1, "Page full flag internal failure");
-	rpmalloc_assert(page->is_decommitted == 0, "Page decommitted flag internal failure");
-	page->is_full = 0;
-	page->is_free = 1;
-	page->heap = heap;
-	atomic_store_explicit(&page->thread_free, 0, memory_order_release);
-	page->next = heap->page_free[page->page_type];
-	heap->page_free[page->page_type] = page;
-	if (!page->next)
-		heap->page_free_tail[page->page_type] = page;
-	if (++heap->page_free_commit_count[page->page_type] > global_page_free_retain[page->page_type])
-		heap_page_free_overflow(heap, page->page_type);
 }
 
 static void
@@ -5136,8 +5102,7 @@ heap_take_orphan_empty_page(heap_t* heap, uint32_t page_type, uint32_t size_clas
 	if (!page->is_decommitted)
 		heap->stats.committed_size += page->commit_size;
 #endif
-	if (heap_make_free_page_available(heap, size_class, page) != 0)
-		return 0;
+	heap_make_free_page_available(heap, size_class, page);
 	return page;
 }
 
@@ -5378,7 +5343,7 @@ heap_release_trim(heap_t* heap) {
 	heap_release(heap, now, empty);
 }
 
-static inline int
+static inline void
 heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	page->size_class = (uint16_t)size_class;
 	page->block_size = global_size_class[size_class].block_size;
@@ -5409,9 +5374,7 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 		os_mpurge_reuse(page->block_start, page->commit_size);
 	}
 #endif
-	if (page->is_decommitted != 0)
-		return page_commit_memory_pages(page);
-	return 0;
+	page_commit_memory_pages(page);
 }
 
 //! Map a new span for the given page type, kept out of line from the page paths as it maps memory. A span committing
@@ -5618,8 +5581,7 @@ heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 			rpmalloc_assert(heap->page_free_commit_count[page_type] > 0, "Free committed page count out of sync");
 			heap_page_free_commit_dec(heap, page_type);
 		}
-		if (heap_make_free_page_available(heap, size_class, page) != 0)
-			return 0;
+		heap_make_free_page_available(heap, size_class, page);
 		if (recommit && heap_page_free_overflow_other_pending(heap, page_type))
 			heap_page_free_overflow_other(heap, page_type);
 		return page;
@@ -5649,8 +5611,9 @@ heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 	span_t* span = heap_get_span(heap, page_type);
 	if (EXPECTED(span != 0)) {
 		page = span_allocate_page(span);
-		if (!page || (heap_make_free_page_available(page->heap, size_class, page) != 0))
+		if (!page)
 			return 0;
+		heap_make_free_page_available(page->heap, size_class, page);
 		heap_page_commit_check(page->heap, page_type);
 	}
 
