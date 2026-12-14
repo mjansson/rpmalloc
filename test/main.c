@@ -807,7 +807,8 @@ test_reallocf(void) {
 static int
 test_good_size(void) {
 #if RPMALLOC_TEST_OVERRIDE
-	// malloc_good_size returns the size an allocation rounds up to, the usable size of a new block of the size, also
+	// malloc_good_size returns the size an allocation rounds up to, the usable size of a new block of the size, for
+	// every size up to 2KiB, across the tiny sizes up to 1KiB that take their size class as the allocation does, also
 	// with transparent huge pages, where it returned a size rounded to the page size below the usable size of a block
 	// its mapping rounded to the huge page size. A size above PTRDIFF_MAX comes back as it is: near SIZE_MAX the
 	// rounding up wrapped around, returning 3840 for SIZE_MAX. Without transparent huge pages the second pass repeats
@@ -825,6 +826,12 @@ test_good_size(void) {
 		config.enable_thp = ithp;
 		rpmalloc_initialize_config(0, &config);
 		for (int ifunc = 0; ifunc < 2; ++ifunc) {
+			for (size_t size = 0; size <= 2048; ++size) {
+				void* block = rpmalloc(size);
+				if (!block || (rpmalloc_usable_size(block) != functions[ifunc](size)))
+					return test_fail("malloc_good_size of a size up to 2KiB not the usable size of its block");
+				rpfree(block);
+			}
 			for (size_t isize = 0; isize < sizeof(sizes) / sizeof(sizes[0]); ++isize) {
 				size_t good_size = functions[ifunc](sizes[isize]);
 				void* block = rpmalloc(sizes[isize]);

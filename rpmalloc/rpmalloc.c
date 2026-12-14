@@ -1616,24 +1616,20 @@ get_size_class_tiny(size_t size) {
 	return (((uint32_t)size + (SMALL_GRANULARITY - 1)) / SMALL_GRANULARITY);
 }
 
-//! Sizes up to 64 granules have one class per granule. Above that each power of two range of granules has four
-//  classes, picked by the two bits below the most significant bit of the granule count minus one. (N-1) ^ clz
-//  equals (N-1) - clz for clz below N, and compilers fold the xor into a bit scan (bsr) instead of a clz conversion
-//  and a subtract. A class of SIZE_CLASS_COUNT or above is a huge block
+//! Size class of a size above 64 granules (1024 bytes), smaller sizes take get_size_class_tiny. Each power of two
+//  range of granules has four classes, picked by the two bits below the most significant bit of the last granule
+//  index, the granule count minus one. (N-1) ^ clz equals (N-1) - clz for clz below N, and compilers fold the xor
+//  into a bit scan (bsr) instead of a clz conversion and a subtract. A class of SIZE_CLASS_COUNT or above is huge
 static inline uint32_t
 get_size_class(size_t size) {
-	uintptr_t minblock_count = (size + (SMALL_GRANULARITY - 1)) / SMALL_GRANULARITY;
-	if (size <= (SMALL_GRANULARITY * 64)) {
-		rpmalloc_assert(global_size_class[minblock_count].block_size >= size, "Size class misconfiguration");
-		return (uint32_t)(minblock_count ? minblock_count : 1);
-	}
-	--minblock_count;
+	rpmalloc_assert(size > (SMALL_GRANULARITY * 64), "Tiny size given to the size class of larger sizes");
+	uintptr_t last_granule = (size - 1) / SMALL_GRANULARITY;
 #if ARCH_64BIT
-	const uint32_t most_significant_bit = (uint32_t)(63 ^ rpmalloc_clz(minblock_count));
+	const uint32_t most_significant_bit = (uint32_t)(63 ^ rpmalloc_clz(last_granule));
 #else
-	const uint32_t most_significant_bit = (uint32_t)(31 ^ rpmalloc_clz(minblock_count));
+	const uint32_t most_significant_bit = (uint32_t)(31 ^ rpmalloc_clz(last_granule));
 #endif
-	const uint32_t subclass_bits = (minblock_count >> (most_significant_bit - 2)) & 0x03;
+	const uint32_t subclass_bits = (last_granule >> (most_significant_bit - 2)) & 0x03;
 	const uint32_t class_idx = (uint32_t)((most_significant_bit << 2) + subclass_bits) + 41;
 	rpmalloc_assert((class_idx >= SIZE_CLASS_COUNT) || (global_size_class[class_idx].block_size >= size),
 	                "Size class misconfiguration");

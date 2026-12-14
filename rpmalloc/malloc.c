@@ -160,9 +160,11 @@ rpreallocf(void* ptr, size_t size) {
 // size. A huge size is rounded up as its mapping is, to the page size or, for the transparent huge pages of the heap,
 // to the huge page size where that adds at most an eighth, so the allocator is initialized first, as this can be the
 // first call into it. A size above HUGE_BLOCK_SIZE_LIMIT, which every allocation fails, is returned as it is, the
-// rounding up would wrap around
+// rounding up would wrap around. A size up to 1KiB takes its size class as the allocation does
 extern inline size_t RPMALLOC_CDECL
 rpmalloc_good_size(size_t size) {
+	if (size <= (SMALL_GRANULARITY * 64))
+		return global_size_class[get_size_class_tiny(size)].block_size;
 	if (size > HUGE_BLOCK_SIZE_LIMIT)
 		return size;
 	uint32_t size_class = get_size_class(size);
