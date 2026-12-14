@@ -23,8 +23,7 @@
 #define RPMALLOC_VERSION_MAJOR 2
 #define RPMALLOC_VERSION_MINOR 1
 #define RPMALLOC_VERSION_PATCH 0
-#define RPMALLOC_VERSION_NUMBER \
-	(RPMALLOC_VERSION_MAJOR * 10000 + RPMALLOC_VERSION_MINOR * 100 + RPMALLOC_VERSION_PATCH)
+#define RPMALLOC_VERSION_NUMBER (RPMALLOC_VERSION_MAJOR * 10000 + RPMALLOC_VERSION_MINOR * 100 + RPMALLOC_VERSION_PATCH)
 
 #include <stddef.h>
 
@@ -592,15 +591,14 @@ rpmalloc_heap_aligned_calloc(rpmalloc_heap_t* heap, size_t alignment, size_t num
 //! Reallocate the given block to at least the given size, with optional control flags (see RPMALLOC_NO_PRESERVE and
 //  RPMALLOC_GROW_OR_FAIL). The memory block MUST be allocated by the same heap given to this function.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned int flags)
-    RPMALLOC_ATTRIB_ALLOC_SIZE(3);
+rpmalloc_heap_realloc(rpmalloc_heap_t* heap, void* ptr, size_t size, unsigned int flags) RPMALLOC_ATTRIB_ALLOC_SIZE(3);
 
 //! Reallocate the given block to at least the given size, with optional control flags (see RPMALLOC_NO_PRESERVE and
 //  RPMALLOC_GROW_OR_FAIL). The memory block MUST be allocated by the same heap given to this function. The returned
 //  block will have the requested alignment. Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
 RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
-rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment, size_t size,
-                              unsigned int flags) RPMALLOC_ATTRIB_ALLOC_SIZE(4);
+rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment, size_t size, unsigned int flags)
+    RPMALLOC_ATTRIB_ALLOC_SIZE(4);
 
 //! Free the given memory block from the given heap. The memory block MUST be allocated
 //  by the same heap given to this function.
