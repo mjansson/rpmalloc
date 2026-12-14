@@ -424,6 +424,42 @@ test_alloc(void) {
 #if RPMALLOC_TEST_OVERRIDE
 extern void*
 rpreallocarray(void* ptr, size_t count, size_t size);
+
+extern void*
+rpreallocf(void* ptr, size_t size);
+
+extern void*
+reallocf(void* ptr, size_t size);
+
+extern size_t
+rpmalloc_good_size(size_t size);
+
+extern size_t
+malloc_good_size(size_t size);
+
+extern int
+rpreallocarr(void* ptrp, size_t count, size_t size);
+
+extern void*
+rpvalloc(size_t size);
+
+extern void*
+rppvalloc(size_t size);
+
+extern size_t
+test_system_page_size(void);
+
+//! System page size, the alignment of valloc and pvalloc, also used by the override tests in main-override.cc
+size_t
+test_system_page_size(void) {
+#if defined(_WIN32)
+	SYSTEM_INFO system_info;
+	GetSystemInfo(&system_info);
+	return (size_t)system_info.dwPageSize;
+#else
+	return (size_t)sysconf(_SC_PAGESIZE);
+#endif
+}
 #endif
 
 //! Allocate and free blocks of the given size with the requested bytes set, so the next allocation of the
@@ -545,6 +581,441 @@ test_mul_overflow(void) {
 	return 0;
 }
 
+//! Check that an allocation of a size above the size limit returned null with errno ENOMEM, clearing errno for the
+//  next check
+static int
+test_size_limit_failed(void* result) {
+	int failed = !result && (errno == ENOMEM);
+	errno = 0;
+	return failed;
+}
+
+static void
+test_size_limit_fill(unsigned char* block, size_t size) {
+	for (size_t ofs = 0; ofs < size; ofs += 61)
+		block[ofs] = (unsigned char)(ofs >> 6);
+}
+
+static int
+test_size_limit_kept(unsigned char* block, size_t size, size_t usable) {
+	if (rpmalloc_usable_size(block) != usable)
+		return 0;
+	for (size_t ofs = 0; ofs < size; ofs += 61) {
+		if (block[ofs] != (unsigned char)(ofs >> 6))
+			return 0;
+	}
+	return 1;
+}
+
+static int
+test_size_limit(void) {
+	// A size above PTRDIFF_MAX fails with ENOMEM in every build and a reallocation leaves the block as it was, with
+	// RPMALLOC_GROW_OR_FAIL too. Sizes in the top 256MiB of size_t wrapped around in the huge block size computation,
+	// returning a small block or crashing, and with ENABLE_VALIDATE_ARGS a reallocation returned the old block.
+	// Volatile so the compiler cannot reject the sizes at compile time
+	volatile size_t sizes[3];
+	sizes[0] = SIZE_MAX;
+	sizes[1] = SIZE_MAX - (256 * 1024 * 1024);
+	sizes[2] = (size_t)PTRDIFF_MAX + 1;
+	static const size_t alignments[] = {0, 16, 64, 4096};
+	static const unsigned int realloc_flags[] = {0, RPMALLOC_GROW_OR_FAIL};
+	const size_t small_size = 100;
+	const size_t huge_size = 8 * 1024 * 1024;
+
+#if RPMALLOC_TEST_OVERRIDE
+	// The standard library functions are called through pointers the compiler cannot see through. It takes their
+	// errno as unchanged with -fno-math-errno, part of -ffast-math, removes an allocation only compared to null as
+	// successful, and warns of a use after free of a block whose reallocation failed
+	void* (*volatile std_malloc)(size_t) = malloc;
+	void* (*volatile std_calloc)(size_t, size_t) = calloc;
+	void* (*volatile std_realloc)(void*, size_t) = realloc;
+#if defined(__linux__)
+	void* (*volatile std_aligned_alloc)(size_t, size_t) = aligned_alloc;
+#endif
+#endif
+
+	rpmalloc_initialize(0);
+	unsigned char* small = rpmalloc(small_size);
+	unsigned char* huge = rpmalloc(huge_size);
+	if (!small || !huge)
+		return test_fail("Allocation failed");
+	test_size_limit_fill(small, small_size);
+	test_size_limit_fill(huge, huge_size);
+	size_t small_usable = rpmalloc_usable_size(small);
+	size_t huge_usable = rpmalloc_usable_size(huge);
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	unsigned char* heap_small = rpmalloc_heap_alloc(heap, small_size);
+	unsigned char* heap_huge = rpmalloc_heap_alloc(heap, huge_size);
+	if (!heap_small || !heap_huge)
+		return test_fail("Heap allocation failed");
+	test_size_limit_fill(heap_small, small_size);
+	test_size_limit_fill(heap_huge, huge_size);
+	size_t heap_small_usable = rpmalloc_usable_size(heap_small);
+	size_t heap_huge_usable = rpmalloc_usable_size(heap_huge);
+#endif
+
+	errno = 0;
+	for (size_t isize = 0; isize < sizeof(sizes) / sizeof(sizes[0]); ++isize) {
+		size_t size = sizes[isize];
+		if (!test_size_limit_failed(rpmalloc(size)) || !test_size_limit_failed(rpzalloc(size)) ||
+		    !test_size_limit_failed(rpcalloc(1, size)))
+			return test_fail("Allocation above the size limit did not fail with ENOMEM");
+		if (!test_size_limit_failed(rprealloc(0, size)))
+			return test_fail("Reallocation of null above the size limit did not fail with ENOMEM");
+		if (!test_size_limit_failed(rprealloc(small, size)) || !test_size_limit_kept(small, small_size, small_usable))
+			return test_fail("Reallocation above the size limit did not fail with ENOMEM keeping the block");
+		if (!test_size_limit_failed(rprealloc(huge, size)) || !test_size_limit_kept(huge, huge_size, huge_usable))
+			return test_fail("Huge block reallocation above the size limit did not fail with ENOMEM keeping the block");
+		for (size_t ialign = 0; ialign < sizeof(alignments) / sizeof(alignments[0]); ++ialign) {
+			size_t alignment = alignments[ialign];
+			if (!test_size_limit_failed(rpaligned_alloc(alignment, size)) ||
+			    !test_size_limit_failed(rpaligned_zalloc(alignment, size)) ||
+			    !test_size_limit_failed(rpaligned_calloc(alignment, 1, size)) ||
+			    !test_size_limit_failed(rpmemalign(alignment, size)))
+				return test_fail("Aligned allocation above the size limit did not fail with ENOMEM");
+			for (size_t iflags = 0; iflags < sizeof(realloc_flags) / sizeof(realloc_flags[0]); ++iflags) {
+				unsigned int flags = realloc_flags[iflags];
+				if (!test_size_limit_failed(rpaligned_realloc(0, alignment, size, 0, flags)))
+					return test_fail("Aligned reallocation of null above the size limit did not fail with ENOMEM");
+				if (!test_size_limit_failed(rpaligned_realloc(small, alignment, size, 0, flags)) ||
+				    !test_size_limit_kept(small, small_size, small_usable))
+					return test_fail("Aligned reallocation above the size limit did not fail keeping the block");
+				if (!test_size_limit_failed(rpaligned_realloc(huge, alignment, size, 0, flags)) ||
+				    !test_size_limit_kept(huge, huge_size, huge_usable))
+					return test_fail("Aligned huge reallocation above the size limit did not fail keeping the block");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+				if (!test_size_limit_failed(rpmalloc_heap_aligned_realloc(heap, heap_small, alignment, size, flags)) ||
+				    !test_size_limit_kept(heap_small, small_size, heap_small_usable) ||
+				    !test_size_limit_failed(rpmalloc_heap_aligned_realloc(heap, heap_huge, alignment, size, flags)) ||
+				    !test_size_limit_kept(heap_huge, huge_size, heap_huge_usable))
+					return test_fail("Heap aligned reallocation above the size limit did not fail keeping the block");
+#endif
+			}
+			if (alignment >= sizeof(void*)) {
+				void* result = 0;
+				if ((rpposix_memalign(&result, alignment, size) != ENOMEM) || result || (errno != ENOMEM))
+					return test_fail("Aligned allocation above the size limit did not fail with ENOMEM");
+				errno = 0;
+			}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+			if (!test_size_limit_failed(rpmalloc_heap_aligned_alloc(heap, alignment, size)) ||
+			    !test_size_limit_failed(rpmalloc_heap_aligned_zalloc(heap, alignment, size)) ||
+			    !test_size_limit_failed(rpmalloc_heap_aligned_calloc(heap, alignment, 1, size)))
+				return test_fail("Heap aligned allocation above the size limit did not fail with ENOMEM");
+#endif
+		}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		if (!test_size_limit_failed(rpmalloc_heap_alloc(heap, size)) ||
+		    !test_size_limit_failed(rpmalloc_heap_calloc(heap, 1, size)) ||
+		    !test_size_limit_failed(rpmalloc_heap_realloc(heap, 0, size, 0)))
+			return test_fail("Heap allocation above the size limit did not fail with ENOMEM");
+		for (size_t iflags = 0; iflags < sizeof(realloc_flags) / sizeof(realloc_flags[0]); ++iflags) {
+			unsigned int flags = realloc_flags[iflags];
+			if (!test_size_limit_failed(rpmalloc_heap_realloc(heap, heap_small, size, flags)) ||
+			    !test_size_limit_kept(heap_small, small_size, heap_small_usable) ||
+			    !test_size_limit_failed(rpmalloc_heap_realloc(heap, heap_huge, size, flags)) ||
+			    !test_size_limit_kept(heap_huge, huge_size, heap_huge_usable))
+				return test_fail("Heap reallocation above the size limit did not fail with ENOMEM keeping the block");
+		}
+#endif
+#if RPMALLOC_TEST_OVERRIDE
+		if (!test_size_limit_failed(std_malloc(size)) || !test_size_limit_failed(std_calloc(1, size)) ||
+		    !test_size_limit_failed(rpvalloc(size)) || !test_size_limit_failed(rppvalloc(size)))
+			return test_fail("Standard library allocation above the size limit did not fail with ENOMEM");
+#if defined(__linux__)
+		if (!test_size_limit_failed(std_aligned_alloc(64, size)) ||
+		    !test_size_limit_failed(std_aligned_alloc(4096, size)))
+			return test_fail("Standard library aligned allocation above the size limit did not fail with ENOMEM");
+#endif
+		if (!test_size_limit_failed(std_realloc(small, size)) ||
+		    !test_size_limit_kept(small, small_size, small_usable) ||
+		    !test_size_limit_failed(rpreallocarray(small, 1, size)) ||
+		    !test_size_limit_kept(small, small_size, small_usable))
+			return test_fail("Standard library reallocation above the size limit did not fail keeping the block");
+		void* array = small;
+		if ((rpreallocarr(&array, 1, size) != ENOMEM) || (array != small) ||
+		    !test_size_limit_kept(small, small_size, small_usable))
+			return test_fail("Standard library reallocation above the size limit did not fail keeping the block");
+		errno = 0;
+#endif
+	}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_free(heap, heap_small);
+	rpmalloc_heap_free(heap, heap_huge);
+	rpmalloc_heap_release(heap);
+#endif
+	rpfree(small);
+	rpfree(huge);
+	rpmalloc_finalize();
+
+	printf("Size limit tests passed\n");
+
+	return 0;
+}
+
+static int
+test_reallocf(void) {
+#if RPMALLOC_TEST_OVERRIDE
+	// reallocf frees the block and returns null when the reallocation fails, where it kept the block as realloc does.
+	// A null block is an allocation and a size of zero keeps a block that fits. The free shows in the huge block
+	// statistics, which read zero without ENABLE_STATISTICS
+	void* (*volatile functions[2])(void*, size_t) = {rpreallocf, reallocf};
+	volatile size_t limit_size = SIZE_MAX;
+	const size_t huge_size = 8 * 1024 * 1024;
+	rpmalloc_initialize(0);
+	for (int ifunc = 0; ifunc < 2; ++ifunc) {
+		unsigned char* block = functions[ifunc](0, 100);
+		if (!block || (rpmalloc_usable_size(block) < 100))
+			return test_fail("reallocf of a null block did not allocate");
+		for (unsigned int ibyte = 0; ibyte < 100; ++ibyte)
+			block[ibyte] = (unsigned char)ibyte;
+		block = functions[ifunc](block, 5000);
+		if (!block || (rpmalloc_usable_size(block) < 5000))
+			return test_fail("reallocf did not reallocate");
+		for (unsigned int ibyte = 0; ibyte < 100; ++ibyte) {
+			if (block[ibyte] != (unsigned char)ibyte)
+				return test_fail("Data not preserved by reallocf");
+		}
+		if (functions[ifunc](block, 0) != block)
+			return test_fail("reallocf to a size of zero did not keep the block");
+		rpfree(block);
+
+		void* huge = rpmalloc(huge_size);
+		if (!huge)
+			return test_fail("Huge allocation failed");
+		rpmalloc_global_statistics_t before;
+		rpmalloc_global_statistics_t after;
+		rpmalloc_global_statistics(&before);
+		errno = 0;
+		if (functions[ifunc](huge, limit_size) || (errno != ENOMEM))
+			return test_fail("Failed reallocf did not return null with ENOMEM");
+		rpmalloc_global_statistics(&after);
+		if (before.huge_alloc && ((after.huge_alloc + huge_size) > before.huge_alloc))
+			return test_fail("Failed reallocf did not free the block");
+		errno = 0;
+		if (functions[ifunc](0, limit_size) || (errno != ENOMEM))
+			return test_fail("Failed reallocf of a null block did not return null with ENOMEM");
+	}
+	rpmalloc_finalize();
+	printf("reallocf tests passed\n");
+#endif
+	return 0;
+}
+
+static int
+test_good_size(void) {
+#if RPMALLOC_TEST_OVERRIDE
+	// malloc_good_size returns the size an allocation rounds up to, the usable size of a new block of the size, also
+	// with transparent huge pages, where it returned a size rounded to the page size below the usable size of a block
+	// its mapping rounded to the huge page size. A size above PTRDIFF_MAX comes back as it is: near SIZE_MAX the
+	// rounding up wrapped around, returning 3840 for SIZE_MAX. Without transparent huge pages the second pass repeats
+	// the first
+	size_t (*volatile functions[2])(size_t) = {rpmalloc_good_size, malloc_good_size};
+	static const size_t sizes[] = {0, 1, 16, 1000, 1025, 40000, 262144, 2097152, 2097153, 3964928, 7864320,
+	                               20971523};
+	volatile size_t limit_sizes[4];
+	limit_sizes[0] = (size_t)PTRDIFF_MAX + 1;
+	limit_sizes[1] = SIZE_MAX - (256 * 1024 * 1024);
+	limit_sizes[2] = SIZE_MAX - 1;
+	limit_sizes[3] = SIZE_MAX;
+	for (int ithp = 0; ithp < 2; ++ithp) {
+		rpmalloc_config_t config = {0};
+		config.enable_thp = ithp;
+		rpmalloc_initialize_config(0, &config);
+		for (int ifunc = 0; ifunc < 2; ++ifunc) {
+			for (size_t isize = 0; isize < sizeof(sizes) / sizeof(sizes[0]); ++isize) {
+				size_t good_size = functions[ifunc](sizes[isize]);
+				void* block = rpmalloc(sizes[isize]);
+				if (!block || (good_size < sizes[isize]) || (rpmalloc_usable_size(block) != good_size))
+					return test_fail("malloc_good_size did not return the size an allocation rounds up to");
+				rpfree(block);
+			}
+			if (functions[ifunc]((size_t)PTRDIFF_MAX) < (size_t)PTRDIFF_MAX)
+				return test_fail("malloc_good_size of the size limit returned a smaller size");
+			for (size_t isize = 0; isize < sizeof(limit_sizes) / sizeof(limit_sizes[0]); ++isize) {
+				if (functions[ifunc](limit_sizes[isize]) != limit_sizes[isize])
+					return test_fail("malloc_good_size above the size limit did not return the size");
+			}
+		}
+		rpmalloc_finalize();
+	}
+	printf("malloc_good_size tests passed\n");
+#endif
+	return 0;
+}
+
+#if RPMALLOC_TEST_OVERRIDE && defined(__linux__)
+extern void*
+memalign(size_t alignment, size_t size);
+#endif
+
+//! Whether an aligned allocation failed for an invalid alignment, with null and EINVAL, freeing a block it returned
+static int
+test_alignment_rejected(void* block) {
+	int rejected = !block && (errno == EINVAL);
+	errno = 0;
+	if (block)
+		rpfree(block);
+	return rejected;
+}
+
+static int
+test_alignment_invalid(void) {
+	// An alignment that is not a power of two fails with null and EINVAL in every build, in every aligned allocation
+	// and reallocation function and the aligned_alloc and memalign of the override, before the size is checked, and a
+	// reallocation leaves the block as it was. They returned a block not aligned to it, aligned_alloc(48, 64) one 16 or
+	// 32 bytes past a multiple of 48, or asserted. An alignment of zero is no alignment, the natural 16 byte alignment,
+	// except for posix_memalign. Called through pointers the compiler cannot see through, as with -fno-math-errno it
+	// takes errno as unchanged
+	typedef void* (*aligned_alloc_fn)(size_t, size_t);
+#if RPMALLOC_TEST_OVERRIDE && defined(__linux__)
+	volatile aligned_alloc_fn functions[] = {rpaligned_alloc, rpaligned_zalloc, rpmemalign, aligned_alloc, memalign};
+#else
+	volatile aligned_alloc_fn functions[] = {rpaligned_alloc, rpaligned_zalloc, rpmemalign};
+#endif
+	void* (*volatile aligned_calloc)(size_t, size_t, size_t) = rpaligned_calloc;
+	void* (*volatile aligned_realloc)(void*, size_t, size_t, size_t, unsigned int) = rpaligned_realloc;
+	static const size_t invalid[] = {
+	    3, 12, 24, 48, 96, 3 * 4096, 3 * 65536, RPMALLOC_MAX_ALIGNMENT - 16, RPMALLOC_MAX_ALIGNMENT + 16};
+	volatile size_t sizes[5];
+	sizes[0] = 64;
+	sizes[1] = 640;
+	sizes[2] = 100000;
+	sizes[3] = 3 * 1024 * 1024;
+	sizes[4] = SIZE_MAX;
+	const size_t block_size = 1000;
+	rpmalloc_initialize(0);
+	unsigned char* block = rpmalloc(block_size);
+	if (!block)
+		return test_fail("Allocation failed");
+	for (size_t ofs = 0; ofs < block_size; ++ofs)
+		block[ofs] = (unsigned char)ofs;
+	errno = 0;
+	for (size_t ialign = 0; ialign < sizeof(invalid) / sizeof(invalid[0]); ++ialign) {
+		size_t alignment = invalid[ialign];
+		for (size_t isize = 0; isize < 5; ++isize) {
+			for (size_t ifunc = 0; ifunc < sizeof(functions) / sizeof(functions[0]); ++ifunc) {
+				if (!test_alignment_rejected(functions[ifunc](alignment, sizes[isize])))
+					return test_fail("Aligned allocation with an alignment not a power of two did not fail with EINVAL");
+			}
+			if (!test_alignment_rejected(aligned_calloc(alignment, 1, sizes[isize])) ||
+			    !test_alignment_rejected(aligned_realloc(0, alignment, sizes[isize], 0, 0)))
+				return test_fail("Aligned allocation with an alignment not a power of two did not fail with EINVAL");
+			for (unsigned int flags = 0; flags <= RPMALLOC_GROW_OR_FAIL; flags += RPMALLOC_GROW_OR_FAIL) {
+				if (aligned_realloc(block, alignment, sizes[isize], 0, flags) || (errno != EINVAL))
+					return test_fail("Aligned reallocation with an alignment not a power of two did not fail");
+				errno = 0;
+			}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+			rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+			if (!test_alignment_rejected(rpmalloc_heap_aligned_alloc(heap, alignment, sizes[isize])) ||
+			    !test_alignment_rejected(rpmalloc_heap_aligned_zalloc(heap, alignment, sizes[isize])) ||
+			    !test_alignment_rejected(rpmalloc_heap_aligned_calloc(heap, alignment, 1, sizes[isize])) ||
+			    !test_alignment_rejected(rpmalloc_heap_aligned_realloc(heap, 0, alignment, sizes[isize], 0)))
+				return test_fail("First class heap allocation with an alignment not a power of two did not fail");
+			rpmalloc_heap_release(heap);
+#endif
+		}
+	}
+	for (size_t ofs = 0; ofs < block_size; ++ofs) {
+		if (block[ofs] != (unsigned char)ofs)
+			return test_fail("Aligned reallocation with an alignment not a power of two changed the block");
+	}
+	// A calloc whose count times size overflows fails with the alignment error for an invalid alignment, and with
+	// ENOMEM for a valid one
+	static const size_t calloc_alignment[5] = {64, 3, 48, RPMALLOC_MAX_ALIGNMENT, SIZE_MAX};
+	volatile size_t calloc_count = 2;
+	volatile size_t calloc_size = (SIZE_MAX / 2) + 1;
+	for (size_t ialign = 0; ialign < 5; ++ialign) {
+		int expected = ialign ? EINVAL : ENOMEM;
+		if (aligned_calloc(calloc_alignment[ialign], calloc_count, calloc_size) || (errno != expected))
+			return test_fail("Aligned calloc overflowing its size did not fail with the alignment error first");
+		errno = 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		void* heap_block = rpmalloc_heap_aligned_calloc(heap, calloc_alignment[ialign], calloc_count, calloc_size);
+		int heap_error = errno;
+		rpmalloc_heap_release(heap);
+		if (heap_block || (heap_error != expected))
+			return test_fail("First class heap aligned calloc overflow did not fail with the alignment error first");
+		errno = 0;
+#endif
+	}
+	for (size_t ifunc = 0; ifunc < sizeof(functions) / sizeof(functions[0]); ++ifunc) {
+		void* natural = functions[ifunc](0, 100);
+		if (!natural || ((uintptr_t)natural & 15) || (rpmalloc_usable_size(natural) < 100))
+			return test_fail("Aligned allocation with an alignment of zero did not allocate a block");
+		rpfree(natural);
+	}
+	unsigned char* moved = aligned_realloc(block, 0, 4 * block_size, 0, 0);
+	if (!moved || ((uintptr_t)moved & 15) || (rpmalloc_usable_size(moved) < 4 * block_size))
+		return test_fail("Aligned reallocation with an alignment of zero did not reallocate the block");
+	for (size_t ofs = 0; ofs < block_size; ++ofs) {
+		if (moved[ofs] != (unsigned char)ofs)
+			return test_fail("Data not preserved by aligned reallocation with an alignment of zero");
+	}
+	rpfree(moved);
+	rpmalloc_finalize();
+	printf("Invalid alignment tests passed\n");
+	return 0;
+}
+
+static int
+test_posix_memalign(void) {
+	// posix_memalign takes the alignments POSIX accepts, powers of two multiple of sizeof(void*), in every build. It
+	// returned blocks not aligned to an alignment of 12, 48 or 48KiB, and with ENABLE_ASSERTS asserted. Others return
+	// EINVAL with the result unchanged, also above RPMALLOC_MAX_ALIGNMENT, where powers of two return ENOMEM. errno is
+	// set to the error returned, where it was left EINVAL for ENOMEM at RPMALLOC_MAX_ALIGNMENT and above. Called
+	// through pointers the compiler cannot see through, as with -fno-math-errno it takes errno as unchanged
+	const size_t invalid[] = {0, sizeof(void*) / 2, 12, 3 * sizeof(void*), 48, 48 * 1024,
+	                          RPMALLOC_MAX_ALIGNMENT + sizeof(void*)};
+	const size_t valid[] = {sizeof(void*), 16, 64, 4096, RPMALLOC_MAX_ALIGNMENT / 2};
+	const size_t unsupported[] = {RPMALLOC_MAX_ALIGNMENT, 2 * RPMALLOC_MAX_ALIGNMENT};
+	typedef int (*posix_memalign_fn)(void**, size_t, size_t);
+#if RPMALLOC_TEST_OVERRIDE && !defined(_WIN32)
+	volatile posix_memalign_fn functions[] = {rpposix_memalign, posix_memalign};
+#else
+	volatile posix_memalign_fn functions[] = {rpposix_memalign};
+#endif
+	const size_t size = 100;
+	char unchanged;
+
+	rpmalloc_initialize(0);
+	errno = 0;
+	if ((functions[0](0, 64, size) != EINVAL) || (errno != EINVAL))
+		return test_fail("posix_memalign with a null result pointer did not return EINVAL");
+	for (size_t ifunc = 0; ifunc < sizeof(functions) / sizeof(functions[0]); ++ifunc) {
+		for (size_t ialign = 0; ialign < sizeof(invalid) / sizeof(invalid[0]); ++ialign) {
+			void* result = &unchanged;
+			errno = 0;
+			if ((functions[ifunc](&result, invalid[ialign], size) != EINVAL) || (result != &unchanged) ||
+			    (errno != EINVAL))
+				return test_fail("posix_memalign with an invalid alignment did not return EINVAL");
+		}
+		for (size_t ialign = 0; ialign < sizeof(valid) / sizeof(valid[0]); ++ialign) {
+			void* result = &unchanged;
+			if ((functions[ifunc](&result, valid[ialign], size) != 0) || !result ||
+			    ((uintptr_t)result & (valid[ialign] - 1)) || (rpmalloc_usable_size(result) < size))
+				return test_fail("posix_memalign with a valid alignment did not return an aligned block");
+			memset(result, 0x5a, size);
+			rpfree(result);
+		}
+		for (size_t ialign = 0; ialign < sizeof(unsupported) / sizeof(unsupported[0]); ++ialign) {
+			void* result = &unchanged;
+			errno = 0;
+			if ((functions[ifunc](&result, unsupported[ialign], size) != ENOMEM) || result || (errno != ENOMEM))
+				return test_fail("posix_memalign with an alignment of RPMALLOC_MAX_ALIGNMENT or more did not fail");
+		}
+	}
+	rpmalloc_finalize();
+
+	printf("posix_memalign tests passed\n");
+
+	return 0;
+}
+
 static int
 test_realloc(void) {
 	srand((unsigned int)time(0));
@@ -579,15 +1050,25 @@ test_realloc(void) {
 		rpfree(pointers[iptr]);
 	rpfree(pointers);
 
+	// Grow-or-fail either grows a huge block in place within its mapping or fails, and fails past the mapping. Each
+	// growth commits and its shrink back decommits tens of MiB, so past 2MiB only every 4096th size grows
+	const size_t large_limit = 2 * 1024 * 1024;
 	size_t bigsize = 1024 * 1024;
 	void* bigptr = rpmalloc(bigsize);
 	while (bigsize < 3000000) {
 		++bigsize;
 		bigptr = rprealloc(bigptr, bigsize);
-		if (rpaligned_realloc(bigptr, 0, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL))
-			return test_fail("Reallocation with grow-or-fail did not fail as expected");
-		if (rpaligned_realloc(bigptr, 128, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL))
-			return test_fail("Reallocation with aligned grow-or-fail did not fail as expected");
+		if ((bigsize > large_limit) && ((bigsize - large_limit - 1) % 4096))
+			continue;
+		void* grown = rpaligned_realloc(bigptr, 0, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL);
+		if (grown && ((grown != bigptr) || (rpmalloc_usable_size(grown) < bigsize * 32)))
+			return test_fail("Reallocation with grow-or-fail moved the block");
+		grown = rpaligned_realloc(bigptr, 128, bigsize * 32, 0, RPMALLOC_GROW_OR_FAIL);
+		if (grown && ((grown != bigptr) || (rpmalloc_usable_size(grown) < bigsize * 32)))
+			return test_fail("Reallocation with aligned grow-or-fail moved the block");
+		if (rpaligned_realloc(bigptr, 0, 512 * 1024 * 1024, 0, RPMALLOC_GROW_OR_FAIL))
+			return test_fail("Reallocation with grow-or-fail past the mapping did not fail as expected");
+		bigptr = rprealloc(bigptr, bigsize);
 	}
 	rpfree(bigptr);
 
@@ -3307,6 +3788,372 @@ test_aligned_realloc_huge(void) {
 	return 0;
 }
 
+static int
+test_grow_or_fail_huge(void) {
+	// Grow-or-fail grows a huge block in place within its mapping, which it refused before, also through the aligned
+	// reallocation, fails where the block would move, and keeps a huge block for a smaller size, also one that is no
+	// longer huge or a realigned block, where it failed and left the caller with the larger block, shrinking it in
+	// place
+	rpmalloc_initialize(0);
+	const size_t mib = 1024 * 1024;
+	const size_t span_size = 256 * mib;
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	unsigned char* block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Huge allocation failed");
+	rpmalloc_global_statistics(&after);
+	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
+	// memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
+	int reserved = (after.mapped >= (before.mapped + span_size));
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
+		block[ofs] = (unsigned char)(ofs >> 12);
+
+	unsigned char* grown = rpaligned_realloc(block, 0, 40 * mib, 0, RPMALLOC_GROW_OR_FAIL);
+	if (reserved && !grown)
+		return test_fail("Grow-or-fail did not grow a huge block within its mapping");
+	if (grown && ((grown != block) || (rpmalloc_usable_size(grown) < 40 * mib)))
+		return test_fail("Grow-or-fail moved a huge block");
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096) {
+		if (block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail of a huge block");
+	}
+	if (rpaligned_realloc(block, 0, span_size, 0, RPMALLOC_GROW_OR_FAIL))
+		return test_fail("Grow-or-fail past the mapping of a huge block did not fail");
+
+	// The aligned reallocation takes the same in place growth for an alignment the huge block start has, on a block
+	// mapped while the first is live so it comes from no cached mapping
+	unsigned char* aligned_block = rpmalloc(20 * mib);
+	if (!aligned_block)
+		return test_fail("Huge allocation failed");
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
+		aligned_block[ofs] = (unsigned char)(ofs >> 12);
+	grown = rpaligned_realloc(aligned_block, 128, 40 * mib, 0, RPMALLOC_GROW_OR_FAIL);
+	if (reserved && !grown)
+		return test_fail("Aligned grow-or-fail did not grow a huge block within its mapping");
+	if (grown && ((grown != aligned_block) || (rpmalloc_usable_size(grown) < 40 * mib)))
+		return test_fail("Aligned grow-or-fail moved a huge block");
+	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096) {
+		if (aligned_block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned grow-or-fail of a huge block");
+	}
+	rpfree(aligned_block);
+
+	// An alignment above the 256 bytes of the block start keeps no block at its block start, also for a smaller size
+	if (rpaligned_realloc(block, 512, mib, 0, RPMALLOC_GROW_OR_FAIL))
+		return test_fail("Grow-or-fail with an alignment the huge block start does not have kept the block");
+
+	// A size no longer huge keeps the block at the same address and shrinks it in place, decommitting the tail as a
+	// size that stays huge does, where it kept all of the block committed. The block then grows in place within its
+	// mapping again, also to a size that is not huge. Without statistics the committed bytes read zero
+#if !defined(ENABLE_DECOMMIT) || ENABLE_DECOMMIT
+	int decommit = !rpmalloc_config()->disable_decommit;
+#else
+	int decommit = 0;
+#endif
+	rpmalloc_global_statistics(&before);
+	if (rpaligned_realloc(block, 0, mib, 0, RPMALLOC_GROW_OR_FAIL) != block)
+		return test_fail("Grow-or-fail shrink of a huge block to a large size did not keep the block");
+	rpmalloc_global_statistics(&after);
+	if ((rpmalloc_usable_size(block) < mib) || (rpmalloc_usable_size(block) >= 2 * mib))
+		return test_fail("Grow-or-fail shrink of a huge block to a large size did not shrink it in place");
+	if (decommit && ((after.huge_alloc + 16 * mib) > before.huge_alloc) && before.huge_alloc)
+		return test_fail("Grow-or-fail shrink of a huge block to a large size did not decommit its tail");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+		if (block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail shrink of a huge block");
+	}
+	// Any alignment up to the 256 bytes of the block start grows it in place as no alignment does
+	static const size_t start_alignment[5] = {0, 32, 64, 128, 256};
+	for (size_t ialign = 0; ialign < 5; ++ialign) {
+		size_t grow_size = mib + ((ialign + 1) * (mib / 8));
+		if ((rpaligned_realloc(block, start_alignment[ialign], grow_size, 0, RPMALLOC_GROW_OR_FAIL) != block) ||
+		    (rpmalloc_usable_size(block) < grow_size))
+			return test_fail("Grow-or-fail of a shrunk huge block to a large size did not grow it in place");
+	}
+	if ((rpaligned_realloc(block, 0, 16 * mib, 0, RPMALLOC_GROW_OR_FAIL) != block) ||
+	    (rpmalloc_usable_size(block) < 16 * mib))
+		return test_fail("Grow-or-fail of a shrunk huge block did not grow it in place");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+		if (block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail of a shrunk huge block");
+	}
+	rpfree(block);
+
+	// A realigned block is kept at its block start, its content moved there, and shrunk in place
+	unsigned char* offset_block = rpaligned_alloc(4096, 20 * mib);
+	if (!offset_block)
+		return test_fail("Aligned huge allocation failed");
+	for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096)
+		offset_block[ofs] = (unsigned char)(ofs >> 12);
+	unsigned char* kept = rpaligned_realloc(offset_block, 0, 4 * mib, 0, RPMALLOC_GROW_OR_FAIL);
+	if (!kept || (rpmalloc_usable_size(kept) < 4 * mib) || (kept > offset_block) ||
+	    ((size_t)(offset_block - kept) >= 4096))
+		return test_fail("Grow-or-fail shrink of a realigned huge block did not keep the block");
+	if (rpmalloc_usable_size(kept) >= 8 * mib)
+		return test_fail("Grow-or-fail shrink of a realigned huge block did not shrink it in place");
+	for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096) {
+		if (kept[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by grow-or-fail shrink of a realigned huge block");
+	}
+	rpfree(kept);
+
+	// The aligned reallocation with the alignment of a realigned block keeps it at its address for a size up to its
+	// usable size, shrinking it in place, and fails for a larger size even within its capacity from the block start
+	offset_block = rpaligned_alloc(4096, 20 * mib);
+	if (!offset_block)
+		return test_fail("Aligned huge allocation failed");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096)
+		offset_block[ofs] = (unsigned char)(ofs >> 12);
+	size_t usable = rpmalloc_usable_size(offset_block);
+	if (rpaligned_realloc(offset_block, 4096, usable + 1024, 0, RPMALLOC_GROW_OR_FAIL))
+		return test_fail("Aligned grow-or-fail of a realigned huge block past its usable size did not fail");
+	if ((rpaligned_realloc(offset_block, 4096, mib, 0, RPMALLOC_GROW_OR_FAIL) != offset_block) ||
+	    (rpmalloc_usable_size(offset_block) < mib) || (rpmalloc_usable_size(offset_block) >= 2 * mib))
+		return test_fail("Aligned grow-or-fail shrink of a realigned huge block did not shrink it in place");
+	for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+		if (offset_block[ofs] != (unsigned char)(ofs >> 12))
+			return test_fail("Data not preserved by aligned grow-or-fail shrink of a realigned huge block");
+	}
+	rpfree(offset_block);
+
+	// With no alignment or one up to the 256 bytes of the block start, a realigned block shrunk in place is kept for
+	// a size past its usable size within its capacity, at its block start with its content moved there
+	for (size_t ialign = 0; ialign < 5; ++ialign) {
+		offset_block = rpaligned_alloc(4096, 20 * mib);
+		if (!offset_block || (rpaligned_realloc(offset_block, 4096, mib, 0, RPMALLOC_GROW_OR_FAIL) != offset_block))
+			return test_fail("Aligned grow-or-fail shrink of a realigned huge block did not keep the block");
+		for (size_t ofs = 0; ofs < mib; ofs += 4096)
+			offset_block[ofs] = (unsigned char)(ofs >> 12);
+		size_t keep_size = rpmalloc_usable_size(offset_block) + 1024;
+		unsigned char* start =
+		    rpaligned_realloc(offset_block, start_alignment[ialign], keep_size, 0, RPMALLOC_GROW_OR_FAIL);
+		if (!start || (start >= offset_block) || ((size_t)(offset_block - start) >= 4096) ||
+		    ((uintptr_t)start & 255) || (rpmalloc_usable_size(start) < keep_size))
+			return test_fail("Grow-or-fail of a shrunk realigned huge block within its capacity did not keep it");
+		for (size_t ofs = 0; ofs < mib; ofs += 4096) {
+			if (start[ofs] != (unsigned char)(ofs >> 12))
+				return test_fail("Data not preserved by grow-or-fail of a shrunk realigned huge block");
+		}
+		rpfree(start);
+	}
+
+	rpmalloc_finalize();
+	printf("Grow-or-fail huge block tests passed\n");
+	return 0;
+}
+
+#if defined(__linux__)
+//! Count the resident pages of a range starting at a system page boundary, returns -1 if the query fails
+static long
+test_resident_pages(void* start, size_t size, unsigned char* resident) {
+	size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+	if (mincore(start, size, resident))
+		return -1;
+	long count = 0;
+	for (size_t ipage = 0; ipage < (size / page_size); ++ipage)
+		count += (resident[ipage] & 1);
+	return count;
+}
+#endif
+
+static int
+test_realigned_huge_keep(void) {
+#if defined(__linux__)
+	// A block realigned within its huge mapping and kept by a reallocation, a shrink with grow-or-fail or a size of at
+	// least half the capacity, is moved to its block start only up to the new size. It moved the whole old block,
+	// faulting in every page of it. Finalization empties the cache of mappings, so the checked range starts untouched
+	const size_t mib = 1024 * 1024;
+	const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+	const size_t tail_size = 8 * mib;
+	static unsigned char resident[(8 * 1024 * 1024) / 4096];
+	const size_t sizes[2] = {4 * mib, 40 * mib};
+	const unsigned int flags[2] = {RPMALLOC_GROW_OR_FAIL, 0};
+	rpmalloc_initialize(0);
+	for (int icase = 0; icase < 2; ++icase) {
+		unsigned char* block = rpaligned_alloc(4096, 64 * mib);
+		if (!block)
+			return test_fail("Aligned huge allocation failed");
+		for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096)
+			block[ofs] = (unsigned char)(ofs >> 12);
+		// A range past the new size and the transparent huge pages the move and the writes touch
+		void* tail = (void*)(((uintptr_t)block + 48 * mib) & ~(uintptr_t)(page_size - 1));
+		long resident_before = test_resident_pages(tail, tail_size, resident);
+		unsigned char* kept = rpaligned_realloc(block, 0, sizes[icase], 0, flags[icase]);
+		long resident_after = test_resident_pages(tail, tail_size, resident);
+		if (!kept || (rpmalloc_usable_size(kept) < sizes[icase]) || (kept > block) || ((size_t)(block - kept) >= 4096))
+			return test_fail("Reallocation of a realigned huge block did not keep the block");
+		for (size_t ofs = 0; ofs < 4 * mib; ofs += 4096) {
+			if (kept[ofs] != (unsigned char)(ofs >> 12))
+				return test_fail("Data not preserved by reallocation of a realigned huge block");
+		}
+		if ((resident_before < 0) || (resident_after < 0))
+			return test_fail("Failed to query the resident pages of a huge block");
+		if (resident_after > resident_before)
+			return test_fail("Reallocation of a realigned huge block faulted in pages past its new size");
+		rpfree(kept);
+	}
+	rpmalloc_finalize();
+#endif
+	printf("Realigned huge block keep tests passed\n");
+	return 0;
+}
+
+#if defined(__linux__)
+//! Memory interface keeping the padding of its maps, so a huge block has address range past its end, and never
+//  advising huge pages, counting its maps
+static size_t test_thp_custom_maps;
+
+static void*
+test_thp_custom_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	size_t map_size = size + alignment;
+	void* ptr = mmap(0, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ptr == MAP_FAILED)
+		return 0;
+	uintptr_t unalign = alignment ? ((uintptr_t)ptr & (uintptr_t)(alignment - 1)) : 0;
+	*offset = unalign ? (alignment - unalign) : 0;
+	*mapped_size = map_size;
+	++test_thp_custom_maps;
+	return pointer_offset(ptr, *offset);
+}
+
+static void
+test_thp_custom_unmap(void* address, size_t offset, size_t mapped_size) {
+	munmap(pointer_offset(address, -(ptrdiff_t)offset), mapped_size);
+}
+
+static int
+test_thp_custom_commit(void* address, size_t size) {
+	(void)address;
+	(void)size;
+	return 0;
+}
+
+static int
+test_thp_custom_decommit(void* address, size_t size) {
+	return madvise(address, size, MADV_DONTNEED) ? 1 : 0;
+}
+
+//! Committed bytes of the live huge blocks, from the huge block statistics
+static size_t
+test_huge_committed(void) {
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	return stats.huge_alloc;
+}
+#endif
+
+static int
+test_huge_thp_resize(void) {
+#if defined(__linux__)
+	// With transparent huge pages a huge block of the OS memory interface resized in place, or reusing a cached mapping,
+	// in a mapping whose range holds the huge page of its new end, is committed up to the end of that huge page, as the
+	// fault of its last partial huge page fills the whole huge page. Its committed size ended at the page holding its
+	// end: a shrink decommitted from inside a huge page, splitting it, and a growth or a reused mapping left the write
+	// of its last page making most of a huge page resident past what the statistics, its heap and the cache budget
+	// counted. A custom memory interface is not advised for huge pages and keeps the rounded size. The committed size
+	// is read from the huge block statistics, skipped without statistics or transparent huge pages, where the shrink
+	// does not decommit, and for the custom interface where the configuration is not in use
+	const size_t mib = 1024 * 1024;
+	const size_t span_size = 256 * mib;
+	static unsigned char resident[(4 * 1024 * 1024) / 4096];
+	size_t thp_size = 2 * mib;
+	char buf[64] = {0};
+	int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY);
+	if (fd != -1) {
+		ssize_t was_read = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (was_read > 0)
+			thp_size = (size_t)strtoull(buf, 0, 10);
+	}
+	rpmalloc_config_t config = {0};
+	config.enable_thp = 1;
+	rpmalloc_initialize_config(0, &config);
+	size_t before = test_huge_committed();
+	unsigned char* block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Huge allocation failed");
+	if (!rpmalloc_config()->enable_thp || !thp_size || (thp_size > 2 * mib) || (test_huge_committed() == before)) {
+		rpfree(block);
+		rpmalloc_finalize();
+		printf("Transparent huge page huge block resize tests skipped\n");
+		return 0;
+	}
+	memset(block, 1, 20 * mib);
+	unsigned char* span = (unsigned char*)((uintptr_t)block & ~(uintptr_t)(span_size - 1));
+	if (rpaligned_realloc(block, 0, 1, 0, RPMALLOC_GROW_OR_FAIL) != block)
+		return test_fail("Grow-or-fail shrink of a huge block did not keep the block");
+	size_t shrunk = test_huge_committed() - before;
+	if (shrunk % thp_size)
+		return test_fail("Shrink in place of a transparent huge page block decommitted from inside a huge page");
+	if (shrunk >= 20 * mib) {
+		rpfree(block);
+		rpmalloc_finalize();
+		printf("Transparent huge page huge block resize tests skipped\n");
+		return 0;
+	}
+	if (rpaligned_realloc(block, 0, 2 * mib, 0, RPMALLOC_GROW_OR_FAIL) != block)
+		return test_fail("Grow-or-fail of a shrunk huge block did not grow it in place");
+	memset(block, 2, 2 * mib);
+	size_t committed = test_huge_committed() - before;
+	if (committed % thp_size)
+		return test_fail("Growth in place of a transparent huge page block committed up to inside a huge page");
+	long past = test_resident_pages(span + committed, 4 * mib, resident);
+	if (past < 0)
+		return test_fail("Failed to query the resident pages of a huge block");
+	if (past)
+		return test_fail("Transparent huge page block grown in place has pages resident past its committed size");
+	rpfree(block);
+
+#if !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+	// The cached mapping, committed below the request, is committed up to the end of its huge page
+	before = test_huge_committed();
+	unsigned char* reused = rpmalloc(6 * mib + 4096);
+	if (reused != block)
+		return test_fail("Cached transparent huge page mapping not reused for a larger request");
+	memset(reused, 3, 6 * mib + 4096);
+	committed = test_huge_committed() - before;
+	if (committed % thp_size)
+		return test_fail("Reused transparent huge page mapping committed up to inside a huge page");
+	past = test_resident_pages(span + committed, 4 * mib, resident);
+	if (past < 0)
+		return test_fail("Failed to query the resident pages of a huge block");
+	if (past)
+		return test_fail("Reused transparent huge page mapping has pages resident past its committed size");
+	rpfree(reused);
+#endif
+	rpmalloc_finalize();
+
+	// A custom memory interface keeps the rounded size, its mappings are not advised for huge pages
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = test_thp_custom_map;
+	memory_interface.memory_commit = test_thp_custom_commit;
+	memory_interface.memory_decommit = test_thp_custom_decommit;
+	memory_interface.memory_unmap = test_thp_custom_unmap;
+	size_t maps = test_thp_custom_maps;
+	rpmalloc_initialize_config(&memory_interface, &config);
+	before = test_huge_committed();
+	block = rpmalloc(20 * mib);
+	if (!block)
+		return test_fail("Huge allocation failed");
+	if (rpmalloc_config()->enable_thp && (test_thp_custom_maps != maps)) {
+		if (rpaligned_realloc(block, 0, 1, 0, RPMALLOC_GROW_OR_FAIL) != block)
+			return test_fail("Grow-or-fail shrink of a huge block did not keep the block");
+		if ((test_huge_committed() - before) >= thp_size)
+			return test_fail("Shrink in place of a custom interface block kept a huge page committed");
+		if (rpaligned_realloc(block, 0, 2 * mib, 0, RPMALLOC_GROW_OR_FAIL) != block)
+			return test_fail("Grow-or-fail of a shrunk huge block did not grow it in place");
+		if ((test_huge_committed() - before) >= 2 * thp_size)
+			return test_fail("Growth in place of a custom interface block committed up to a huge page boundary");
+	}
+	rpfree(block);
+	rpmalloc_finalize();
+#endif
+	printf("Transparent huge page huge block resize tests passed\n");
+	return 0;
+}
+
 static void
 heap_block_share_free_thread(void* arg) {
 	void** blocks = arg;
@@ -3318,40 +4165,62 @@ heap_block_share_free_thread(void* arg) {
 static int
 test_heap_block_share(void) {
 	// Without statistics two heaps are carved from each 4KiB heap block. Heaps sharing a block must stay apart: blocks
-	// written through one, frees from other threads into it and its free all and release leave the other untouched
+	// written through one, frees from other threads into it and its free all and release leave the other untouched.
+	// Released heaps are handed out first, in any order, and the override keeps those of earlier tests across finalize,
+	// so heaps are acquired until two share a block, which the heaps of a new heap block do once the released ones run
+	// out. The heaps not needed are released
 	rpmalloc_initialize(0);
-	enum { HEAPS = 6, BLOCKS = 64 };
+	enum { HEAPS = 6, BLOCKS = 64, ACQUIRE_LIMIT = 1024 };
 	static const size_t sizes[4] = {16, 1000, 20000, 200000};
 	rpmalloc_heap_t* heap[HEAPS];
+	static rpmalloc_heap_t* acquired[ACQUIRE_LIMIT];
 	static void* block[HEAPS][BLOCKS];
-	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
-		heap[iheap] = rpmalloc_heap_acquire();
-		if (!heap[iheap])
+#if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
+	const unsigned int acquire_limit = ACQUIRE_LIMIT;
+#else
+	// Heaps with statistics take a block each, the remaining checks still hold for two heaps
+	const unsigned int acquire_limit = HEAPS;
+#endif
+	unsigned int acquired_count = 0;
+	unsigned int ia = ACQUIRE_LIMIT, ib = ACQUIRE_LIMIT;
+	while ((acquired_count < HEAPS) || ((ia == ACQUIRE_LIMIT) && (acquired_count < acquire_limit))) {
+		rpmalloc_heap_t* new_heap = rpmalloc_heap_acquire();
+		if (!new_heap)
 			return test_fail("Failed to acquire heap");
-	}
-	unsigned int ia = HEAPS, ib = HEAPS;
-	for (unsigned int i = 0; (i < HEAPS) && (ia == HEAPS); ++i) {
-		for (unsigned int j = i + 1; j < HEAPS; ++j) {
-			if (((uintptr_t)heap[i] >> 12) == ((uintptr_t)heap[j] >> 12)) {
+		for (unsigned int i = 0; (i < acquired_count) && (ia == ACQUIRE_LIMIT); ++i) {
+			if (((uintptr_t)acquired[i] >> 12) == ((uintptr_t)new_heap >> 12)) {
 				ia = i;
-				ib = j;
-				break;
+				ib = acquired_count;
 			}
 		}
+		acquired[acquired_count++] = new_heap;
 	}
 #if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
-	if (ia == HEAPS)
+	if (ia == ACQUIRE_LIMIT)
 		return test_fail("No two heaps share a heap block");
-	uintptr_t distance = (uintptr_t)heap[ia] > (uintptr_t)heap[ib] ? (uintptr_t)heap[ia] - (uintptr_t)heap[ib] :
-	                                                                 (uintptr_t)heap[ib] - (uintptr_t)heap[ia];
+	uintptr_t distance = (uintptr_t)acquired[ia] > (uintptr_t)acquired[ib] ?
+	                         (uintptr_t)acquired[ia] - (uintptr_t)acquired[ib] :
+	                         (uintptr_t)acquired[ib] - (uintptr_t)acquired[ia];
 	if (distance != 2048)
 		return test_fail("Heaps sharing a heap block are not 2KiB apart");
 #endif
-	if (ia == HEAPS) {
-		// Heaps with statistics take a block each, the remaining checks still hold for two heaps
+	if (ia == ACQUIRE_LIMIT) {
 		ia = 0;
 		ib = 1;
 	}
+	heap[0] = acquired[ia];
+	heap[1] = acquired[ib];
+	unsigned int heap_count = 2;
+	for (unsigned int i = 0; i < acquired_count; ++i) {
+		if ((i == ia) || (i == ib))
+			continue;
+		if (heap_count < HEAPS)
+			heap[heap_count++] = acquired[i];
+		else
+			rpmalloc_heap_release(acquired[i]);
+	}
+	ia = 0;
+	ib = 1;
 
 	for (unsigned int iheap = 0; iheap < HEAPS; ++iheap) {
 		for (unsigned int i = 0; i < BLOCKS; ++i) {
@@ -3729,6 +4598,18 @@ test_huge_pages_alloc(void) {
 		}
 		rpfree(ptr);
 	}
+#if RPMALLOC_TEST_OVERRIDE
+	// valloc and pvalloc align to the system page, also where huge pages raise the page size to an alignment the
+	// aligned allocation refuses
+	size_t page_size = test_system_page_size();
+	void* page_block = rpvalloc(1000);
+	void* page_rounded = rppvalloc(1000);
+	if (!page_block || !page_rounded || ((uintptr_t)page_block & (page_size - 1)) ||
+	    ((uintptr_t)page_rounded & (page_size - 1)) || (rpmalloc_usable_size(page_rounded) < page_size))
+		return test_fail("valloc or pvalloc did not return a block aligned to the system page");
+	rpfree(page_block);
+	rpfree(page_rounded);
+#endif
 	return 0;
 }
 
@@ -4828,13 +5709,6 @@ test_remote_free_flush(void) {
 	// that frees into medium large pages are not chained and that the owner reuses the blocks. The
 	// outstanding block count is only available with leak detection, otherwise only the free paths are
 	// exercised
-	// Start from unmapped heaps and pages, so no page holds aligned blocks from earlier tests, which take
-	// the aligned free path instead of being chained. The override build cannot unmap at finalize, and it
-	// has no outstanding block count to check either
-	rpmalloc_config_t config = {0};
-	config.unmap_on_finalize = 1;
-	rpmalloc_initialize_config(0, &config);
-	rpmalloc_finalize();
 	rpmalloc_initialize(0);
 
 	enum { BLOCKS = 4000 };
@@ -9903,9 +10777,25 @@ test_run(int argc, char** argv) {
 		return -1;
 	if (test_mul_overflow())
 		return -1;
+	if (test_size_limit())
+		return -1;
+	if (test_reallocf())
+		return -1;
+	if (test_good_size())
+		return -1;
+	if (test_posix_memalign())
+		return -1;
+	if (test_alignment_invalid())
+		return -1;
 	if (test_superalign())
 		return -1;
 	if (test_aligned_realloc_huge())
+		return -1;
+	if (test_grow_or_fail_huge())
+		return -1;
+	if (test_realigned_huge_keep())
+		return -1;
+	if (test_huge_thp_resize())
 		return -1;
 	if (test_crossthread())
 		return -1;

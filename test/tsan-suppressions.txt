@@ -1,13 +1,12 @@
 # Known-benign data races in rpmalloc, intentionally suppressed so the TSAN
 # stress harness can surface *real* races instead of halting on these.
 #
-# The page_t flag fields (has_aligned_block, is_full, ...) are packed bitfields
-# sharing one 32-bit word. The owner thread is the only writer; cross-thread
-# frees only read has_aligned_block / is_full. On all supported architectures
-# the naturally-aligned word access is atomic in hardware, the read flags are
-# monotonic/tolerant, so a stale read is harmless. TSAN still reports the
-# non-atomic write/read as a data race. See struct page_t in rpmalloc.c.
-race:heap_allocate_block_aligned
+# A free into a page of another heap that queues the page on the pending page list of its heap writes the page
+# pending_next link, which the heap read when it last took the page from the list. The acquire fence in
+# heap_push_pending_page orders the two through the thread free list of the page, the heap clearing the queued flag
+# with release ordering after the read, and TSAN does not model fences. In assert builds with first class heaps the
+# free path also reads the owner thread of the page heap to check first class heap use, which a thread taking a heap
+# writes. See heap_push_pending_page and heap_use_enter in rpmalloc.c.
 race:span_deallocate_block
 race:page_put_thread_free_block
 

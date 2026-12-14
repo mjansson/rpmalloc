@@ -104,8 +104,7 @@ static int run_seconds;
 //! Optional cap on allocation size (0 = unlimited). Useful under ThreadSanitizer, where the
 //  huge/large bands are dominated by shadow-memory overhead and throttle the run to a crawl.
 static size_t max_alloc_size;
-//! Whether to issue aligned allocations (default on). Set RPMALLOC_STRESS_ALIGN=0 to disable;
-//  useful to isolate the (benign) aligned-block page-flag race under ThreadSanitizer.
+//! Whether to issue aligned allocations (default on). Set RPMALLOC_STRESS_ALIGN=0 to disable.
 static int use_aligned_alloc = 1;
 //! Whether to churn huge blocks through the huge pool (default off). Set RPMALLOC_STRESS_HUGE=1 to enable.
 static int use_huge_churn;

@@ -145,9 +145,9 @@ statistics disabled the code is unchanged.
 
 Aligned reallocation with an alignment up to 256 bytes to a huge size takes the huge block paths of
 unaligned reallocation, shrinking, growing in place within the mapping and growing through mremap
-instead of always allocating, copying and freeing. Aligned reallocation accepts every alignment
-below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments above 64KiB
-with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
+instead of always allocating, copying and freeing. Aligned reallocation accepts every power of two
+alignment below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments
+above 64KiB with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
 
 A huge block of a first class heap grows with mremap like a block of a thread heap, relinking it in
 the huge block list of the heap. A huge block that cannot grow in place grows into a fitting cached
@@ -299,6 +299,71 @@ released heap.
 rpmalloc_heap_acquire_ex reusing a released heap that holds no block but still holds spans of the
 global memory interface unmaps those spans first. The heap allocated from them, outside the memory
 of its interface and without its page name.
+
+Sizes above PTRDIFF_MAX fail with null and ENOMEM in every build, as with glibc. The huge block size
+computation wrapped around for a size close to SIZE_MAX, so malloc, realloc and the aligned
+functions returned a block of a few KiB for SIZE_MAX, and realloc to a size in the top 256MiB
+crashed. With ENABLE_VALIDATE_ARGS, realloc and rpmalloc_heap_realloc returned the old block with
+EINVAL instead of null, and the aligned functions did not check sizes with an alignment of 16 or
+less.
+
+valloc and pvalloc of the standard library override align to the system page size, as with glibc.
+With huge pages they aligned to the huge page size and always failed, aligned allocation refusing
+alignments of 256KiB and more, and as the first allocation of a process pvalloc divided by a zero
+page size and valloc returned a block above 2MiB that was not page aligned.
+
+posix_memalign returns EINVAL for an alignment that is not a power of two multiple of sizeof(void*),
+zero included, as POSIX requires, in every build. It returned blocks that were not aligned to an
+alignment of 12, 48 or 48KiB, and asserted in builds with ENABLE_ASSERTS. Alignments of
+RPMALLOC_MAX_ALIGNMENT or more still return ENOMEM.
+
+Reallocation with RPMALLOC_GROW_OR_FAIL grows a huge block at its block start in place within its
+mapping, and with no alignment or one of up to 256 bytes keeps a huge block for any size up to its
+capacity, its usable size from its block start. It returned null for every size a huge block did not
+fit as it was, so a flagged growth never used the reserved range of the mapping, and a flagged
+shrink to 2MiB or less, or of a block realigned within its mapping to a size below half of it,
+failed. A huge block realigned within its mapping, as rpaligned_alloc returns for an alignment above
+256 bytes, may come back at its block start, at a different address with its content moved there, so
+always use the returned pointer. A larger alignment keeps only a block aligned to it, for a size up
+to its usable size. A huge block kept for less than half its size is shrunk in place, decommitting
+its tail, also for a size of 2MiB or less. Moving a realigned block to its block start, with or
+without the flag, copies only the content up to the new size, so a shrink no longer copies and
+faults in the whole old block.
+
+With transparent huge pages a huge block of the OS memory interface grown or shrunk in place, or
+reusing a cached mapping, in a mapping whose address range holds the huge page of its new end, is
+committed up to the end of that huge page. Its committed size ended inside the huge page, so writing
+the last page of the block made up to 2MiB resident past what the statistics, its heap and the huge
+block cache budget counted, and a shrink decommitted from inside a huge page, splitting it. Mappings
+of a custom memory interface, which are not advised for huge pages, keep the rounded size.
+
+On macOS and iOS the standard library override interposes calloc with rpcalloc. The interpose table
+paired it with rpmalloc, so a calloc(count, size) the interposing redirected allocated count bytes,
+not zeroed.
+
+The reallocf of the standard library override frees the block and returns null when the reallocation
+fails, as on the BSDs and macOS, on every platform. It was realloc, which keeps the block, so a
+caller assigning the result to its only pointer to the block leaked it. A null block is an
+allocation, and a size of zero reallocates as realloc does, keeping a block that fits.
+
+malloc_good_size of the standard library override returns a size above PTRDIFF_MAX, which every
+allocation fails, as it is. Its rounding up wrapped around near SIZE_MAX, where
+malloc_good_size(SIZE_MAX) returned 3840. It initializes the allocator before rounding a huge size
+up to the page size, which as the first call of a process was zero and the division by it crashed.
+With transparent huge pages it rounds a huge size up as the mapping does, to the huge page size
+where that adds at most an eighth, so it returns the usable size of the block, where it returned a
+size rounded to the page size below it.
+
+posix_memalign sets errno to the error it returns. For an alignment of RPMALLOC_MAX_ALIGNMENT or
+more it returned ENOMEM and left errno set to EINVAL by the aligned allocation.
+
+The aligned allocation and reallocation functions, and the aligned_alloc, memalign and
+_aligned_malloc of the standard library override, fail an alignment that is not a power of two with
+null and EINVAL in every build. They returned a block that was not aligned to it, or asserted in
+builds with ENABLE_ASSERTS, except that ENABLE_VALIDATE_ARGS failed such alignments above 16 bytes.
+An invalid alignment fails with EINVAL before the size is checked, also where the count times size
+of an aligned calloc overflows. ENABLE_VALIDATE_ARGS is no longer used. An alignment of zero is
+still no alignment.
 
 
 2.0.1

@@ -71,8 +71,11 @@ extern "C" {
 #define RPMALLOC_CDECL
 #endif
 
-//! Alignment limit of the aligned allocation and reallocation functions, which fail and set errno to EINVAL for an
-//  alignment of this value or larger
+//! Alignment limit of the aligned allocation and reallocation functions. An alignment of zero is no alignment, the
+//  natural 16 byte alignment of every block. The functions fail and set errno to EINVAL for an alignment that is not a
+//  power of two, in every build, or is this value or larger, also with a size above PTRDIFF_MAX, which fails with
+//  ENOMEM on its own: the alignment error wins. rpposix_memalign returns EINVAL for an alignment that is not a power of
+//  two multiple of sizeof(void*), zero included, and ENOMEM for an alignment of this value or larger
 #define RPMALLOC_MAX_ALIGNMENT (256 * 1024)
 
 //! Define RPMALLOC_FIRST_CLASS_HEAPS to non-zero to enable heap based API (rpmalloc_heap_* functions).
@@ -90,8 +93,13 @@ extern "C" {
 //  reallocation
 #define RPMALLOC_NO_PRESERVE 1
 //! Flag to the same functions to fail and return null pointer where the reallocation would need a new block, as when
-//  the new size does not fit the block, in which case the original pointer is still valid (just like a call to
-//  realloc which fails to allocate a new block). A huge block is not grown within its mapping either.
+//  the new size does not fit the block, in which case the original pointer is still valid (just like a call to realloc
+//  which fails to allocate a new block). A huge block at its block start still grows in place within its mapping. With
+//  no alignment or one of up to 256 bytes a huge block is kept for any size up to its capacity, its usable size from
+//  its block start: a huge block realigned within its mapping, as rpaligned_alloc returns for a larger alignment, may
+//  come back at its block start, at a different address with its content moved there, so always use the returned
+//  pointer. A larger alignment keeps only a block aligned to it, for a size up to its usable size. A huge block kept
+//  for less than half its size is shrunk in place, decommitting its tail.
 #define RPMALLOC_GROW_OR_FAIL 2
 
 //! Decommit policies of the free pages of a heap, see rpmalloc_thread_set_decommit_policy and
@@ -476,8 +484,9 @@ RPMALLOC_EXPORT RPMALLOC_ALLOCATOR void*
 rpmemalign(size_t alignment, size_t size) RPMALLOC_ATTRIB_MALLOC RPMALLOC_ATTRIB_ALLOC_SIZE(2);
 
 //! Allocate a memory block of at least the given size and alignment, stored in memptr. Returns 0 on success, EINVAL
-//  if memptr is null, and ENOMEM if the block could not be allocated, also for an alignment not accepted.
-//  Alignment must be zero or a power of two below RPMALLOC_MAX_ALIGNMENT.
+//  with memptr unchanged if memptr is null or the alignment is not a power of two multiple of sizeof(void*), as POSIX
+//  requires, and ENOMEM with memptr set to null if the block could not be allocated, also for an alignment of
+//  RPMALLOC_MAX_ALIGNMENT or more. On failure errno is set to the error returned.
 RPMALLOC_EXPORT int
 rpposix_memalign(void** memptr, size_t alignment, size_t size);
 
