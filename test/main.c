@@ -3666,9 +3666,17 @@ test_heap_statistics(void) {
 		rpmalloc_heap_release(next);
 	}
 
-	// Blocks of a thread heap freed by another thread are counted until the owner collects them, then uncounted once
+	// Blocks of a thread heap freed by another thread are counted until the owner collects them, then uncounted once.
+	// Without the override the allocations collect them, as the main thread heap holds no free blocks in the pages
+	// they take from, which would survive the rpmalloc_finalize of an earlier test. With the override the thread heap
+	// also holds blocks of the C runtime and of earlier tests, some freed by other threads and not yet collected, and
+	// the allocations may take free blocks of other pages, leaving the blocks freed by the other thread in the thread
+	// free list of their page: rpmalloc_thread_collect_unused collects them all before each count
 	rpmalloc_heap_t* thread_heap = rpmalloc_get_heap_for_ptr(local = rpmalloc(16));
 	rpfree(local);
+#if RPMALLOC_TEST_OVERRIDE
+	rpmalloc_thread_collect_unused();
+#endif
 	stats = rpmalloc_heap_statistics(thread_heap);
 	size_t baseline = stats.allocated_size;
 	static const size_t thread_size[4] = {64, 3000, 40000, 300000};
@@ -3681,7 +3689,7 @@ test_heap_statistics(void) {
 		arg.huge = 0;
 		thread = thread_run(&targ);
 		thread_join(thread);
-		// Allocating again collects the blocks freed by the other thread
+		// Without the override allocating again collects the blocks freed by the other thread
 		for (unsigned int iblock = 0; iblock < 64; ++iblock) {
 			arg.block[iblock] = rpmalloc(thread_size[isize]);
 			if (!arg.block[iblock])
@@ -3689,6 +3697,9 @@ test_heap_statistics(void) {
 		}
 		for (unsigned int iblock = 0; iblock < 64; ++iblock)
 			rpfree(arg.block[iblock]);
+#if RPMALLOC_TEST_OVERRIDE
+		rpmalloc_thread_collect_unused();
+#endif
 		stats = rpmalloc_heap_statistics(thread_heap);
 		if (stats.allocated_size != baseline)
 			return test_fail("Thread heap blocks freed by other thread not uncounted exactly once");
