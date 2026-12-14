@@ -802,6 +802,11 @@ typedef struct page_slot_t {
 	//  without a heap never matches, and the fast path checks ownership and eligibility with one compare. Threads
 	//  freeing into the page read it while the owner updates it, and never find their own heap in it
 	atomic_uintptr_t key;
+#if ARCH_32BIT
+	//! Pads the entry to the 16 bytes of SPAN_SLOT_ENTRY_SHIFT, so the span header overlays the same eight entries,
+	//  of slots holding metadata, as on 64-bit
+	uintptr_t padding[2];
+#endif
 } page_slot_t;
 
 //! Fast free key of a page that takes the generic free path
