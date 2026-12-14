@@ -431,7 +431,9 @@ rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats);
 //  With leak detection it reads the spans of every heap while holding the heap lock, so every call taking the lock
 //  waits meanwhile: threads starting or exiting, first class heaps acquired, released or made the heap of a thread,
 //  rpmalloc_reap_idle_heaps, and a first class heap with its own memory interface or page name mapping a span or a
-//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, which unmaps spans the dump reads
+//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, which unmaps spans the dump reads. The size
+//  class table sums the counters of the heaps in use, its PeakAlloc column the peak of each heap: it can exceed the
+//  most blocks of the class live at once, as for two heaps each peaking at 1000 blocks at different times it is 2000
 RPMALLOC_EXPORT void
 rpmalloc_dump_statistics(void* file);
 
@@ -648,9 +650,13 @@ struct rpmalloc_heap_statistics_t {
 };
 
 //! Get heap statistics, all zero unless RPMALLOC_HEAP_STATISTICS is non-zero. A block of a thread heap freed by
-//  another thread stays counted until the owner thread collects it, on its next refill or collect call; blocks of a
-//  first class heap and huge blocks are uncounted when freed. The counters are updated by the owner without
-//  synchronization, call this from the owner thread or while the heap is not in use
+//  another thread stays counted until the owner thread takes it back, once the freeing thread has handed it over. The
+//  owner takes back the blocks freed into a full page, and those of a page whose last used block another thread freed
+//  (the free blocks the owner set aside from the page for its next allocations count as used), when it refills a size
+//  class or calls rpmalloc_thread_collect, and any other block once it has allocated the free blocks it holds of its
+//  page and allocates from the page again. rpmalloc_thread_collect_unused and rpmalloc_thread_trim take back every
+//  block handed over. Blocks of a first class heap and huge blocks are uncounted when freed. The counters are updated
+//  by the owner without synchronization, call this from the owner thread or while the heap is not in use
 RPMALLOC_EXPORT struct rpmalloc_heap_statistics_t
 rpmalloc_heap_statistics(rpmalloc_heap_t* heap);
 
