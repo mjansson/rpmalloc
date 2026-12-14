@@ -7018,6 +7018,9 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 	if (global_config.enable_huge_pages)
 		global_config.disable_decommit = 1;
 #endif
+#if !ENABLE_DECOMMIT
+	global_config.disable_decommit = 1;
+#endif
 
 	os_reserve_only = 0;
 #if defined(__linux__) && ENABLE_DECOMMIT

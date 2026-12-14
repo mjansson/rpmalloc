@@ -256,7 +256,8 @@ typedef struct rpmalloc_config_t {
 	//! Disable decommitting unused pages. If set to non-zero, mappings are committed in full
 	//  when mapped and free pages are kept committed (rpmalloc_thread_trim can still release
 	//  their physical memory), and reserve_only is ignored. Set by the allocator when huge
-	//  pages cannot be decommitted (Windows, older Linux kernels).
+	//  pages cannot be decommitted (Windows, older Linux kernels), and in builds with
+	//  ENABLE_DECOMMIT=0.
 	int disable_decommit;
 	//! Name of the memory mappings for systems supporting it (Linux), to be able to distinguish
 	//  among anonymous regions. Default memory interface only, the string must stay valid

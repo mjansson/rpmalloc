@@ -3169,7 +3169,7 @@ test_heap_retired_decommit(void) {
 		return 0;
 	}
 	test_initialize_unmapped();
-	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+	if (rpmalloc_config()->page_size > 65536) {
 		rpmalloc_finalize();
 		printf("Retired heap decommit test skipped\n");
 		return 0;
@@ -3274,7 +3274,7 @@ test_heap_retired_release_decommit(void) {
 		return 0;
 	}
 	test_initialize_unmapped();
-	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+	if (rpmalloc_config()->page_size > 65536) {
 		rpmalloc_finalize();
 		printf("Retired heap release decommit test skipped\n");
 		return 0;
@@ -4647,13 +4647,17 @@ test_initialize_already(void) {
 		return test_fail("Initialize without a configuration of an initialized allocator did not return zero");
 	rpmalloc_finalize();
 #if !RPMALLOC_TEST_OVERRIDE
-	// Applied once the allocator is finalized
+	// Applied once the allocator is finalized. A build with ENABLE_DECOMMIT=0 forces disable_decommit, so
+	// unmap_on_finalize is checked too, toggled from the configuration in effect
+	int unmap_on_finalize = !rpmalloc_config()->unmap_on_finalize;
 	memset(&config, 0, sizeof(config));
 	config.disable_decommit = 1;
+	config.unmap_on_finalize = unmap_on_finalize;
 	result = rpmalloc_initialize_config(0, &config);
 	if (result != 0)
 		return test_fail("Initialize of a finalized allocator did not apply the configuration");
-	if (!config.disable_decommit || !rpmalloc_config()->disable_decommit)
+	if (!config.disable_decommit || !rpmalloc_config()->disable_decommit ||
+	    (config.unmap_on_finalize != unmap_on_finalize) || (rpmalloc_config()->unmap_on_finalize != unmap_on_finalize))
 		return test_fail("Initialize did not apply the configuration");
 	rpmalloc_finalize();
 	memset(&config, 0, sizeof(config));
