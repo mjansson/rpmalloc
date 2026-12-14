@@ -377,6 +377,11 @@ address space has left. Slot table entries are padded to 16 bytes as on 64-bit t
 overflow check of the calloc functions compiles on 32-bit Linux, where gcc rejected its pointer
 type.
 
+rpmalloc_dump_statistics with leak detection no longer crashes in builds without optimization while
+another thread allocates. It read the partial span of each page type of a heap twice, and the thread
+of the heap can clear it in between, once the span has no page left to initialize, as a 32MiB span
+of large pages has after its first page.
+
 
 2.0.1
 

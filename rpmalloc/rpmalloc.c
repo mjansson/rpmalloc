@@ -7234,7 +7234,8 @@ span_deferred_block_count(span_t* span) {
 //  They stay counted in alloc_current until their heap collects them, so the outstanding count less these is the
 //  blocks not freed. Huge blocks are freed at once and never wait. The heap level lists are read from their count,
 //  the spans of a heap are walked and must not be unmapped meanwhile by rpmalloc_heap_free_all. The other calls
-//  freeing all of a listed heap take its spans under the lock (see heap_free_all_take_spans)
+//  freeing all of a listed heap take its spans under the lock (see heap_free_all_take_spans). The thread of a heap
+//  clears a partial span pointer meanwhile once the span has no page left to initialize, so each is read once
 static long long
 statistics_pending_deferred_blocks(void) {
 	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
@@ -7247,8 +7248,9 @@ statistics_pending_deferred_blocks(void) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			deferred += (long long)atomic_load_explicit(&heap->thread_free_count, memory_order_relaxed);
 			for (uint32_t itype = 0; itype < 4; ++itype) {
-				if (heap->span_partial[itype])
-					deferred += span_deferred_block_count(heap->span_partial[itype]);
+				span_t* span_partial = heap->span_partial[itype];
+				if (span_partial)
+					deferred += span_deferred_block_count(span_partial);
 			}
 			for (span_t* span = heap->span_full; span; span = span->next)
 				deferred += span_deferred_block_count(span);
