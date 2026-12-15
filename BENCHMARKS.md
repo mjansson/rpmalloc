@@ -8,27 +8,46 @@ directory, so the graphs below can be regenerated and extended (see
 
 All numbers in this file were collected on a single machine:
 
-- 13th Gen Intel Core i7-13800H, 14 cores / 20 threads
-- 30 GiB RAM
-- Ubuntu 26.04, glibc 2.43
-- allocators and benchmarks built with `-march=native`
+- AMD Ryzen AI MAX+ 395 (Zen 5), 16 cores / 32 threads on two CCDs
+- 128 GB RAM
+- Ubuntu 26.04.1 LTS, Linux 7.0.0, glibc 2.43, transparent huge pages in mode `madvise`, CPU
+  governor `performance` with boost on
+- mimalloc-bench at commit `79054440`, with the allocators built by its own build script
+  (which compiles tcmalloc, hardened_malloc, scudo and ltalloc with `-march=native`)
+- rpmalloc from `develop` at `e641cd4`, a default `configure.py` release build with clang 21.1.8
 
-As with any allocator benchmark, the absolute numbers are specific to this machine and
-workload mix and should be read as relative comparisons, not absolute performance figures.
+Each allocator ran the suite in its own `bench.sh` invocation with a 600 second limit per
+benchmark (`-T=600`), one allocator after another on an otherwise idle machine, in a cgroup
+with a 24 GiB memory limit. Guarder and rmalloc each went over that limit on two benchmarks,
+which ends the invocation, so their remaining benchmarks ran in follow-up invocations. Each
+benchmark ran once per allocator. As with any allocator benchmark, the absolute numbers are
+specific to this machine and workload mix and should be read as relative comparisons, not
+absolute performance figures.
 
 ## Per-benchmark results
 
 The `allt` benchmarks are deliberately diverse - real programs, servers and synthetic stress
 tests - so they are best read per benchmark rather than reduced to a single aggregate number.
-Across the suite rpmalloc sits in the leading throughput group, competitive with snmalloc and
-the three mimalloc generations and ahead of jemalloc and tcmalloc, while trading some peak
-memory for the larger page geometry and free page retention that drive that throughput. Where
-the smaller footprint matters more than peak throughput, the `disable_decommit` configuration
-is off by default and unused pages are returned to the OS.
+On this run rpmalloc is the fastest of the 28 allocators on 7 of the 29 benchmarks (espresso,
+both larson runs, sh8bench, glibc-simple, glibc-thread and rbstressN) and ties for fastest on
+xmalloc-test and alloc-testN. Its largest gaps are on mstress and malloc-large, where it takes
+about 29% and 18% longer than mimalloc 3, and on the very short sh6bench run (0.07 against 0.05
+seconds). On the other single-threaded benchmarks (cfrac, espresso, barnes, gs, alloc-test1,
+cache-scratch1, cache-thrash1, glibc-simple and rbstress1) it is within 4% of the fastest.
+Across the suite mimalloc 1 and snmalloc come closest to it, followed by mimalloc 2, mimalloc 3
+and jemalloc. tcmalloc is further behind, mostly because of its sh8bench and xmalloc-test runs.
 
-Elapsed wall-clock time per benchmark, lower is better. Allocators more than 4x slower than
-rpmalloc on a given benchmark are omitted from that benchmark's chart for readability (the
-captured result files contain the complete data).
+On those benchmarks rpmalloc's peak memory is within 7% of the smallest, except on rbstress1 at
+about 30% above, and on malloc-large it is about 20% above. On the multithreaded stress tests
+it uses more than the leanest allocators but stays within the range of the other fast ones: on
+mstress it peaks at 1.1 GiB, between mimalloc 3 at 0.6 GiB and mimalloc 1 at 1.2 GiB, and on
+larson at 360 MiB, where the other fast allocators use 180 to 460 MiB. The run uses the default
+configuration, in which decommit is enabled and unused pages are returned to the OS.
+
+Elapsed wall-clock time per benchmark, lower is better (for redis, larson, rptest, xmalloc-test
+and glibc-thread, mimalloc-bench derives the time from the benchmark's own throughput figure).
+Allocators more than 4x slower than rpmalloc on a given benchmark are omitted from that
+benchmark's chart for readability (the captured result files contain the complete data).
 
 ![mimalloc-bench allt time](benchmark/images/allt-time.png)
 
@@ -40,46 +59,52 @@ Peak resident memory per benchmark, lower is better.
 
 The `allt` set exercises a mix of real programs and synthetic stress tests:
 
-- **cfrac, espresso, barnes, lean, lua, gs (ghostscript)** - real single and lightly
-  threaded programs, dominated by realistic allocation patterns.
+- **cfrac, espresso, barnes, lean, gs (ghostscript)** - real single and lightly threaded
+  programs, dominated by realistic allocation patterns.
+- **lua, linux** - builds of the Lua interpreter and of a small Linux kernel configuration
+  (`tinyconfig`) with `make -j 32`, every compiler process running on the allocator.
+- **rbstress** - a Ruby allocation stress script, on one thread and on 32.
 - **redis, rocksdb** - real servers driven by their own benchmark clients.
-- **larson, mstress, rptest, xmalloc-test, alloc-test, sh6bench, sh8bench, cache-scratch** -
-  multithreaded synthetic stress tests covering producer/consumer hand-off, cross-thread
-  frees, sharing and contention.
+- **larson, mstress, rptest, xmalloc-test, alloc-test, sh6bench, sh8bench, cache-scratch,
+  cache-thrash** - multithreaded synthetic stress tests covering producer/consumer hand-off,
+  cross-thread frees, sharing, contention and cache locality.
+- **malloc-large, mleak** - large allocations of several MiB, and memory left behind by
+  threads that exit.
 - **glibc-simple, glibc-thread** - the glibc malloc microbenchmarks.
 
 rptest is the same benchmark used for the throughput-versus-threads graph in the
 [README](README.md); the suite runs it at a single fixed configuration. The README graph comes
-from a separate sweep on another machine, see [benchmark/README.md](benchmark/README.md).
+from a separate sweep on the same machine, see [benchmark/README.md](benchmark/README.md).
 
 ## Allocators
 
 The following allocators were built and run. The `Key` column is the short name used by
 mimalloc-bench and in the captured CSV files (the graphs spell out the full names). Versions
-are those pinned by mimalloc-bench at the time of the run:
+are those pinned by mimalloc-bench at the time of the run, with its patches applied, except
+rpmalloc, built from `develop` at `e641cd4` instead of the pinned `b4dce42`:
 
 | Key | Allocator | Version |
 |-----|-----------|---------|
-| rp | rpmalloc | develop |
-| mi, mi2, mi3 | mimalloc | 1.8.2, 2.1.2, 3.3.2 |
-| je | jemalloc | 5.3.0 |
+| rp | rpmalloc | develop `e641cd4` |
+| mi, mi2, mi3 | mimalloc | 1.8.2, 2.1.2, 3.7.0 |
+| je | jemalloc | 5.4.0 |
 | tc | tcmalloc (gperftools minimal) | 2.18 |
-| sn, sn-sec | snmalloc | 0.7.4 |
-| hd | Hoard | 2025-07 |
-| tbb | Intel TBB malloc | 2023.0.0 |
-| sm | SuperMalloc | master |
-| scudo | scudo (LLVM standalone) | main |
-| lt | ltalloc | master |
-| mng | musl mallocng | master |
+| sn, sn-sec | snmalloc | 0.7.6 |
+| hd | Hoard | master `cbcf5f0` |
+| tbb | Intel TBB malloc | 2023.1.0 |
+| sm | SuperMalloc | master `709663f` |
+| scudo | scudo (LLVM standalone) | main `2026b46` |
+| lt | ltalloc | master `d31b0c9` |
+| mng | musl mallocng | master `2ed5881` |
 | iso | isoalloc | 1.2.5 |
 | hm, hml | hardened_malloc, light | 11 |
-| sg | SlimGuard | master |
-| ff, fg, gd | ffmalloc, FreeGuard, Guarder | master |
-| mesh, nomesh | Mesh | master |
-| lf | lockfree-malloc | master |
-| lp | libpas (WebKit bmalloc) | main |
-| yal | yalloc | main |
-| rmalloc | rmalloc | master |
+| sg | SlimGuard | master `6d7d065` |
+| ff, fg, gd | ffmalloc, FreeGuard, Guarder | master `2f24ecf`, `bfdf6d9`, `9e85978` |
+| mesh, nomesh | Mesh | master `3957e05` |
+| lf | lockfree-malloc | master `915f51b` |
+| lp | libpas (WebKit bmalloc) | main `dd7a9ead` |
+| yal | yalloc | main `d077646` |
+| rmalloc | rmalloc | master `3498679` |
 | sys | system glibc malloc | 2.43 |
 
 ## Reproducing
@@ -88,20 +113,32 @@ The graphs are generated from the captured result files in
 [benchmark/results](benchmark/results):
 
 - `mimalloc-bench-allt.csv` - the merged `allt` suite results, in the mimalloc-bench
-  `benchres.csv` format (`benchmark allocator elapsed rss user sys page-faults page-reclaims`).
-- `rptest-threads.csv` - the rptest thread sweep used by the README graph, measured on another
-  machine; [benchmark/README.md](benchmark/README.md) describes that sweep, and
+  `benchres.csv` format (`benchmark allocator elapsed rss user sys page-faults page-reclaims`),
+  with a row holding only the benchmark and allocator for each run that failed.
+- `rptest-threads.csv` - the rptest thread sweep used by the README graph, a separate run on
+  the same machine; [benchmark/README.md](benchmark/README.md) describes that sweep, and
   `rptest-threads-runs.csv` holds its individual runs.
 
 To regenerate the `allt` data, build the allocators and benchmarks in a mimalloc-bench
 checkout and run the suite from `out/bench`:
 
 ```
-../../bench.sh sys rp mi mi2 mi3 je tc sn sn-sec hd sm tbb lt iso scudo \
+../../bench.sh -T=600 sys rp mi mi2 mi3 je tc sn sn-sec hd sm tbb lt iso scudo \
     ff gd hm hml lf lp mesh nomesh mng sg fg yal rmalloc allt
 ```
 
-The resulting `benchres.csv` replaces `benchmark/results/mimalloc-bench-allt.csv`. Then
+This run differed in a few ways. rpmalloc was built from `develop` at `e641cd4` in `extern/rp`
+with mimalloc-bench's own recipe for it, instead of the pinned commit. On Ubuntu 26.04 AppArmor
+stops the preload into `/usr/bin/gs`, so an unconfined copy of `gs` was put first in `PATH`
+(mimalloc-bench's README describes the problem and unloads the AppArmor profile instead). Each
+allocator had its own invocation, in its own cgroup with the 24 GiB memory limit.
+
+Each invocation writes the measured rows to `benchres.csv` and lists the runs that failed under
+"Failed tests:". A run killed at the memory limit ends the invocation without that list, so
+it was recorded as failed, the rows finished before it were taken from the invocation's
+output, and the remaining benchmarks were run in a new invocation. The results of all
+invocations were merged in `bench.sh`'s order, with a row holding only the benchmark and
+allocator for each failed run, into `benchmark/results/mimalloc-bench-allt.csv`. Then
 regenerate the graphs:
 
 ```
@@ -112,11 +149,9 @@ python3 benchmark/plot.py
 allocators that failed many benchmarks) is applied in the plotting step; the captured CSV
 files are always complete and unfiltered.
 
-In the captured `mimalloc-bench-allt.csv` a benchmark that an allocator crashed on is recorded
-with a zero or blank elapsed time, or - when the process died after starting but before doing
-any real work - with a short elapsed time but zero user and system CPU time (for example
-rocksdb under mallocng, which exits immediately with an empty report). `plot.py` treats all of
-these as failures rather than as instant (fastest/smallest) results: an allocator that failed
-more than two benchmarks is dropped from the graphs entirely (on this run Guarder, Hoard and
-FreeGuard - `gd`, `hd`, `fg`), and isolated failures such as mallocng on rocksdb simply leave a
-missing data point.
+`plot.py` treats a failed run as a missing result rather than as an instant (fastest or
+smallest) one. An allocator that failed more than two benchmarks is dropped from the graphs
+entirely: on this run FreeGuard (23 failures), Guarder (9), lockfree-malloc (4), ltalloc (3)
+and rmalloc (3). Guarder on sh8bench and xmalloc-test and rmalloc on both larson benchmarks
+were stopped by the 24 GiB memory limit. Isolated failures, most of them on sh8bench, simply
+leave a missing data point.
