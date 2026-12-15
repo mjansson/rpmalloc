@@ -89,7 +89,7 @@ The overrides of standard library malloc entry points in __malloc.c__ are enable
 
 To enable support for first class heaps, define __RPMALLOC_FIRST_CLASS_HEAPS__ to 1 (default is 0, or disabled).
 
-To use transparent huge pages by default in system mode `madvise`, define __ENABLE_THP__ to 1 (default is 0), see [transparent huge pages](#transparent-huge-pages).
+To use transparent huge pages for small page spans too by default in system mode `madvise`, define __ENABLE_THP__ to 1 (default is 0, huge blocks only), see [transparent huge pages](#transparent-huge-pages).
 
 When building rpmalloc as a Windows DLL define __ENABLE_DYNAMIC_LINK__ to 1 (default is 0), the DLL then initializes the allocator when loaded, finalizes it when unloaded (not at process termination), and initializes and finalizes threads as they attach and detach.
 
@@ -110,12 +110,12 @@ On Linux and Android the kernel can back memory by transparent huge pages (usual
 | System mode | Default | `enable_thp` = 1 | `disable_thp` = 1 |
 |---|---|---|---|
 | `always` | managed by rpmalloc | managed by rpmalloc | off for the process |
-| `madvise` | off | managed by rpmalloc | off for the process |
+| `madvise` | huge blocks | managed by rpmalloc | off for the process |
 | `never` | off | off | off |
 
-When rpmalloc manages huge pages, it uses them for huge blocks (with huge pages of at most 2MiB) and for the small page spans of heaps using more than one huge page of them. It keeps the spans of the larger page types in normal pages, as their partly used pages would each hold a whole huge page. A huge block mapping is rounded up to whole huge pages when that adds at most an eighth of its size.
+When rpmalloc manages huge pages, it uses them for huge blocks (with huge pages of at most 2MiB) and for the small page spans of heaps using more than one huge page of them. It keeps the spans of the larger page types in normal pages, as their partly used pages would each hold a whole huge page. A huge block mapping is rounded up to whole huge pages when that adds at most an eighth of its size. By default in mode `madvise` only huge blocks use huge pages, which costs little memory, while the small page spans can keep a huge page resident per thread heap.
 
-Set `enable_thp` or `disable_thp` in the configuration passed to __rpmalloc_initialize_config__. Afterwards `enable_thp` tells whether transparent huge pages are in use. `disable_thp` turns them off for the whole process, including other libraries and child processes. With the standard library override, including `LD_PRELOAD`, rpmalloc is usually initialized before `main`, so instead define __ENABLE_THP__ to 1 when building to turn `enable_thp` on by default. With first class heaps, __rpmalloc_heap_set_huge_pages__ requests (`RPMALLOC_HUGE_PAGES_ON`) or refuses (`RPMALLOC_HUGE_PAGES_OFF`) transparent huge pages for the huge blocks of one heap instead of following the process configuration, unless the system mode is `never`, `disable_thp` is set, explicit huge pages are in use or a custom memory interface is used.
+Set `enable_thp` or `disable_thp` in the configuration passed to __rpmalloc_initialize_config__. Afterwards `enable_thp` tells whether transparent huge pages are in use for small page spans. `disable_thp` turns them off for the whole process, including other libraries and child processes. With the standard library override, including `LD_PRELOAD`, rpmalloc is usually initialized before `main`, so instead define __ENABLE_THP__ to 1 when building to turn `enable_thp` on by default. To keep huge blocks out of huge pages in mode `madvise`, set `disable_thp` or the huge page mode of a heap to `RPMALLOC_HUGE_PAGES_OFF`. With first class heaps, __rpmalloc_heap_set_huge_pages__ requests (`RPMALLOC_HUGE_PAGES_ON`) or refuses (`RPMALLOC_HUGE_PAGES_OFF`) transparent huge pages for the huge blocks of one heap instead of following the process configuration, unless the system mode is `never`, `disable_thp` is set, explicit huge pages are in use or a custom memory interface is used.
 
 To check or change the system mode (the selected mode is in brackets; changing it requires root and lasts until reboot, add `transparent_hugepage=madvise` to the kernel command line to keep it):
 
@@ -124,7 +124,7 @@ cat /sys/kernel/mm/transparent_hugepage/enabled
 echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
 ```
 
-`AnonHugePages` in `/proc/<pid>/smaps_rollup` shows how much of a process is in huge pages. In mimalloc-bench, `enable_thp` in mode `madvise` was 1-3% faster on average for 17-18% more peak memory, and it costs most in programs with many threads using little memory each.
+`AnonHugePages` in `/proc/<pid>/smaps_rollup` shows how much of a process is in huge pages. In mimalloc-bench in mode `madvise`, huge pages for huge blocks were 3% faster on average than none for 1% more peak memory, and `enable_thp` was another 1% faster for 19% more peak memory, costing most in programs with many threads using little memory each.
 
 # Benchmarking your use case
 Allocator performance depends on the allocation pattern, the thread count and the system configuration, so measure your own program with its real workload. On Linux, build rpmalloc as a dynamic library and preload it, with no need to relink (`DYLD_INSERT_LIBRARIES` on macOS):

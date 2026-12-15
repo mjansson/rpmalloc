@@ -6,8 +6,9 @@ Removes speed swings of up to 12% caused by code placement.
 
 Transparent huge pages are used per page type. Huge blocks, and small page spans once a heap uses
 more than their first huge page, get huge pages. Spans of larger pages do not, since a partly used
-page would keep a whole huge page resident. On by default in THP mode "always", enabled with
-enable_thp (or ENABLE_THP=1) in mode "madvise", disabled with disable_thp.
+page would keep a whole huge page resident. On by default in THP mode "always". In mode "madvise"
+huge blocks get huge pages by default and small page spans with enable_thp (or ENABLE_THP=1).
+Disabled with disable_thp.
 
 Fixed new mappings getting the huge zero page on first read and then being split into small pages on
 the first write when using transparent huge pages. Huge block mappings are rounded up to whole huge
