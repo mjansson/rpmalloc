@@ -4,9 +4,10 @@ These results are produced with the [mimalloc-bench](https://github.com/daanx/mi
 allocator benchmark suite, running its `allt` set of benchmarks across a wide range of
 allocators. The raw captured results and the plotting script live in the [benchmark](benchmark)
 directory, so the graphs below can be regenerated and extended (see
-[Reproducing](#reproducing) below).
+[Reproducing](#reproducing) below). The [Windows](#windows) section at the end has the results
+of the same benchmarks built and run natively on Windows, on a different machine.
 
-All numbers in this file were collected on a single machine:
+All Linux numbers in this file were collected on a single machine:
 
 - AMD Ryzen AI MAX+ 395 (Zen 5), 16 cores / 32 threads on two CCDs
 - 128 GB RAM
@@ -155,3 +156,117 @@ entirely: on this run FreeGuard (23 failures), Guarder (9), lockfree-malloc (4),
 and rmalloc (3). Guarder on sh8bench and xmalloc-test and rmalloc on both larson benchmarks
 were stopped by the 24 GiB memory limit. Isolated failures, most of them on sh8bench, simply
 leave a missing data point.
+
+## Windows
+
+mimalloc-bench builds and runs only on Linux and macOS, so on Windows the benchmarks of the
+`allt` set that are portable C and C++ were built natively and run by the scripts in
+[benchmark/windows](benchmark/windows), which follow `bench.sh`.
+[benchmark/windows/README.md](benchmark/windows/README.md) describes the build, how the
+allocators are linked, and the few source changes the Windows build needed. These numbers
+come from a different machine than the Linux numbers above, so the two sets can't be compared
+with each other, only the allocators within each set.
+
+The machine:
+
+- Amazon EC2 `g6.8xlarge` virtual machine, AMD EPYC 7R13 (Zen 3), 16 cores / 32 threads,
+  128 GB RAM
+- Windows 11 Enterprise 10.0.26200, power plan Balanced, with the usual desktop applications
+  open but idle
+- MSVC 14.44.35207 (Visual Studio 2022 17.14), Windows SDK 10.0.28000.0, LLVM clang-cl 18.1.8
+- mimalloc-bench at commit `79054440`, the same as the Linux run
+- rpmalloc from `develop` at `7e53a77`, a default `configure.py` release build with MSVC
+
+21 of the 29 `allt` benchmarks ran. The real programs and servers (lean, gs, lua, linux, both
+rbstress runs, redis and rocksdb) can't reasonably be built on Windows and are left out.
+Windows has no `LD_PRELOAD`, so each benchmark was linked once per allocator against the static
+C runtime, with the allocator taking over all of the C runtime's allocation entry points. Every
+allocation of the process, the C runtime's own included, goes to the allocator under test. The
+system allocator is the Windows heap, the C runtime's `malloc` on the process heap.
+
+Each benchmark ran three times per allocator, in three passes over all benchmarks with the
+allocator order rotated between passes, and the results are the run with the median elapsed
+time. The fastest and slowest of the three runs differ by 2% at the median, and by more only on
+runs well under a second. All runs completed, with a 600 second limit per run and no memory
+limit.
+
+### Results on Windows
+
+rpmalloc is the fastest of the 8 allocators on 7 of the 21 benchmarks (cfrac, both larson runs,
+sh6bench, sh8bench, glibc-simple and glibc-thread). On 8 more it is the fastest or within 2% of
+the fastest (espresso, barnes, alloc-test1, alloc-testN, xmalloc-test, cache-scratch1,
+cache-scratchN and cache-thrash1). Its largest gap is on rptest, where it takes 18% longer than
+mimalloc 2 (1.19 against 1.01 seconds, with tbbmalloc at 1.02 and mimalloc 3 at 1.07). It is 11%
+behind on cache-thrashN, a 0.15 second run where an allocator's three runs vary by up to 21%,
+and 9% behind mimalloc 3 on mstress. On mleak100, where many threads exit and leave memory
+behind, it takes 8% longer than the Windows heap. Over all 21 benchmarks the other allocators
+take on average (geometric mean) 7 to 8% longer than rpmalloc for the three mimalloc versions,
+31% longer for tbbmalloc, 1.9 times as long for jemalloc, 2.1 times for tcmalloc and 2.35 times
+for the Windows heap.
+
+The Windows results differ from Linux in a few places:
+
+- On larson rpmalloc takes 2.0 seconds against 2.5 for the mimalloc versions, 3.1 to 3.8 for
+  tcmalloc, tbbmalloc and jemalloc, and 7.4 for the Windows heap.
+- On the single-threaded cfrac, where glibc, rpmalloc, mimalloc, jemalloc and tcmalloc are
+  within 4% of each other on Linux, rpmalloc (3.8 seconds) leads mimalloc 1 by 3% and tcmalloc
+  by 7%. jemalloc takes 40% longer than rpmalloc and the Windows heap 76% longer.
+- The Windows heap is slowest by far on the multithreaded benchmarks: 10.8 times rpmalloc's
+  time on alloc-testN, 7.3 times on glibc-thread, 6.9 times on sh8bench and about 5 times on
+  sh6bench and mstress.
+- jemalloc takes 5.4 times as long as rpmalloc on mstress and 22 times on cache-scratchN. On
+  malloc-large it peaks at 1.9 GiB, four times rpmalloc's working set.
+- tcmalloc takes more than 20 times as long as rpmalloc on sh8bench, xmalloc-test,
+  cache-scratchN and cache-thrashN (on Linux sh8bench and xmalloc-test are its weak spots too).
+
+rpmalloc's peak working set is about the same as the mimalloc versions' (geometric mean within
+2%). jemalloc peaks 7% and tcmalloc 4% higher on average, tbbmalloc 3% lower and the Windows
+heap 21% lower. Its working set is furthest above the leanest allocator's on xmalloc-test,
+larson and mstress. On larson it peaks at about 300 MiB, the same as mimalloc 1 and tbbmalloc,
+while mimalloc 3 uses 250 MiB and tcmalloc 115 MiB. On mstress it peaks at 1.1 GiB, between
+mimalloc 2 at 1.0 GiB and mimalloc 1 at 1.2 GiB, where mimalloc 3, tbbmalloc, tcmalloc and the
+Windows heap stay under 0.6 GiB. On xmalloc-test it uses 82 MiB, the same as mimalloc 2 and 3
+and tbbmalloc, against 26 MiB for the Windows heap.
+
+Elapsed wall-clock time per benchmark on Windows, lower is better (for larson, rptest,
+xmalloc-test and glibc-thread the time is derived from the benchmark's own throughput figure,
+as on Linux). As in the Linux graphs, allocators more than 4x slower than rpmalloc on a
+benchmark are omitted from that benchmark's chart.
+
+![mimalloc-bench allt time on Windows](benchmark/images/allt-windows-time.png)
+
+Peak working set per benchmark on Windows, lower is better.
+
+![mimalloc-bench allt peak working set on Windows](benchmark/images/allt-windows-rss.png)
+
+### Allocators on Windows
+
+The allocators are those of the Linux run that support Windows, at the same versions, built
+with MSVC using their own release settings. snmalloc is not included: as the C runtime's
+allocator it crashes on the first allocation of the process, as described in
+[benchmark/windows/README.md](benchmark/windows/README.md).
+
+| Key | Allocator | Version | Build |
+|-----|-----------|---------|-------|
+| sys | Windows heap | Windows 11 10.0.26200 | the static C runtime's `malloc`, `HeapAlloc` on the process heap |
+| rp | rpmalloc | develop `7e53a77` | `configure.py` release static library with its own override |
+| mi, mi2, mi3 | mimalloc | 1.8.2, 2.1.2, 3.7.0 | CMake release static library |
+| je | jemalloc | 5.4.0 | release archive, the release-static settings of its Visual Studio project |
+| tc | tcmalloc (gperftools minimal) | 2.18 | CMake release static library |
+| tbb | Intel TBB malloc | 2023.1.0 | CMake release DLL, as oneTBB supports it |
+
+### Reproducing on Windows
+
+The results are in [benchmark/results](benchmark/results):
+`mimalloc-bench-allt-windows.csv` in the same format as the Linux results (the `rss` column
+holds the peak working set, and `page-reclaims` the Windows page fault count), and
+`mimalloc-bench-allt-windows-runs.csv` with every individual run. From a Visual Studio x64
+developer command prompt, with LLVM, Python 3, CMake, Ninja and Git for Windows (including its
+`usr\bin` directory, for `sh` and `patch`) on `PATH`:
+
+```
+python benchmark\windows\build.py --workdir C:\bench --setup
+python benchmark\windows\run.py --workdir C:\bench --output benchmark\results\mimalloc-bench-allt-windows.csv ^
+    --runs-output benchmark\results\mimalloc-bench-allt-windows-runs.csv
+python benchmark\plot.py
+```
