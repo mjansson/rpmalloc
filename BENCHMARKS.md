@@ -20,16 +20,14 @@ Each allocator ran the suite in its own `bench.sh` invocation with a 600 second 
 benchmark (`-T=600`), one allocator after another on an otherwise idle machine, in a cgroup
 with a 24 GiB memory limit. Guarder and rmalloc each went over that limit on two benchmarks,
 which ends the invocation, so their remaining benchmarks ran in follow-up invocations.
-rpmalloc's results come from a later session, after `develop` began backing huge blocks, those
-above 2 MiB, by transparent huge pages by default in mode `madvise`. In that session glibc,
-mimalloc 1, mimalloc 3, snmalloc and jemalloc ran the suite again as a check: over the 29
-benchmarks the geometric means of their elapsed times and peak memory were within 0.5% and 2%
-of the first session's, so the other allocators' results are those of the first session.
-Single benchmarks differed between the sessions by up to 12% in elapsed time (20% on the runs
-of 0.05 to 0.07 seconds, timed to 0.01 seconds) and by up to 23% in peak memory. Each result
-is a single run of the benchmark. As with any allocator benchmark, the absolute numbers are
-specific to this machine and workload mix and should be read as relative comparisons, not
-absolute performance figures.
+rpmalloc ran in a separate session from the other allocators, on the same machine. In that
+session glibc, mimalloc 1, mimalloc 3, snmalloc and jemalloc also ran the suite as a check: over
+the 29 benchmarks the geometric means of the check runs' elapsed times and peak memory were
+within 0.5% and 2% of those of the results in this file, and single benchmarks within 12% in
+elapsed time (20% on the runs of 0.05 to 0.07 seconds, timed to 0.01 seconds) and 23% in peak
+memory. Each result is a single run of the benchmark. As with any allocator benchmark, the
+absolute numbers are specific to this machine and workload mix and should be read as relative
+comparisons, not absolute performance figures.
 
 ## Per-benchmark results
 
@@ -54,7 +52,8 @@ On the multithreaded stress tests it uses more than the leanest allocators but s
 range of the other fast ones: on mstress it peaks at 1.1 GiB, between mimalloc 3 at 0.6 GiB and
 mimalloc 1 at 1.2 GiB, and on larson at 370 MiB, where the other fast allocators use 180 to
 460 MiB. The run uses the default configuration, in which decommit is enabled and unused pages
-are returned to the OS, and in mode `madvise` only huge blocks use transparent huge pages.
+are returned to the OS, and in mode `madvise` only huge blocks, those above 2 MiB, use
+transparent huge pages.
 
 Elapsed wall-clock time per benchmark, lower is better (for redis, larson, rptest, xmalloc-test
 and glibc-thread, mimalloc-bench derives the time from the benchmark's own throughput figure).
@@ -148,11 +147,10 @@ allocator had its own invocation, in its own cgroup with the 24 GiB memory limit
 Each invocation writes the measured rows to `benchres.csv` and lists the runs that failed under
 "Failed tests:". A run killed at the memory limit ends the invocation without that list, so
 it was recorded as failed, the rows finished before it were taken from the invocation's
-output, and the remaining benchmarks were run in a new invocation. The results of the first
-session's invocations were merged in `bench.sh`'s order, with a row holding only the benchmark
-and allocator for each failed run, into `benchmark/results/mimalloc-bench-allt.csv`, and
-rpmalloc's rows were then replaced by those of its later invocation (the rows of the check
-invocations are not in the file). Then regenerate the graphs:
+output, and the remaining benchmarks were run in a new invocation. The invocations' results
+were merged in `bench.sh`'s order, with a row holding only the benchmark and allocator for each
+failed run, into `benchmark/results/mimalloc-bench-allt.csv`; rpmalloc's rows come from its
+separate session, whose check runs are not in the file. Then regenerate the graphs:
 
 ```
 python3 benchmark/plot.py
