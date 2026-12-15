@@ -1,7 +1,7 @@
 # benchmark allocator elapsed rss user sys page-faults page-reclaims
 # a row with only the benchmark and allocator is a run that failed: it crashed or exited with an error, or hit the 600 s time limit or the 24 GiB memory limit
 cfrac       sys   2.29 6600 2.29 0.00 0 1340
-cfrac       rp    2.28 6380 2.27 0.00 0 1323
+cfrac       rp    2.25 6596 2.25 0.00 0 1327
 cfrac       mi    2.27 6728 2.27 0.00 0 1320
 cfrac       mi2   2.28 6836 2.28 0.00 0 1358
 cfrac       mi3   2.26 10848 2.26 0.00 0 1088
@@ -29,7 +29,7 @@ cfrac       fg    4.84 112336 4.75 0.08 0 34685
 cfrac       yal   3.74 6596 3.74 0.00 0 1420
 cfrac       rmalloc 2.33 6632 2.33 0.00 0 1385
 espresso    sys   2.69 6588 2.68 0.01 6 1544
-espresso    rp    2.38 6636 2.37 0.00 0 1566
+espresso    rp    2.39 6556 2.39 0.00 0 1557
 espresso    mi    2.41 6636 2.40 0.00 0 4221
 espresso    mi2   2.40 6840 2.39 0.00 0 1781
 espresso    mi3   2.41 10872 2.41 0.00 0 1082
@@ -57,7 +57,7 @@ espresso    fg    3.51 160952 3.41 0.10 0 42724
 espresso    yal   2.98 6576 2.96 0.01 0 2050
 espresso    rmalloc 2.42 6560 2.41 0.00 0 1444
 barnes      sys   1.31 58040 1.29 0.01 5 17471
-barnes      rp    1.30 58208 1.29 0.01 0 17525
+barnes      rp    1.28 65672 1.28 0.00 0 1159
 barnes      mi    1.30 58048 1.28 0.01 0 17522
 barnes      mi2   1.30 58284 1.28 0.01 0 17592
 barnes      mi3   1.26 67344 1.25 0.00 0 1437
@@ -85,7 +85,7 @@ barnes      fg    1.39 60592 1.33 0.05 0 18539
 barnes      yal   1.33 58232 1.32 0.01 0 17585
 barnes      rmalloc 1.30 58248 1.28 0.01 0 17573
 redis       sys   1.739 7200 0.07 0.01 49 1583
-redis       rp    1.620 7828 0.07 0.01 0 1716
+redis       rp    1.620 8032 0.06 0.01 0 1721
 redis       mi    1.580 7148 0.07 0.01 1 1557
 redis       mi2   1.620 7408 0.07 0.01 0 1607
 redis       mi3   1.840 16572 0.07 0.02 0 662
@@ -113,7 +113,7 @@ redis fg
 redis       yal   2.819 7480 0.12 0.01 0 1766
 redis       rmalloc 1.640 7144 0.07 0.01 0 1569
 larsonN     sys   1.333 265208 155.97 2.97 5 72264
-larsonN     rp    0.965 371124 159.26 0.32 1 96642
+larsonN     rp    0.979 375380 159.08 0.32 1 100352
 larsonN     mi    1.038 323736 159.55 0.36 0 127088
 larsonN     mi2   1.113 442300 159.24 0.58 1 348483
 larsonN     mi3   6.183 235868 156.85 0.20 0 5694
@@ -141,7 +141,7 @@ larsonN fg
 larsonN     yal   2.578 324788 159.07 0.43 1 145731
 larsonN rmalloc
 larsonN-sized sys   1.346 268352 156.01 2.97 5 71696
-larsonN-sized rp    0.992 378272 159.23 0.34 0 98017
+larsonN-sized rp    0.970 375532 159.22 0.36 0 98379
 larsonN-sized mi    1.056 317856 159.41 0.35 0 130544
 larsonN-sized mi2   1.104 472312 158.83 0.73 0 478574
 larsonN-sized mi3   6.192 235836 156.98 0.15 0 6111
@@ -169,7 +169,7 @@ larsonN-sized fg
 larsonN-sized yal   2.589 333224 159.14 0.40 0 151511
 larsonN-sized rmalloc
 mstressN    sys   1.13 899220 8.55 3.76 4 2158113
-mstressN    rp    0.63 1125792 7.80 2.22 0 1480218
+mstressN    rp    0.63 1139048 7.97 2.17 0 1341816
 mstressN    mi    0.61 1261104 9.08 0.75 0 346460
 mstressN    mi2   0.58 1026308 9.02 0.58 0 266428
 mstressN    mi3   0.49 620748 8.87 0.19 0 3448
@@ -197,7 +197,7 @@ mstressN fg
 mstressN    yal   1.25 1795784 19.47 2.21 0 1524626
 mstressN    rmalloc 1.49 2130764 5.97 5.33 0 3349381
 rptestN     sys   .669 106640 2.98 1.43 5 55327
-rptestN     rp    .398 179832 2.52 0.29 0 48034
+rptestN     rp    .416 179380 2.52 0.43 0 46581
 rptestN     mi    .464 196984 2.43 0.96 0 132756
 rptestN     mi2   .402 191288 2.40 0.61 0 94805
 rptestN     mi3   .540 231896 2.98 0.52 0 2955
@@ -225,7 +225,7 @@ rptestN fg
 rptestN     yal   1.883 930276 10.41 0.78 0 258249
 rptestN     rmalloc .447 582324 2.82 0.47 0 147184
 gs          sys   0.17 29384 0.16 0.01 0 6512
-gs          rp    0.17 30640 0.16 0.01 0 6264
+gs          rp    0.17 30516 0.16 0.01 0 6266
 gs          mi    0.18 29964 0.17 0.01 0 6225
 gs          mi2   0.18 33368 0.17 0.01 0 6940
 gs          mi3   0.18 39040 0.16 0.01 0 2760
@@ -253,7 +253,7 @@ gs          fg    0.26 75792 0.19 0.06 0 17968
 gs          yal   0.18 30732 0.16 0.01 0 6725
 gs          rmalloc 0.20 33116 0.17 0.02 0 6841
 lua         sys   0.58 72240 3.84 0.35 228 177433
-lua         rp    0.58 92120 3.82 0.42 117 188877
+lua         rp    0.57 92692 3.92 0.40 118 187882
 lua         mi    0.55 78456 3.87 0.38 117 186089
 lua         mi2   0.56 76444 3.89 0.40 115 182471
 lua         mi3   0.56 83580 3.99 0.42 119 125354
@@ -281,7 +281,7 @@ lua         fg    0.97 121852 4.83 3.90 117 284282
 lua         yal   0.58 87972 3.99 0.44 115 218297
 lua         rmalloc 0.58 93684 3.83 0.35 119 181118
 alloc-test1 sys   2.36 13260 2.36 0.00 7 3842
-alloc-test1 rp    2.03 12768 2.02 0.00 0 3683
+alloc-test1 rp    1.97 13352 1.97 0.00 0 2659
 alloc-test1 mi    2.00 12308 2.00 0.00 0 3513
 alloc-test1 mi2   2.00 12784 1.99 0.00 0 3555
 alloc-test1 mi3   1.98 15924 1.97 0.00 0 1179
@@ -309,7 +309,7 @@ alloc-test1 fg
 alloc-test1 yal   2.93 13088 2.93 0.00 0 3831
 alloc-test1 rmalloc 2.13 11944 2.12 0.00 0 3526
 alloc-testN sys   2.38 15360 37.07 0.02 0 4852
-alloc-testN rp    2.02 19936 31.47 0.01 0 6057
+alloc-testN rp    2.03 20164 31.46 0.01 0 6051
 alloc-testN mi    2.03 11772 31.67 0.00 0 4001
 alloc-testN mi2   2.04 11572 31.70 0.01 0 4202
 alloc-testN mi3   2.02 32544 31.49 0.00 0 1316
@@ -337,7 +337,7 @@ alloc-testN fg
 alloc-testN yal   3.15 37876 47.63 0.04 0 13016
 alloc-testN rmalloc 2.20 12320 33.76 0.00 0 4260
 sh6benchN   sys   0.27 343736 5.95 0.26 4 87713
-sh6benchN   rp    0.07 256372 0.84 0.09 0 65606
+sh6benchN   rp    0.06 256452 0.87 0.09 0 65474
 sh6benchN   mi    0.06 218016 0.95 0.07 0 56211
 sh6benchN   mi2   0.06 225960 1.00 0.08 0 58045
 sh6benchN   mi3   0.05 228136 1.06 0.05 0 1995
@@ -365,7 +365,7 @@ sh6benchN fg
 sh6benchN   yal   0.62 506196 15.82 0.32 0 152869
 sh6benchN   rmalloc 0.07 257592 1.33 0.09 0 66195
 sh8benchN   sys   62.15 161488 1922.38 1.42 4 394388
-sh8benchN   rp    10.12 167340 307.80 0.09 0 44023
+sh8benchN   rp    9.98 142464 299.65 0.05 0 18944
 sh8benchN   mi    10.71 135344 319.52 0.07 0 108347
 sh8benchN   mi2   11.06 171924 331.96 0.07 0 69796
 sh8benchN   mi3   10.95 219712 330.11 0.05 0 1911
@@ -393,7 +393,7 @@ sh8benchN fg
 sh8benchN   yal   163.63 1061408 5094.35 1.07 0 335966
 sh8benchN   rmalloc 21.54 288232 602.49 60.04 0 79320
 xmalloc-testN sys   0.278 75844 105.89 41.57 5 1045711
-xmalloc-testN rp    0.081 86412 141.22 7.17 0 36022
+xmalloc-testN rp    0.081 91740 141.53 7.14 0 37684
 xmalloc-testN mi    0.106 74680 154.12 2.96 0 1282676
 xmalloc-testN mi2   0.104 125796 155.56 1.45 0 35391
 xmalloc-testN mi3   0.095 68024 154.89 1.88 0 3756
@@ -421,7 +421,7 @@ xmalloc-testN fg
 xmalloc-testN yal   1.109 381624 156.98 0.27 0 126098
 xmalloc-testN rmalloc 0.113 521816 149.71 3.61 0 132198
 cache-scratch1 sys   0.74 6540 0.74 0.00 4 1137
-cache-scratch1 rp    0.74 6836 0.73 0.00 0 1193
+cache-scratch1 rp    0.75 6620 0.74 0.00 0 1191
 cache-scratch1 mi    0.74 6824 0.73 0.00 0 1193
 cache-scratch1 mi2   0.74 6840 0.74 0.00 0 1224
 cache-scratch1 mi3   0.74 10632 0.74 0.00 0 1153
@@ -449,7 +449,7 @@ cache-scratch1 fg
 cache-scratch1 yal   0.74 6736 0.74 0.00 0 1237
 cache-scratch1 rmalloc 0.74 6672 0.74 0.00 0 1255
 cache-scratchN sys   0.05 6600 1.47 0.00 0 1231
-cache-scratchN rp    0.05 6732 1.49 0.00 0 1253
+cache-scratchN rp    0.05 6680 1.50 0.00 0 1254
 cache-scratchN mi    0.05 6892 1.52 0.00 0 1265
 cache-scratchN mi2   0.05 6860 1.49 0.00 0 1287
 cache-scratchN mi3   0.05 10840 1.53 0.00 0 1217
@@ -477,7 +477,7 @@ cache-scratchN fg
 cache-scratchN yal   0.06 7032 1.42 0.00 0 1307
 cache-scratchN rmalloc 0.05 6756 1.50 0.00 0 1311
 glibc-simple sys   2.17 6656 2.17 0.00 4 1122
-glibc-simple rp    0.82 6540 0.81 0.00 0 1211
+glibc-simple rp    0.82 6908 0.82 0.00 0 1218
 glibc-simple mi    0.88 6596 0.88 0.00 0 1210
 glibc-simple mi2   0.85 6876 0.85 0.00 0 1266
 glibc-simple mi3   0.86 10896 0.86 0.00 0 1075
@@ -505,7 +505,7 @@ glibc-simple fg
 glibc-simple yal   2.97 6856 2.96 0.00 0 1337
 glibc-simple rmalloc 0.98 6548 0.97 0.00 0 1238
 glibc-thread sys   .274 6748 63.88 0.01 4 2759
-glibc-thread rp    .201 18900 63.52 0.01 0 6178
+glibc-thread rp    .202 19112 63.59 0.02 0 6189
 glibc-thread mi    .236 10164 63.67 0.01 0 3441
 glibc-thread mi2   .239 18628 63.62 0.00 0 5704
 glibc-thread mi3   .250 88780 63.49 0.04 0 1698
@@ -533,7 +533,7 @@ glibc-thread fg
 glibc-thread yal   .830 70256 63.13 0.20 0 32458
 glibc-thread rmalloc .271 8524 63.96 0.01 0 3614
 rocksdb     sys   3.73 94732 2.54 1.68 378 38683
-rocksdb     rp    3.78 105216 2.52 1.67 0 24275
+rocksdb     rp    3.82 105292 2.49 1.74 0 24282
 rocksdb     mi    3.74 97136 2.55 1.66 0 23276
 rocksdb     mi2   3.76 114748 2.52 1.63 0 27138
 rocksdb     mi3   3.58 147632 2.39 1.68 0 1815
@@ -561,7 +561,7 @@ rocksdb fg
 rocksdb     yal   4.00 151472 2.78 1.68 0 38342
 rocksdb     rmalloc 3.77 97500 2.57 1.71 0 39684
 leanN       sys   7.82 238644 17.68 0.24 0 61350
-leanN       rp    6.69 238948 15.33 0.18 0 67467
+leanN       rp    6.74 237964 15.45 0.16 0 67879
 leanN       mi    6.89 220188 16.24 0.19 0 84399
 leanN       mi2   6.90 231232 16.34 0.16 0 76200
 leanN       mi3   6.68 250664 15.87 0.08 0 1998
@@ -589,7 +589,7 @@ leanN fg
 leanN       yal   9.76 304780 24.66 0.27 0 100075
 leanN       rmalloc 7.14 234080 16.55 0.22 0 75409
 linux       sys   8.07 163800 107.92 18.72 1423 8773370
-linux       rp    8.60 170320 107.57 20.49 1299 9459911
+linux       rp    8.59 171324 107.40 20.60 1312 9427825
 linux       mi    8.45 167056 108.01 19.75 1298 9232455
 linux       mi2   8.59 168092 108.41 20.22 1303 9339901
 linux       mi3   9.31 173548 114.01 21.17 1311 7775484
@@ -617,7 +617,7 @@ linux fg
 linux       yal   8.78 170548 114.32 21.27 1300 10171932
 linux rmalloc
 malloc-large sys   1.26 534164 0.86 0.40 4 511479
-malloc-large rp    1.06 490952 0.85 0.21 0 243621
+malloc-large rp    0.90 514820 0.86 0.04 0 4255
 malloc-large mi    0.98 571436 0.86 0.12 0 143298
 malloc-large mi2   1.34 622632 0.87 0.47 0 596561
 malloc-large mi3   0.90 601464 0.87 0.02 0 1452
@@ -645,7 +645,7 @@ malloc-large fg    5.10 411188 0.50 4.59 0 7786093
 malloc-large yal   1.06 1019636 0.85 0.20 0 255477
 malloc-large rmalloc 2.64 630176 1.94 0.70 0 282653
 mleak10     sys   0.06 6596 0.00 0.10 4 7127
-mleak10     rp    0.06 6572 0.01 0.09 0 10191
+mleak10     rp    0.06 6916 0.01 0.09 0 10197
 mleak10     mi    0.06 6692 0.01 0.10 0 7186
 mleak10     mi2   0.10 6860 0.21 0.10 0 7755
 mleak10     mi3   0.06 11120 0.01 0.10 0 7079
@@ -673,7 +673,7 @@ mleak10 fg
 mleak10     yal   0.06 6820 0.01 0.09 0 7600
 mleak10     rmalloc 0.06 45956 0.01 0.11 0 18604
 mleak100    sys   0.55 6592 0.13 0.86 0 61166
-mleak100    rp    0.56 6732 0.10 0.90 0 91209
+mleak100    rp    0.55 6560 0.09 0.90 0 91206
 mleak100    mi    0.56 6772 0.13 0.91 0 61185
 mleak100    mi2   1.25 12120 3.47 1.18 0 64144
 mleak100    mi3   0.55 10848 0.17 0.91 0 61089
@@ -701,7 +701,7 @@ mleak100 fg
 mleak100    yal   0.55 13680 0.11 0.86 0 64587
 mleak100    rmalloc 0.60 455228 0.13 1.02 0 175574
 rbstress1   sys   2.48 117692 2.42 0.04 653 29791
-rbstress1   rp    2.47 125068 2.43 0.03 0 31602
+rbstress1   rp    2.48 124984 2.43 0.05 0 31778
 rbstress1   mi    2.43 98672 2.38 0.04 0 30310
 rbstress1   mi2   2.44 119800 2.39 0.04 0 38816
 rbstress1   mi3   2.45 104672 2.42 0.03 0 25777
@@ -729,7 +729,7 @@ rbstress1 fg
 rbstress1   yal   2.42 140380 2.36 0.05 0 35900
 rbstress1   rmalloc 2.43 105652 2.39 0.04 0 28605
 rbstressN   sys   2.12 72228 2.08 0.03 0 18611
-rbstressN   rp    2.10 75956 2.06 0.04 0 19860
+rbstressN   rp    2.19 78864 2.16 0.03 0 20494
 rbstressN   mi    2.26 75580 2.22 0.04 0 26681
 rbstressN   mi2   2.20 81292 2.16 0.04 0 34656
 rbstressN   mi3   2.23 86184 2.19 0.04 0 21556
@@ -757,7 +757,7 @@ rbstressN fg
 rbstressN   yal   2.28 77392 2.23 0.04 0 20468
 rbstressN   rmalloc 2.21 99580 2.15 0.06 0 32005
 cache-thrash1 sys   0.72 6696 0.72 0.00 4 1132
-cache-thrash1 rp    0.72 6888 0.72 0.00 0 1197
+cache-thrash1 rp    0.72 6604 0.72 0.00 0 1186
 cache-thrash1 mi    0.73 6812 0.73 0.00 0 1193
 cache-thrash1 mi2   0.72 6648 0.72 0.00 0 1217
 cache-thrash1 mi3   0.72 11124 0.72 0.00 0 1152
@@ -785,7 +785,7 @@ cache-thrash1 fg
 cache-thrash1 yal   0.74 7076 0.74 0.00 0 1238
 cache-thrash1 rmalloc 0.73 6588 0.72 0.00 0 1241
 cache-thrashN sys   0.05 6576 1.47 0.00 0 1199
-cache-thrashN rp    0.05 6644 1.45 0.00 0 1251
+cache-thrashN rp    0.05 6688 1.45 0.00 0 1251
 cache-thrashN mi    0.05 6864 1.48 0.00 0 1257
 cache-thrashN mi2   0.05 6860 1.47 0.00 0 1285
 cache-thrashN mi3   0.05 10776 1.48 0.00 0 1205
