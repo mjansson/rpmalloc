@@ -2,8 +2,10 @@
 # Regenerate the benchmark graphs in benchmark/images from the captured
 # result files in benchmark/results. Requires matplotlib.
 #
-#   results/rptest-threads.csv       rptest thread sweep (see README.md)
-#   results/mimalloc-bench-allt.csv  mimalloc-bench 'allt' suite results
+#   results/rptest-threads.csv               rptest thread sweep (see README.md)
+#   results/mimalloc-bench-allt.csv          mimalloc-bench 'allt' suite results
+#   results/mimalloc-bench-allt-windows.csv  the 'allt' benchmarks that build on
+#                                            Windows (see windows/README.md)
 #
 # Allocators that are more than SLOW_FACTOR times slower than rpmalloc on a
 # given test (or, for the rptest sweep, on average across thread counts) are
@@ -69,7 +71,9 @@ ALLOC_LABEL = {
 }
 
 
-def alloc_label(name):
+def alloc_label(name, labels=None):
+    if labels and name in labels:
+        return labels[name]
     return ALLOC_LABEL.get(name, name)
 
 
@@ -167,8 +171,8 @@ def plot_rptest():
 FAIL_LIMIT = 2
 
 
-def read_allt():
-    path = os.path.join(resultdir, "mimalloc-bench-allt.csv")
+def read_allt(filename):
+    path = os.path.join(resultdir, filename)
     results = {}  # test -> alloc -> (time, rss_mib)
     fail_count = {}  # alloc -> number of failed benchmarks
     with open(path) as f:
@@ -208,16 +212,16 @@ def read_allt():
         for entries in results.values():
             entries.pop(alloc, None)
     if excluded:
-        print("allt: excluded (failed >{} benchmarks): {}".format(
-            FAIL_LIMIT, ", ".join("{} ({})".format(a, fail_count[a]) for a in excluded)))
+        print("{}: excluded (failed >{} benchmarks): {}".format(
+            filename, FAIL_LIMIT, ", ".join("{} ({})".format(a, fail_count[a]) for a in excluded)))
     isolated = sorted(a for a, n in fail_count.items() if 0 < n <= FAIL_LIMIT)
     if isolated:
-        print("allt: isolated failures dropped as data points: " + ", ".join(
+        print("{}: isolated failures dropped as data points: ".format(filename) + ", ".join(
             "{} ({})".format(a, fail_count[a]) for a in isolated))
     return results
 
 
-def filter_slow(results):
+def filter_slow(results, filename):
     # Drop, per test, any allocator more than SLOW_FACTOR times slower than the
     # baseline on that test. The baseline itself is always kept.
     dropped = []
@@ -230,12 +234,12 @@ def filter_slow(results):
                 dropped.append("{}/{}".format(test, alloc))
                 del entries[alloc]
     if dropped:
-        print("allt: omitted (>{:g}x slower than {}): {}".format(
-            SLOW_FACTOR, BASELINE, ", ".join(sorted(dropped))))
+        print("{}: omitted (>{:g}x slower than {}): {}".format(
+            filename, SLOW_FACTOR, BASELINE, ", ".join(sorted(dropped))))
     return results
 
 
-def plot_allt_grid(results, index, fmt, title, image):
+def plot_allt_grid(results, index, fmt, title, image, labels=None):
     tests = sorted(results.keys())
     cols = 3
     rows = (len(tests) + cols - 1) // cols
@@ -243,7 +247,7 @@ def plot_allt_grid(results, index, fmt, title, image):
     for iplot, test in enumerate(tests):
         ax = axes[iplot // cols][iplot % cols]
         entries = sorted(results[test].items(), key=lambda kv: kv[1][index])
-        names = [alloc_label(name) for name, _ in entries]
+        names = [alloc_label(name, labels) for name, _ in entries]
         values = [value[index] for _, value in entries]
         bar_colors = ["#202020" if name == "rp" else "#5a9bd4" for name, _ in entries]
         ax.barh(range(len(names)), values, color=bar_colors)
@@ -266,7 +270,16 @@ def plot_allt_grid(results, index, fmt, title, image):
 if __name__ == "__main__":
     plot_rptest()
     # The per-test grids drop allocators beyond SLOW_FACTOR for readability.
-    results = filter_slow(read_allt())
+    filename = "mimalloc-bench-allt.csv"
+    results = filter_slow(read_allt(filename), filename)
     plot_allt_grid(results, 0, "{:.2f}", "mimalloc-bench allt, elapsed time in seconds (lower is better)", "allt-time.png")
     plot_allt_grid(results, 1, "{:.0f}", "mimalloc-bench allt, peak resident memory in MiB (lower is better)", "allt-rss.png")
+    # On Windows the system allocator is the Windows heap of the C runtime, not glibc
+    filename = "mimalloc-bench-allt-windows.csv"
+    windows_labels = {"sys": "Windows heap"}
+    results = filter_slow(read_allt(filename), filename)
+    plot_allt_grid(results, 0, "{:.2f}", "mimalloc-bench allt on Windows, elapsed time in seconds (lower is better)",
+                   "allt-windows-time.png", windows_labels)
+    plot_allt_grid(results, 1, "{:.0f}", "mimalloc-bench allt on Windows, peak working set in MiB (lower is better)",
+                   "allt-windows-rss.png", windows_labels)
     print("graphs written to", imagedir)
