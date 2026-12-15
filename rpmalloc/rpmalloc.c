@@ -1195,16 +1195,17 @@ static const uint32_t global_page_units[4] = {1, MEDIUM_SMALL_PAGE_SIZE / SMALL_
                                               LARGE_PAGE_SIZE / SMALL_PAGE_SIZE};
 
 //! Page types whose mappings are advised to be backed by transparent huge pages when mapped, PAGE_HUGE for huge
-//  block mappings. Only huge block mappings are: small page spans are advised once their heap uses more than their
-//  first huge page, and spans of the other page types hold the partially used pages of the larger size classes, where
-//  huge pages would make the whole huge page of each partially used page resident
+//  block mappings, also in mode "madvise" without enable_thp. Only huge block mappings are: small page spans are
+//  advised once their heap uses more than their first huge page, with enable_thp or in mode "always", and spans of
+//  the other page types hold the partially used pages of the larger size classes, where huge pages would make the
+//  whole huge page of each partially used page resident
 static uint32_t global_thp_mask;
 
 //! Page types of span mappings advised against huge pages when mapped, in system mode "always". Small page spans
 //  are advised for huge pages again once their heap uses more than their first huge page
 static uint32_t global_thp_nohuge_mask;
-//! Set if the system backs huge block mappings advised for transparent huge pages, whether or not enable_thp is set,
-//  for heaps whose huge page mode is RPMALLOC_HUGE_PAGES_ON
+//! Set if the system backs huge block mappings advised for transparent huge pages, whether or not enable_thp is set.
+//  Huge blocks then get huge pages by default, and for heaps whose huge page mode is RPMALLOC_HUGE_PAGES_ON
 static int os_thp_capable;
 //! Set if the system backs every mapping not advised otherwise by transparent huge pages (mode "always")
 static int os_thp_always;
@@ -1304,8 +1305,8 @@ thp_advise_small_span(span_t* span) {
 
 //! Set if huge pages are enabled, requested with enable_huge_pages and supported by the system
 static int os_huge_pages;
-//! Set if transparent huge pages are used (Linux/Android): without huge pages or disable_thp, the system mode is
-//  "always", or "madvise" with enable_thp
+//! Set if transparent huge pages are used for small page spans as well as huge blocks (Linux/Android): without huge
+//  pages or disable_thp, the system mode is "always", or "madvise" with enable_thp
 static int os_thp;
 //! Size of a transparent huge page
 static size_t os_thp_size;
@@ -7094,6 +7095,10 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 			    ~global_thp_mask;
 		size_t thp_page = os_thp_size / SMALL_PAGE_SIZE;
 		global_thp_small_page = (thp_page > SPAN_SMALL_FIRST_PAGE) ? (uint32_t)thp_page : SPAN_SMALL_FIRST_PAGE;
+	} else if (os_thp_capable) {
+		// Mode "madvise" without enable_thp: huge blocks still get huge pages, which cost little memory as their
+		// mappings are rounded up to whole huge pages only by at most an eighth of their size
+		global_thp_mask |= (1U << PAGE_HUGE);
 	}
 
 	const uint32_t page_free_overflow_default[4] = {16, 8, 4, 2};

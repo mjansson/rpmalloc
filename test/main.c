@@ -2139,11 +2139,12 @@ test_heap_huge_pages(void) {
 		return test_fail("Mapping of huge block not found");
 	if (!test_has_vm_flag(flags, "hg"))
 		return test_fail("Huge block of a heap with huge pages on not advised");
+	// Huge blocks get huge pages by default in mode "madvise", also without enable_thp
 	void* plain = rpmalloc_heap_alloc(default_heap, 16 * mib);
 	if (!plain || !test_vm_flags(plain, flags, sizeof(flags)))
 		return test_fail("Allocation failed");
-	if (test_has_vm_flag(flags, "hg") || test_has_vm_flag(flags, "nh"))
-		return test_fail("Huge block of a heap with the default mode advised");
+	if (!test_has_vm_flag(flags, "hg"))
+		return test_fail("Huge block of a heap with the default mode not advised");
 	rpmalloc_heap_free(default_heap, plain);
 
 #if !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
@@ -2164,7 +2165,7 @@ test_heap_huge_pages(void) {
 	void* back = rpmalloc_heap_alloc(huge_heap, 16 * mib);
 	if (!back)
 		return test_fail("Allocation failed");
-	if ((back == other) || (back == plain))
+	if (back == other)
 		return test_fail("Cached mapping without huge pages reused by a heap with huge pages on");
 	if (!test_vm_flags(back, flags, sizeof(flags)) || !test_has_vm_flag(flags, "hg"))
 		return test_fail("Huge block of a heap with huge pages on not advised");
@@ -7751,6 +7752,29 @@ test_interface_copy(void) {
 	return 0;
 }
 
+//! Set if huge blocks may use transparent huge pages: with enable_thp, and on Linux unless explicit huge pages are
+//  in use, disable_thp is set or the system mode is "never", as huge blocks then get huge pages by default
+static int
+test_huge_thp(void) {
+	const rpmalloc_config_t* config = rpmalloc_config();
+	if (config->enable_thp)
+		return 1;
+#if defined(__linux__)
+	if (config->enable_huge_pages || config->disable_thp)
+		return 0;
+	char thp_state[128] = {0};
+	int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY);
+	if (fd >= 0) {
+		ssize_t got = read(fd, thp_state, sizeof(thp_state) - 1);
+		(void)got;
+		close(fd);
+	}
+	return !strstr(thp_state, "[never]");
+#else
+	return 0;
+#endif
+}
+
 //! Check the huge allocation statistics are back at the given value once the test has freed its huge blocks, so
 //  reuse, growth and shrinking in place account the same committed bytes as the free
 //! Largest usable size of a huge block beyond its request: the page size, or with transparent huge pages in use a
@@ -7759,7 +7783,7 @@ static size_t
 test_huge_slack(void) {
 	size_t page_size = rpmalloc_config()->page_size;
 	size_t thp_size = 2 * 1024 * 1024;
-	return (rpmalloc_config()->enable_thp && (thp_size > page_size)) ? thp_size : page_size;
+	return (test_huge_thp() && (thp_size > page_size)) ? thp_size : page_size;
 }
 
 static int
