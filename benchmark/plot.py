@@ -177,14 +177,13 @@ def read_allt():
             if not line or line.startswith("#"):
                 continue
             fields = line.split()
-            # A failed run is recorded by the timing wrapper with an empty
-            # elapsed column (so the row has fewer fields than a success), or
-            # with a zero elapsed time - the allocator crashed before doing any
-            # work. A crash can also produce a short nonzero elapsed time but
-            # zero user+sys CPU time (the process died before running the
-            # workload, e.g. rocksdb under mallocng exits immediately with an
-            # empty report). Treat all of these as failures rather than letting
-            # a crashed allocator masquerade as the fastest/smallest result.
+            # A failed run is recorded as a row with only the benchmark and
+            # allocator (so the row has fewer fields than a success). Older
+            # captures also recorded one with a zero elapsed time, or with a
+            # short elapsed time but zero user+sys CPU time (the process died
+            # before running the workload). Treat all of these as failures
+            # rather than letting a failed allocator masquerade as the
+            # fastest/smallest result.
             if len(fields) < 8:
                 if len(fields) >= 2:
                     fail_count[fields[1]] = fail_count.get(fields[1], 0) + 1

@@ -21,10 +21,9 @@ graphs shown in the [README](../README.md) and [BENCHMARKS](../BENCHMARKS.md) do
 All result files are complete and unfiltered. For readability the graphs omit allocators
 that are more than 4x slower than rpmalloc on a given benchmark (for the rptest sweep, on
 average across the thread counts), and drop allocators that failed many benchmarks entirely;
-this filtering happens in `plot.py`, not in the data. In the `allt` data a benchmark an
-allocator crashed on is recorded with a zero or blank elapsed time, or with zero user+sys CPU
-time when it died before doing any work; `plot.py` treats both as failures rather than
-instant results.
+this filtering happens in `plot.py`, not in the data. In the `allt` data a run that failed is
+recorded as a row with only the benchmark and allocator; `plot.py` treats it as a failure
+rather than an instant result.
 
 ```
 python3 plot.py
@@ -72,6 +71,6 @@ Those runs were repeated, and are recorded with their exit codes in
 ## mimalloc-bench allt
 
 The `allt` graphs (`images/allt-time.png` and `images/allt-rss.png`) come from
-`results/mimalloc-bench-allt.csv`, which was not rerun with the rptest sweep. See
+`results/mimalloc-bench-allt.csv`, a separate run on the same machine. See
 [BENCHMARKS.md](../BENCHMARKS.md) for the `allt` run, its machine configuration, the
 allocator list and versions, and instructions for regenerating the underlying data.
