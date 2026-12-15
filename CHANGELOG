@@ -1,5 +1,13 @@
 2.1.0
 
+Medium pages start their blocks a cache color offset past the page start. Medium size classes are
+multiples of 1KiB and their pages are aligned to their size, so every medium block started at one of
+four offsets within a memory page, and the block starts of all pages and threads competed for four of
+the 64 sets of a typical L1 data cache, shared by the hardware threads of a core. With more threads
+than cores this made medium block heavy workloads up to 30% slower, and their speed bimodal from run
+to run. Medium blocks are now aligned to 64 bytes, larger alignments of medium sizes are
+over-allocated and realigned within the block. Disabled with ENABLE_CACHE_COLORING=0.
+
 Page fields written by the owning thread no longer share a cache line with the cross-thread free
 list, and the malloc, free, calloc, realloc and usable size entry points are cache line aligned.
 Removes speed swings of up to 12% caused by code placement.
