@@ -1118,6 +1118,165 @@ test_superalign(void) {
 	return 0;
 }
 
+#ifndef ENABLE_CACHE_COLORING
+#define ENABLE_CACHE_COLORING 1
+#endif
+
+typedef struct cache_color_free_arg_t {
+	void** blocks;
+	size_t count;
+} cache_color_free_arg_t;
+
+static void
+cache_color_free_thread(void* argp) {
+	cache_color_free_arg_t* arg = argp;
+	rpmalloc_thread_initialize();
+	for (size_t iblock = 0; iblock < arg->count; ++iblock)
+		rpfree(arg->blocks[iblock]);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+//! Fill a block with a pattern from its index
+static void
+cache_color_fill(unsigned char* block, size_t size, size_t index) {
+	memset(block, (int)(index & 0xff), size);
+}
+
+static int
+cache_color_check(const unsigned char* block, size_t size, size_t index) {
+	for (size_t ibyte = 0; ibyte < size; ++ibyte) {
+		if (block[ibyte] != (unsigned char)(index & 0xff))
+			return 1;
+	}
+	return 0;
+}
+
+//! Medium pages start their blocks a cache color offset past the page start, which spreads the blocks of a size class
+//  that is a multiple of the memory page over the offsets within a memory page, keeping them aligned to 64 bytes.
+//  Aligned allocations above 64 bytes of sizes in medium pages are realigned within an over-allocated block: they keep
+//  their alignment and content through realloc, report the usable size from the pointer, and are freed from the
+//  allocating thread, from another thread and from a first class heap
+static int
+test_cache_color(void) {
+	rpmalloc_initialize(0);
+
+	enum { color_blocks = 1024 };
+	void** blocks = rpmalloc(sizeof(void*) * color_blocks);
+	size_t offset_seen[64] = {0};
+	size_t offset_count = 0;
+	for (size_t iblock = 0; iblock < color_blocks; ++iblock) {
+		blocks[iblock] = rpmalloc(16384);
+		if (!blocks[iblock])
+			return test_fail("Medium block allocation failed");
+		uintptr_t offset = (uintptr_t)blocks[iblock] & 4095;
+		if (offset & 63)
+			return test_fail("Medium block not aligned to a cache line");
+		if (!offset_seen[offset / 64]++)
+			++offset_count;
+	}
+	for (size_t iblock = 0; iblock < color_blocks; ++iblock)
+		rpfree(blocks[iblock]);
+#if ENABLE_CACHE_COLORING
+	if (offset_count < 2)
+		return test_fail("Medium blocks of 16KiB all start at the same offset within a memory page");
+#else
+	if (offset_count != 1)
+		return test_fail("Medium blocks start past the page start without cache coloring");
+#endif
+
+	static const size_t alignments[] = {128, 256, 1024, 4096, 16384, 65536};
+	static const size_t sizes[] = {4097, 5000, 8192, 12345, 16384, 40000, 100000, 200000};
+	enum { live_blocks = 128 };
+	void** live = rpmalloc(sizeof(void*) * live_blocks);
+	size_t* live_size = rpmalloc(sizeof(size_t) * live_blocks);
+	for (size_t ialign = 0; ialign < sizeof(alignments) / sizeof(alignments[0]); ++ialign) {
+		size_t alignment = alignments[ialign];
+		for (size_t isize = 0; isize < sizeof(sizes) / sizeof(sizes[0]); ++isize) {
+			for (size_t iblock = 0; iblock < live_blocks; ++iblock) {
+				size_t size = sizes[isize] + (iblock * 7);
+				unsigned char* block = rpaligned_alloc(alignment, size);
+				if (!block || ((uintptr_t)block & (alignment - 1)))
+					return test_fail("Aligned allocation of a medium size not aligned");
+				if (rpmalloc_usable_size(block) < size)
+					return test_fail("Aligned allocation of a medium size has a too small usable size");
+				cache_color_fill(block, size, iblock);
+				live[iblock] = block;
+				live_size[iblock] = size;
+			}
+			for (size_t iblock = 0; iblock < live_blocks; ++iblock) {
+				if (cache_color_check(live[iblock], live_size[iblock], iblock))
+					return test_fail("Aligned allocations of a medium size overlap");
+			}
+			// Grow every fourth block and shrink every fourth, which must keep the content
+			for (size_t iblock = 0; iblock < live_blocks; iblock += 2) {
+				size_t new_size = (iblock & 2) ? (live_size[iblock] / 2) : (live_size[iblock] + 3000);
+				unsigned char* block = rprealloc(live[iblock], new_size);
+				if (!block)
+					return test_fail("Reallocation of an aligned block failed");
+				size_t kept = (new_size < live_size[iblock]) ? new_size : live_size[iblock];
+				if (cache_color_check(block, kept, iblock))
+					return test_fail("Reallocation of an aligned block lost its content");
+				cache_color_fill(block, new_size, iblock);
+				live[iblock] = block;
+				live_size[iblock] = new_size;
+			}
+			// Free half of the blocks from another thread, the rest here
+			cache_color_free_arg_t free_arg = {live, live_blocks / 2};
+			thread_arg targ = {cache_color_free_thread, &free_arg};
+			uintptr_t thread = thread_run(&targ);
+			for (size_t iblock = live_blocks / 2; iblock < live_blocks; ++iblock) {
+				if (cache_color_check(live[iblock], live_size[iblock], iblock))
+					return test_fail("Aligned allocations of a medium size overlap");
+				rpfree(live[iblock]);
+			}
+			thread_join(thread);
+			// The pages now take the generic free path, blocks of the same sizes must still allocate and free
+			for (size_t iblock = 0; iblock < live_blocks; ++iblock) {
+				live[iblock] = rpmalloc(sizes[isize]);
+				if (!live[iblock])
+					return test_fail("Allocation after aligned allocations failed");
+				cache_color_fill(live[iblock], sizes[isize], iblock);
+			}
+			for (size_t iblock = 0; iblock < live_blocks; ++iblock) {
+				if (cache_color_check(live[iblock], sizes[isize], iblock))
+					return test_fail("Allocations after aligned allocations overlap");
+				rpfree(live[iblock]);
+			}
+		}
+	}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	for (size_t iblock = 0; iblock < live_blocks; ++iblock) {
+		size_t size = 9000 + (iblock * 13);
+		unsigned char* block = rpmalloc_heap_aligned_alloc(heap, 4096, size);
+		if (!block || ((uintptr_t)block & 4095))
+			return test_fail("First class heap aligned allocation of a medium size not aligned");
+		cache_color_fill(block, size, iblock);
+		live[iblock] = block;
+		live_size[iblock] = size;
+	}
+	for (size_t iblock = 0; iblock < live_blocks; ++iblock) {
+		if (cache_color_check(live[iblock], live_size[iblock], iblock))
+			return test_fail("First class heap aligned allocations of a medium size overlap");
+		if (iblock & 1)
+			rpmalloc_heap_free(heap, live[iblock]);
+	}
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+#endif
+
+	rpfree(live_size);
+	rpfree(live);
+	rpfree(blocks);
+	rpmalloc_finalize();
+
+	printf("Cache color tests passed\n");
+
+	return 0;
+}
+
 typedef struct allocator_thread_arg_t {
 	unsigned int loops;
 	unsigned int passes;  // max 4096
@@ -10839,6 +10998,8 @@ test_run(int argc, char** argv) {
 	if (test_alignment_invalid())
 		return -1;
 	if (test_superalign())
+		return -1;
+	if (test_cache_color())
 		return -1;
 	if (test_aligned_realloc_huge())
 		return -1;

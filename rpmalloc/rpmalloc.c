@@ -164,6 +164,11 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 //! Enable committing memory on demand and decommitting unused pages
 #define ENABLE_DECOMMIT 1
 #endif
+#ifndef ENABLE_CACHE_COLORING
+//! Start the blocks of medium pages a number of cache lines past the page start, taken from a hash of the page
+//  address, so the block starts of different pages spread over the cache sets (see page_set_cache_color)
+#define ENABLE_CACHE_COLORING 1
+#endif
 #ifndef ENABLE_DYNAMIC_LINK
 //! Build as a dynamic library, on Windows initializing and finalizing the allocator and threads in DllMain
 #define ENABLE_DYNAMIC_LINK 0
@@ -269,6 +274,17 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 //  page structures when mapped
 #define SPAN_METADATA_COMMIT_CHUNK (64 * 1024)
 #define SPAN_METADATA_COMMIT_INITIAL (SPAN_PAGE_ARRAY_OFFSET + SPAN_METADATA_COMMIT_CHUNK)
+
+//! Cache colors of medium pages. The blocks of a medium page start a whole number of cache color steps past the page
+//  start, below PAGE_COLOR_COUNT steps, which spreads the block starts of different pages over the cache sets indexed
+//  by the address bits within a memory page. Medium size classes are multiples of 1KiB, so without an offset every
+//  medium block starts in one of four of the 64 sets of a typical 32KiB 8-way L1 data cache (see
+//  page_set_cache_color). The step is the alignment every block keeps, which aligned allocations rely on
+#define PAGE_COLOR_STEP 64
+#define PAGE_COLOR_COUNT 64
+//! Pages of at least this many blocks give up their last block for a color past the space left after it, at most a
+//  thirty-second of the page. Pages of fewer blocks only take colors in that space
+#define PAGE_COLOR_DROP_MIN_BLOCKS 32
 
 ////////////
 ///
@@ -710,7 +726,8 @@ struct block_t {
 };
 
 //! A page holds blocks of one size class. The page structures are packed in the span metadata, not stored in the
-//  pages, so the structures of different pages do not map to the same cache sets and blocks start at the page start.
+//  pages, so the structures of different pages do not map to the same cache sets and blocks start at the page start,
+//  or for a medium page a cache color offset past it (see page_set_cache_color).
 //  The first cache line holds the fields the owner writes on every local free and refill, the second the fields
 //  cross-thread frees read and the thread free list they write, so neither takes the line from the other on a free
 struct page_t {
@@ -762,7 +779,9 @@ struct page_t {
 	//! Blocks freed by other threads: the head offset from block_start in the low 32 bits, the count in the next 30,
 	//  then the THREAD_FREE_QUEUED and THREAD_FREE_FULL flags
 	atomic_ullong thread_free;
-	//! Start of the page memory and its first block, next to the thread free list coded as offsets from it
+	//! First block of the page, at the page memory start or a cache color offset past it, next to the thread free list
+	//  coded as offsets from it. The page memory start is block_start rounded down to PAGE_COLOR_STEP *
+	//  PAGE_COLOR_COUNT (see page_memory_start)
 	block_t* block_start;
 	heap_t* heap;
 	uint32_t block_size;
@@ -782,6 +801,12 @@ struct page_t {
 	//! Orphan list holding the page, PAGE_ORPHAN_LIST_PARTIAL or PAGE_ORPHAN_LIST_EMPTY, or zero. Read and written
 	//  only under the orphan lock, the orphan lists link their pages both ways through next and prev
 	uint8_t orphan_list;
+	//! Set once the page handed out a block realigned past its start for an aligned allocation (see
+	//  heap_allocate_block_aligned_colored), until the page takes a size class again. Frees into the page then take
+	//  the generic free path, which finds the block start, and the page fast free key stays PAGE_KEY_GENERIC. Set by
+	//  the owner while other threads free into the page, so atomic, relaxed as a realigned block reaches another
+	//  thread only after the allocation that set it
+	atomic_uchar has_realigned;
 	//! Next page in the pending page list of the heap, written by the thread queueing the page
 	page_t* pending_next;
 };
@@ -989,6 +1014,9 @@ _Static_assert((SPAN_PAGE_ARRAY_OFFSET + ((SPAN_SIZE / MEDIUM_SMALL_PAGE_SIZE) *
 _Static_assert((RPMALLOC_MAX_ALIGNMENT <= (SPAN_HEAD_SLOT_COUNT << SPAN_SLOT_SHIFT)),
                "Huge block span head slots do not cover the largest alignment");
 _Static_assert(HUGE_HEADER_SIZE <= (SPAN_HEAD_SLOT_COUNT << SPAN_SLOT_SHIFT), "Huge block span header too large");
+_Static_assert(!(PAGE_COLOR_STEP & (PAGE_COLOR_STEP - 1)) && !(PAGE_COLOR_COUNT & (PAGE_COLOR_COUNT - 1)) &&
+                   ((PAGE_COLOR_STEP * PAGE_COLOR_COUNT) <= SMALL_PAGE_SIZE) && (PAGE_COLOR_STEP >= SMALL_GRANULARITY),
+               "Cache color offsets must stay in the first slot of a page and keep the block alignment");
 _Static_assert(((SMALL_PAGE_SIZE >> SPAN_SLOT_SHIFT) == 1) &&
                    ((MEDIUM_SMALL_PAGE_SIZE >> SPAN_SLOT_SHIFT) == (1 << (2 + (2 * PAGE_MEDIUM_SMALL)))) &&
                    ((MEDIUM_LARGE_PAGE_SIZE >> SPAN_SLOT_SHIFT) == (1 << (2 + (2 * PAGE_MEDIUM_LARGE)))) &&
@@ -2132,6 +2160,22 @@ page_key(heap_t* heap) {
 	return (uintptr_t)heap | 1;
 }
 
+//! Fast free key of a page the given heap owns and that takes the fast free path when not full. A page that handed out
+//  a realigned block keeps the generic key, so every free into it takes the generic path finding the block start
+static inline uintptr_t
+page_owner_key(page_t* page, heap_t* heap) {
+	return atomic_load_explicit(&page->has_realigned, memory_order_relaxed) ? PAGE_KEY_GENERIC : page_key(heap);
+}
+
+//! Start of the memory of a page that is not huge, below the first block by the cache color offset of a medium page.
+//  Pages are aligned to at least SMALL_PAGE_SIZE and the offset is below PAGE_COLOR_STEP * PAGE_COLOR_COUNT. Commits,
+//  decommits and purges address the page memory from here, its commit size counts from here
+static inline void*
+page_memory_start(page_t* page) {
+	rpmalloc_assert(page->page_type != PAGE_HUGE, "Page memory start of a huge block page");
+	return (void*)((uintptr_t)page->block_start & ~(uintptr_t)((PAGE_COLOR_STEP * PAGE_COLOR_COUNT) - 1));
+}
+
 //! Set the fast free key in the slot table entries of every slot of the page: one for a small page, 16, 64 and 256
 //  for the larger page types
 static inline void
@@ -2197,7 +2241,7 @@ page_commit_extend(page_t* page, size_t end) {
 		commit_end = page_size;
 	++page->block_used;
 	int failed = span_memory_interface(page_get_span(page))
-	                 ->memory_commit(pointer_offset(page->block_start, commit_size), commit_end - commit_size);
+	                 ->memory_commit(pointer_offset(page_memory_start(page), commit_size), commit_end - commit_size);
 	--page->block_used;
 	if (failed)
 		return 1;
@@ -2229,6 +2273,13 @@ page_block(page_t* page, uint32_t block_index) {
 static inline uint32_t
 page_block_offset(page_t* page, block_t* block) {
 	return (uint32_t)pointer_diff(block, page->block_start);
+}
+
+//! Start of the block holding the address, for a pointer of an aligned allocation realigned past its block start
+static inline block_t*
+page_block_containing(page_t* page, void* ptr) {
+	uint32_t block_offset = page_block_offset(page, ptr);
+	return pointer_offset(ptr, -(int32_t)(block_offset % page->block_size));
 }
 
 //! Set in the thread free token of a full page, whose list is empty
@@ -2295,7 +2346,7 @@ page_decommit_memory_pages(page_t* page) {
 		return;
 	size_t commit_size = page->commit_size;
 	const rpmalloc_interface_t* memory_interface = span_memory_interface(page_get_span(page));
-	if (commit_size && (memory_interface->memory_decommit(page->block_start, commit_size) != 0))
+	if (commit_size && (memory_interface->memory_decommit(page_memory_start(page), commit_size) != 0))
 		return;
 	page_set_decommitted(page, memory_interface);
 }
@@ -2394,7 +2445,7 @@ page_full_to_available(page_t* page) {
 		head->prev = page;
 	heap->page_available[page->size_class] = page;
 	page->is_full = 0;
-	page_set_key(page, page_key(heap));
+	page_set_key(page, page_owner_key(page, heap));
 	unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	atomic_store_explicit(&page->thread_free, token & THREAD_FREE_QUEUED, memory_order_release);
 }
@@ -2780,7 +2831,7 @@ static NOINLINE ENTRY_ALIGNED void*
 page_initialize_blocks(page_t* page) {
 	rpmalloc_assert(page->block_initialized < page->block_count, "Block initialization internal failure");
 #if ENABLE_DECOMMIT
-	size_t block_end = ((size_t)page->block_initialized + 1) * page->block_size;
+	size_t block_end = (size_t)pointer_diff(page_block(page, page->block_initialized + 1), page_memory_start(page));
 	if (UNEXPECTED(block_end > page->commit_size) && (page_commit_extend(page, block_end) != 0))
 		return 0;
 #endif
@@ -3655,6 +3706,8 @@ SPAN_DEALLOCATE_BLOCK(page_t* page, void* block) {
 		span_deallocate_huge(page_get_span(page));
 		return;
 	}
+	if (UNEXPECTED(atomic_load_explicit(&page->has_realigned, memory_order_relaxed)))
+		block = page_block_containing(page, block);
 
 	int is_thread_local = page_is_thread_heap(page);
 	if (EXPECTED(is_thread_local != 0)) {
@@ -4382,12 +4435,13 @@ heap_retired_decommit(heap_t* heap, page_t* chain) {
 		size_t page_size = page_get_size(first);
 		page_t* last = first;
 		while (last->next && (last->commit_size == page_size) &&
-		       (pointer_offset(last->block_start, page_size) == last->next->block_start))
+		       (pointer_offset(page_memory_start(last), page_size) == page_memory_start(last->next)))
 			last = last->next;
 		page_t* next = last->next;
-		size_t size = (size_t)pointer_diff(pointer_offset(last->block_start, last->commit_size), first->block_start);
+		void* start = page_memory_start(first);
+		size_t size = (size_t)pointer_diff(pointer_offset(page_memory_start(last), last->commit_size), start);
 		const rpmalloc_interface_t* memory_interface = span_memory_interface(page_get_span(first));
-		if (!size || (memory_interface->memory_decommit(first->block_start, size) == 0)) {
+		if (!size || (memory_interface->memory_decommit(start, size) == 0)) {
 			for (page_t* page = first; page != next; page = page->next)
 				page_set_decommitted(page, memory_interface);
 		}
@@ -4589,12 +4643,13 @@ heap_page_free_decommit_batch(heap_t* heap, uint32_t page_type, page_t** batch, 
 		size_t page_size = page_get_size(first);
 		uint32_t ilast = ifirst;
 		while (((ilast + 1) < count) && (batch[ilast]->commit_size == page_size) &&
-		       (pointer_offset(batch[ilast]->block_start, page_size) == batch[ilast + 1]->block_start))
+		       (pointer_offset(page_memory_start(batch[ilast]), page_size) == page_memory_start(batch[ilast + 1])))
 			++ilast;
 		page_t* last = batch[ilast];
-		size_t size = (size_t)pointer_diff(pointer_offset(last->block_start, last->commit_size), first->block_start);
+		void* start = page_memory_start(first);
+		size_t size = (size_t)pointer_diff(pointer_offset(page_memory_start(last), last->commit_size), start);
 		const rpmalloc_interface_t* memory_interface = span_memory_interface(page_get_span(first));
-		if (size && (memory_interface->memory_decommit(first->block_start, size) != 0))
+		if (size && (memory_interface->memory_decommit(start, size) != 0))
 			return ifirst;
 		for (uint32_t ipage = ifirst; ipage <= ilast; ++ipage) {
 			page_set_decommitted(batch[ipage], memory_interface);
@@ -5242,7 +5297,7 @@ heap_adopt_orphan_page(heap_t* heap, page_t* page) {
 	if (head)
 		head->prev = page;
 	heap->page_available[size_class] = page;
-	page_set_key(page, page_key(heap));
+	page_set_key(page, page_owner_key(page, heap));
 	unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	test_yield_point();
 	while (!atomic_compare_exchange_weak_explicit(&page->thread_free, &token, token & ~THREAD_FREE_QUEUED,
@@ -5340,11 +5395,49 @@ heap_release_trim(heap_t* heap) {
 	heap_release(heap, now, empty);
 }
 
+#if ENABLE_CACHE_COLORING
+//! Start the blocks of a medium page a cache color offset past the page start. Medium size classes are multiples of
+//  1KiB and medium pages are aligned to their size, so without the offset every medium block starts at one of four
+//  offsets within a memory page. The block headers and the first lines that calloc and memset write of the medium
+//  blocks of all pages and threads then compete for four of the 64 sets of a 32KiB 8-way L1 data cache, shared by the
+//  hardware threads of a core. The color, a multiple of PAGE_COLOR_STEP below PAGE_COLOR_STEP * PAGE_COLOR_COUNT, is
+//  taken from a hash of the page address, so a page takes the same color each time it takes a size class. It uses the
+//  space past the last block, or the last block of a page of at least PAGE_COLOR_DROP_MIN_BLOCKS blocks, which covers
+//  any color as medium blocks are larger. A page of fewer blocks only takes a color within the space past its last
+//  block. Small pages, whose block sizes mostly spread over the sets, and large pages of a few large blocks are not
+//  colored
+static void
+page_set_cache_color(page_t* page) {
+	void* memory = page_memory_start(page);
+	page->block_start = memory;
+	if ((page->page_type != PAGE_MEDIUM_SMALL) && (page->page_type != PAGE_MEDIUM_LARGE))
+		return;
+	uint32_t block_size = page->block_size;
+	uint32_t space = (uint32_t)(page_get_size(page) - ((size_t)page->block_count * block_size));
+	uint32_t hash = (uint32_t)(((uintptr_t)memory >> MEDIUM_SMALL_PAGE_SIZE_SHIFT) * 2654435761U);
+	uint32_t color = ((hash >> 16) & (PAGE_COLOR_COUNT - 1)) * PAGE_COLOR_STEP;
+	if (color > space) {
+		if (page->block_count >= PAGE_COLOR_DROP_MIN_BLOCKS) {
+			rpmalloc_assert(block_size > ((PAGE_COLOR_COUNT - 1) * PAGE_COLOR_STEP), "Medium block smaller than a color");
+			--page->block_count;
+		} else {
+			uint32_t color_limit = space & ~(uint32_t)(PAGE_COLOR_STEP - 1);
+			color = (color_limit != 0) ? (color % (color_limit + PAGE_COLOR_STEP)) : 0;
+		}
+	}
+	page->block_start = pointer_offset(memory, color);
+}
+#endif
+
 static inline void
 heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	page->size_class = (uint16_t)size_class;
 	page->block_size = global_size_class[size_class].block_size;
 	page->block_count = global_size_class[size_class].block_count;
+	atomic_store_explicit(&page->has_realigned, 0, memory_order_relaxed);
+#if ENABLE_CACHE_COLORING
+	page_set_cache_color(page);
+#endif
 	page->block_used = 0;
 	page->block_initialized = 0;
 	page->local_free = 0;
@@ -5356,7 +5449,7 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	page->heap_first_class = (heap->first_class != 0);
 #endif
 	page->heap = heap;
-	page_set_key(page, page_key(heap));
+	page_set_key(page, page_owner_key(page, heap));
 	page_t* head = heap->page_available[size_class];
 	page->next = head;
 	page->prev = head ? head->prev : page;
@@ -5368,7 +5461,7 @@ heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
 	// Memory released with MADV_FREE_REUSABLE must be marked for reuse before it is written again
 	if (UNEXPECTED(page->is_purged)) {
 		page->is_purged = 0;
-		os_mpurge_reuse(page->block_start, page->commit_size);
+		os_mpurge_reuse(page_memory_start(page), page->commit_size);
 	}
 #endif
 	page_commit_memory_pages(page);
@@ -5932,16 +6025,42 @@ aligned_calloc_overflow(size_t alignment) {
 	return 0;
 }
 
+#if ENABLE_CACHE_COLORING
+//! Allocate a block aligned to more than PAGE_COLOR_STEP whose size class is in a medium page. Medium pages start their
+//  blocks a cache color offset past the page start, so their blocks are only aligned to PAGE_COLOR_STEP, and the
+//  block is over-allocated by the alignment less that and realigned. The page is marked as having handed out a
+//  realigned block and gets the generic fast free key, so frees into it find the block start (see
+//  page_block_containing). Zeroing covers the whole over-allocation from the block start. The over-allocation may
+//  take a large page, whose blocks are aligned to their size class, or a huge block, whose free path finds its start
+static NOINLINE RPMALLOC_ALLOCATOR void*
+heap_allocate_block_aligned_colored(heap_t* heap, size_t alignment, size_t size, unsigned int zero) {
+	size_t total = size + alignment - PAGE_COLOR_STEP;
+	void* block = heap_allocate_block(heap, total, zero ? total : 0);
+	if (UNEXPECTED(block == 0))
+		return 0;
+	void* aligned_block = (void*)(((uintptr_t)block + (alignment - 1)) & ~(uintptr_t)(alignment - 1));
+	if (aligned_block != block) {
+		page_t* page = block_get_page(block);
+		if ((page->page_type <= PAGE_LARGE) && !atomic_load_explicit(&page->has_realigned, memory_order_relaxed)) {
+			atomic_store_explicit(&page->has_realigned, 1, memory_order_relaxed);
+			page_set_key(page, PAGE_KEY_GENERIC);
+		}
+	}
+	return aligned_block;
+}
+#endif
+
 //! Allocate a block aligned to a power of two, zeroing the requested size if zero is set. An alignment of zero is no
 //  alignment, one that is not a power of two fails with EINVAL, as does one of RPMALLOC_MAX_ALIGNMENT or more, before
 //  the size is checked. The size rounded up to a multiple of the alignment, and at least the alignment, selects a class
 //  whose block size is a multiple of it: up to 1KiB every multiple of the granularity is a class, above that each
 //  power of two range has classes at multiples of a quarter of its lower bound, so a multiple of a larger alignment
 //  within the range is a class. Blocks are packed from a page start aligned to the page size, which is at least the
-//  block size, so the block is aligned without over-allocating and its page keeps the fast free path. A huge block
-//  starts HUGE_HEADER_SIZE past its span aligned mapping, aligned for any alignment up to that. Larger alignments of
-//  huge sizes, and sizes above HUGE_BLOCK_SIZE_LIMIT, which the rounding up could wrap around, go to
-//  heap_allocate_block_realigned
+//  block size, so the block is aligned without over-allocating and its page keeps the fast free path. Medium pages
+//  start their blocks a cache color offset past the page start, aligned to PAGE_COLOR_STEP, and a larger alignment of
+//  a size in a medium page takes heap_allocate_block_aligned_colored instead. A huge block starts HUGE_HEADER_SIZE
+//  past its span aligned mapping, aligned for any alignment up to that. Larger alignments of huge sizes, and sizes
+//  above HUGE_BLOCK_SIZE_LIMIT, which the rounding up could wrap around, go to heap_allocate_block_realigned
 static RPMALLOC_ALLOCATOR void*
 heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigned int zero) {
 	if (UNEXPECTED(alignment & (alignment - 1)))
@@ -5956,6 +6075,11 @@ heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigne
 		size_t aligned_size = (size + align_mask) & ~align_mask;
 		if (aligned_size < alignment)
 			aligned_size = alignment;
+#if ENABLE_CACHE_COLORING
+		if (UNEXPECTED((alignment > PAGE_COLOR_STEP) && (aligned_size > SMALL_BLOCK_SIZE_LIMIT) &&
+		               (aligned_size <= MEDIUM_LARGE_BLOCK_SIZE_LIMIT)))
+			return heap_allocate_block_aligned_colored(heap, alignment, size, zero);
+#endif
 		block_t* block = heap_allocate_block(heap, aligned_size, zero ? size : 0);
 		rpmalloc_assert(!((uintptr_t)block & align_mask), "Natural block alignment internal failure");
 		return block;
@@ -6164,10 +6288,14 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 	if (block) {
 		page_t* page = block_get_page(block);
 		if (EXPECTED(page->page_type <= PAGE_LARGE)) {
-			if ((size_t)page->block_size >= size)
+			// A realigned block of an aligned allocation has the space from the pointer to the end of its block
+			size_t usable_size = page->block_size;
+			if (UNEXPECTED(atomic_load_explicit(&page->has_realigned, memory_order_relaxed)))
+				usable_size = page->block_size - (page_block_offset(page, block) % page->block_size);
+			if (usable_size >= size)
 				return block;
 			if (!old_size)
-				old_size = page->block_size;
+				old_size = usable_size;
 		} else {
 			span_t* span = block_get_span(block);
 			void* block_start = pointer_offset(span, HUGE_HEADER_SIZE);
@@ -6542,12 +6670,14 @@ rpcalloc(size_t num, size_t size) {
 	return heap_allocate_block(heap, total, total);
 }
 
-//! A block of a page that still fits is kept without entering the heap
+//! A block of a page that still fits is kept without entering the heap. A page that handed out realigned blocks takes
+//  the heap path, which measures the space from the pointer to the end of its block
 extern inline RPMALLOC_ALLOCATOR ENTRY_ALIGNED void*
 rprealloc(void* ptr, size_t size) {
 	if (EXPECTED(ptr != 0)) {
 		page_t* page = block_get_page(ptr);
-		if (EXPECTED((page->page_type <= PAGE_LARGE) && ((size_t)page->block_size >= size)))
+		if (EXPECTED((page->page_type <= PAGE_LARGE) && ((size_t)page->block_size >= size) &&
+		             !atomic_load_explicit(&page->has_realigned, memory_order_relaxed)))
 			return ptr;
 	}
 	heap_t* heap = get_thread_heap();
@@ -7576,7 +7706,7 @@ page_trim_memory(page_t* page) {
 	if (!commit_size || (span_memory_interface(page_get_span(page))->memory_map != os_mmap) || os_huge_pages ||
 	    (page_get_size(page) < global_config.page_size))
 		return;
-	if (os_mpurge(page->block_start, commit_size) != 0)
+	if (os_mpurge(page_memory_start(page), commit_size) != 0)
 		return;
 #if defined(MADV_FREE_REUSE)
 	page->is_purged = 1;
