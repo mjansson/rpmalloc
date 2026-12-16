@@ -34,7 +34,7 @@ os.makedirs(imagedir, exist_ok=True)
 ALLOC_ORDER = [
     "sys", "rp", "mi", "mi2", "mi3", "je", "tc", "sn", "hd", "tbb", "sm",
     "scudo", "lt", "mng", "iso", "sn-sec", "hml", "hm", "ff", "gd", "sg",
-    "fg", "lf", "lp", "mesh", "nomesh", "yal", "rmalloc",
+    "lf", "lp", "mesh", "nomesh", "yal", "rmalloc",
 ]
 
 # Full allocator names keyed by the mimalloc-bench short name used in the data.
@@ -60,7 +60,6 @@ ALLOC_LABEL = {
     "hml": "hardened_malloc-light",
     "sg": "SlimGuard",
     "ff": "ffmalloc",
-    "fg": "FreeGuard",
     "gd": "Guarder",
     "mesh": "mesh",
     "nomesh": "mesh (no-mesh)",
@@ -239,6 +238,19 @@ def filter_slow(results, filename):
     return results
 
 
+def time_format(values):
+    # Three decimals where two would hide the differences between allocators: on the benchmarks
+    # whose fastest time is under a second, and where two different times round to one label
+    if not values:
+        return "{:.2f}"
+    labels = {}
+    for value in values:
+        labels.setdefault("{:.2f}".format(value), set()).add("{:.3f}".format(value))
+    if min(values) < 1.0 or any(len(times) > 1 for times in labels.values()):
+        return "{:.3f}"
+    return "{:.2f}"
+
+
 def plot_allt_grid(results, index, fmt, title, image, labels=None):
     tests = sorted(results.keys())
     cols = 3
@@ -249,6 +261,7 @@ def plot_allt_grid(results, index, fmt, title, image, labels=None):
         entries = sorted(results[test].items(), key=lambda kv: kv[1][index])
         names = [alloc_label(name, labels) for name, _ in entries]
         values = [value[index] for _, value in entries]
+        value_fmt = fmt(values) if callable(fmt) else fmt
         bar_colors = ["#202020" if name == "rp" else "#5a9bd4" for name, _ in entries]
         ax.barh(range(len(names)), values, color=bar_colors)
         ax.set_yticks(range(len(names)))
@@ -258,7 +271,7 @@ def plot_allt_grid(results, index, fmt, title, image, labels=None):
         ax.tick_params(axis="x", labelsize=7)
         ax.grid(True, axis="x", alpha=0.3)
         for ibar, value in enumerate(values):
-            ax.text(value, ibar, " " + fmt.format(value), va="center", fontsize=6)
+            ax.text(value, ibar, " " + value_fmt.format(value), va="center", fontsize=6)
     for iplot in range(len(tests), rows * cols):
         axes[iplot // cols][iplot % cols].axis("off")
     fig.suptitle(title, fontsize=13)
@@ -272,13 +285,13 @@ if __name__ == "__main__":
     # The per-test grids drop allocators beyond SLOW_FACTOR for readability.
     filename = "mimalloc-bench-allt.csv"
     results = filter_slow(read_allt(filename), filename)
-    plot_allt_grid(results, 0, "{:.2f}", "mimalloc-bench allt, elapsed time in seconds (lower is better)", "allt-time.png")
+    plot_allt_grid(results, 0, time_format, "mimalloc-bench allt, elapsed time in seconds (lower is better)", "allt-time.png")
     plot_allt_grid(results, 1, "{:.0f}", "mimalloc-bench allt, peak resident memory in MiB (lower is better)", "allt-rss.png")
     # On Windows the system allocator is the Windows heap of the C runtime, not glibc
     filename = "mimalloc-bench-allt-windows.csv"
     windows_labels = {"sys": "Windows heap"}
     results = filter_slow(read_allt(filename), filename)
-    plot_allt_grid(results, 0, "{:.2f}", "mimalloc-bench allt on Windows, elapsed time in seconds (lower is better)",
+    plot_allt_grid(results, 0, time_format, "mimalloc-bench allt on Windows, elapsed time in seconds (lower is better)",
                    "allt-windows-time.png", windows_labels)
     plot_allt_grid(results, 1, "{:.0f}", "mimalloc-bench allt on Windows, peak working set in MiB (lower is better)",
                    "allt-windows-rss.png", windows_labels)

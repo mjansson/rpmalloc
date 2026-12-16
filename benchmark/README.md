@@ -13,8 +13,10 @@ graphs shown in the [README](../README.md) and [BENCHMARKS](../BENCHMARKS.md) do
   hung and killed (exit code -9) ltalloc runs are recorded without results, followed by the
   repeated runs.
 - `results/mimalloc-bench-allt.csv` - the [mimalloc-bench](https://github.com/daanx/mimalloc-bench)
-  `allt` suite results, in the mimalloc-bench `benchres.csv` format
-  (`benchmark allocator elapsed rss user sys page-faults page-reclaims`).
+  `allt` suite results on Linux, each the mean of the runs that completed in five passes, in
+  the mimalloc-bench `benchres.csv` format (`benchmark allocator elapsed rss user sys
+  page-faults page-reclaims`), and `results/mimalloc-bench-allt-runs.csv` with every individual
+  run behind it.
 - `results/mimalloc-bench-allt-windows.csv` - the `allt` benchmarks that build natively on
   Windows, run on Windows, in the same format, and `results/mimalloc-bench-allt-windows-runs.csv`
   with every individual run behind it. [windows/README.md](windows/README.md) describes how they
@@ -26,9 +28,10 @@ graphs shown in the [README](../README.md) and [BENCHMARKS](../BENCHMARKS.md) do
 All result files are complete and unfiltered. For readability the graphs omit allocators
 that are more than 4x slower than rpmalloc on a given benchmark (for the rptest sweep, on
 average across the thread counts), and drop allocators that failed many benchmarks entirely;
-this filtering happens in `plot.py`, not in the data. In the `allt` data a run that failed is
-recorded as a row with only the benchmark and allocator; `plot.py` treats it as a failure
-rather than an instant result.
+this filtering happens in `plot.py`, not in the data. In the `allt` result files a row with
+only the benchmark and allocator is a benchmark that failed, on Linux in every pass and on
+Windows in any pass, and in `results/mimalloc-bench-allt-runs.csv` a failed run has empty
+fields; `plot.py` treats a failure as a missing result rather than an instant one.
 
 ```
 python3 plot.py
@@ -76,7 +79,7 @@ Those runs were repeated, and are recorded with their exit codes in
 ## mimalloc-bench allt
 
 The `allt` graphs (`images/allt-time.png` and `images/allt-rss.png`) come from
-`results/mimalloc-bench-allt.csv`, a separate run on the same machine. See
+`results/mimalloc-bench-allt.csv`, a separate run on the same machine as the rptest sweep. See
 [BENCHMARKS.md](../BENCHMARKS.md) for the `allt` run, its machine configuration, the
 allocator list and versions, and instructions for regenerating the underlying data.
 
