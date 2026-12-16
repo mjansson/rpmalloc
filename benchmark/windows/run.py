@@ -2,7 +2,8 @@
 # Run the mimalloc-bench 'allt' benchmarks that build on Windows (see build.py) for every
 # allocator, measuring each run as mimalloc-bench's bench.sh does with GNU time.
 #
-#   python run.py --workdir DIR --output results.csv [--runs-output runs.csv] [--passes 3]
+#   python run.py --workdir DIR --output results.csv [--runs-output runs.csv] [--passes 5]
+#   python run.py --from-runs runs.csv --output results.csv
 #
 # The commands and arguments are those of bench.sh, with N the number of logical processors.
 # For each run the elapsed wall clock time, the peak working set, the user and kernel CPU time
@@ -12,10 +13,13 @@
 #
 # Each pass runs every benchmark once per allocator, the allocators in turn for each benchmark,
 # with the allocator order rotated between passes. The results file holds, per benchmark and
-# allocator, the run with the median elapsed time, in the mimalloc-bench benchres.csv format;
-# the runs file holds every run.
+# allocator, each measure as the mean of the runs without its lowest and highest value (with
+# five passes, the mean of the middle three), in the mimalloc-bench benchres.csv format; the
+# runs file holds every run. With --from-runs the results file is written from an earlier runs
+# file, without running anything.
 
 import argparse
+import csv
 import ctypes
 import ctypes.wintypes as wt
 import os
@@ -145,23 +149,69 @@ def processor_name():
         return platform.processor()
 
 
-def median_run(runs):
-    ordered = sorted(runs, key=lambda r: r["elapsed"])
-    return ordered[(len(ordered) - 1) // 2]
+def trimmed_mean(values):
+    """The mean without the lowest and highest value, once there are at least three"""
+    ordered = sorted(values)
+    if len(ordered) >= 3:
+        ordered = ordered[1:-1]
+    return sum(ordered) / len(ordered)
+
+
+def read_runs(path):
+    """The runs and failures recorded in a runs file, and the number of passes"""
+    runs, failures, passes = {}, {}, 0
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            key = (row["benchmark"], row["allocator"])
+            passes = max(passes, int(row["pass"]))
+            if not row["elapsed_s"]:
+                failures.setdefault(key, []).append("exit code {}".format(row["exit_code"] or "none, timed out"))
+                continue
+            runs.setdefault(key, []).append({
+                "elapsed": float(row["elapsed_s"]), "wall": float(row["wall_s"]),
+                "rss_kib": int(row["peak_working_set_kib"]), "commit_kib": int(row["peak_commit_kib"]),
+                "user": float(row["user_s"]), "sys": float(row["sys_s"]), "faults": int(row["page_faults"]),
+            })
+    return runs, failures, passes
+
+
+def write_results(path, selected, allocs, runs, failures, passes, timeout):
+    procs = os.cpu_count()
+    with open(path, "w") as f:
+        f.write("# benchmark allocator elapsed rss user sys page-faults page-reclaims\n")
+        f.write("# Windows {} on {} logical processors ({}), each measure the mean of the runs of {} passes without its "
+                "lowest and highest value; rss is the peak working set in KiB, page-faults is 0 and page-reclaims is "
+                "the Windows page fault count (soft and hard faults)\n".format(platform.version(), procs,
+                                                                             processor_name(), passes))
+        f.write("# a row with only the benchmark and allocator is a test that failed in at least one pass: it crashed "
+                "or exited with an error, or hit the {:.0f} s time limit\n".format(timeout))
+        for name, _, _, _, _ in selected:
+            for alloc in allocs:
+                key = (name, alloc)
+                if key in failures or key not in runs:
+                    f.write("{} {}\n".format(name, alloc))
+                    continue
+                mean = {field: trimmed_mean([r[field] for r in runs[key]])
+                        for field in ("elapsed", "rss_kib", "user", "sys", "faults")}
+                f.write("{} {} {:.3f} {:.0f} {:.2f} {:.2f} 0 {:.0f}\n".format(
+                    name, alloc, mean["elapsed"], mean["rss_kib"], mean["user"], mean["sys"], mean["faults"]))
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run the mimalloc-bench benchmarks on Windows")
-    parser.add_argument("--workdir", required=True, help="the build.py work directory")
+    parser.add_argument("--workdir", help="the build.py work directory")
+    parser.add_argument("--from-runs", help="write the results file from this runs file instead of running")
     parser.add_argument("--output", required=True, help="results file in the benchres.csv format")
     parser.add_argument("--runs-output", help="file recording every run")
     parser.add_argument("--alloc", default=",".join(ALLOCATORS), help="comma separated allocators")
     parser.add_argument("--bench", default="", help="comma separated tests (default all)")
-    parser.add_argument("--passes", type=int, default=3)
+    parser.add_argument("--passes", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=600.0, help="time limit per run in seconds")
     args = parser.parse_args()
+    if not args.workdir and not args.from_runs:
+        parser.error("--workdir or --from-runs is required")
 
-    workdir = os.path.abspath(args.workdir)
+    workdir = os.path.abspath(args.workdir or ".")
     benchdir = os.path.join(workdir, "mimalloc-bench", "bench")
     allocs = [a for a in args.alloc.split(",") if a]
     procs = os.cpu_count()
@@ -169,6 +219,10 @@ def main():
     if args.bench:
         wanted = args.bench.split(",")
         selected = [t for t in selected if t[0] in wanted]
+    if args.from_runs:
+        runs, failures, passes = read_runs(args.from_runs)
+        write_results(args.output, selected, allocs, runs, failures, passes, args.timeout)
+        return
     logdir = os.path.join(workdir, "runs")
     os.makedirs(logdir, exist_ok=True)
 
@@ -212,23 +266,7 @@ def main():
                         acct["sys"], acct["faults"]))
                     runs_file.flush()
 
-    cpu = processor_name()
-    with open(args.output, "w") as f:
-        f.write("# benchmark allocator elapsed rss user sys page-faults page-reclaims\n")
-        f.write("# Windows {} on {} logical processors ({}), the run with the median elapsed time of {} passes; "
-                "rss is the peak working set in KiB, page-faults is 0 and page-reclaims is the Windows page fault "
-                "count (soft and hard faults)\n".format(platform.version(), procs, cpu, args.passes))
-        f.write("# a row with only the benchmark and allocator is a test that failed in at least one pass: it crashed "
-                "or exited with an error, or hit the {:.0f} s time limit\n".format(args.timeout))
-        for name, _, _, _, _ in selected:
-            for alloc in allocs:
-                key = (name, alloc)
-                if key in failures or key not in runs:
-                    f.write("{} {}\n".format(name, alloc))
-                    continue
-                r = median_run(runs[key])
-                f.write("{} {} {:.3f} {} {:.2f} {:.2f} 0 {}\n".format(name, alloc, r["elapsed"], r["rss_kib"], r["user"],
-                                                                     r["sys"], r["faults"]))
+    write_results(args.output, selected, allocs, runs, failures, args.passes, args.timeout)
     if failures:
         print("Failed tests: " + " ".join("{}:{}".format(t, a) for t, a in sorted(failures)))
 
