@@ -1,381 +1,184 @@
 2.1.0
 
-Medium pages start their blocks a cache color offset past the page start. Medium size classes are
-multiples of 1KiB and their pages are aligned to their size, so every medium block started at one of
-four offsets within a memory page, and the block starts of all pages and threads competed for four of
-the 64 sets of a typical L1 data cache, shared by the hardware threads of a core. With more threads
-than cores this made medium block heavy workloads up to 30% slower, and their speed bimodal from run
-to run. Medium blocks are now aligned to 64 bytes, larger alignments of medium sizes are
-over-allocated and realigned within the block. Disabled with ENABLE_CACHE_COLORING=0.
+Page metadata in a per span array. Page structures no longer sit at the start of each page, where
+the headers of all pages, aligned to 64KiB or more, competed for the same cache sets. A span starts
+with a slot table mapping each 64KiB slot to its page, followed by the page structures, taking the
+first 576KiB of a span of small pages and the first page of a span of larger pages. A free finds its
+page with one load at an address computed from the block address, and the slot also holds a fast
+free key, so one compare checks that the calling thread owns the page and that the free can take the
+fast path. Blocks start at the start of their page.
 
-Page fields written by the owning thread no longer share a cache line with the cross-thread free
-list, and the malloc, free, calloc, realloc and usable size entry points are cache line aligned.
-Removes speed swings of up to 12% caused by code placement.
+Naturally aligned blocks. Aligned allocations up to the largest size class (2MiB) take a size class
+whose blocks are aligned to the alignment, instead of over-allocating by the alignment and marking
+the page for the slow free path, as do huge blocks with an alignment of up to 256 bytes.
 
-Transparent huge pages are used per page type. Huge blocks, and small page spans once a heap uses
-more than their first huge page, get huge pages. Spans of larger pages do not, since a partly used
-page would keep a whole huge page resident. On by default in THP mode "always". In mode "madvise"
-huge blocks get huge pages by default and small page spans with enable_thp (or ENABLE_THP=1).
-Disabled with disable_thp.
+Medium page cache coloring. Medium size classes are multiples of 1KiB and their pages are aligned to
+their size, so every medium block started at one of four offsets within a memory page, and the block
+starts of all pages and threads competed for four of the 64 sets of a typical L1 data cache, shared
+by the hardware threads of a core. With more threads than cores this made medium block heavy
+workloads up to 30% slower, and their speed bimodal from run to run. The blocks of a medium page now
+start one of 64 offsets of 64 bytes past the page start, so medium blocks are aligned to 64 bytes,
+and larger alignments of medium sizes are over-allocated and realigned within the block. Disabled
+with ENABLE_CACHE_COLORING=0.
 
-Fixed new mappings getting the huge zero page on first read and then being split into small pages on
-the first write when using transparent huge pages. Huge block mappings are rounded up to whole huge
-pages when that adds at most an eighth of their size.
+Cross-thread frees. A thread keeps a chain of the blocks it frees into one page of another heap and
+pushes it with one atomic operation when it frees into another page, when the chain holds 256KiB of
+blocks, on its allocation slow path and at thread exit. A page whose used blocks have all been freed
+by other threads is queued to its heap, which retires it when it next needs a page, collects or is
+released, instead of keeping the memory until it allocates from the page again. When a heap needs a
+new page it collects the blocks freed into its full pages of every page type, so pages of a type a
+thread stopped using are reclaimed.
 
-Heaps decommit free pages they have not reused within the decommit delay instead of waiting for a
-minimum page count, returning memory sooner from threads whose blocks are freed by other threads.
-The delay is shortened when more heaps are freeing pages than there are CPUs.
+Pages of released heaps. A heap released for a second (HEAP_ORPHAN_DELAY_MS) without a thread taking
+it hands its pages to per size class orphan lists that any thread allocates from, a thread taking
+the other orphan pages of the same 8MiB region along. The free blocks of a thread pool's retired
+workers were stuck until a thread took their heap. A heap takes its own free pages first, then
+partly used and empty orphan pages, then new pages. A released heap retires its empty medium-large
+and large pages and decommits its free pages of those types.
 
-Huge block mappings reserve address space up to the next span size multiple, which span alignment
-leaves unused anyway, and commit only the block. Cached mappings can serve more request sizes and
-realloc can grow blocks in place. Not done with strict overcommit, RLIMIT_AS, huge pages, a custom
-memory interface or on 32-bit platforms.
+Free page decommit. Free pages beyond a few kept for reuse (4 small, 2 medium-small, 1 medium-large
+and 1 large page) are decommitted once unused through a decommit window of PAGE_DECOMMIT_DELAY_MS,
+250 ms by default, instead of past a fixed page count, so workloads that allocate in phases no
+longer decommit and fault in the same pages. The window is shortened, to a quarter at most, while
+more heaps free pages than there are processors, and within it a hard limit (64 small, 32
+medium-small, 16 medium-large or 8 large free pages) decommits a quarter of the limit at once. A
+heap taking a new page decommits the free pages of other types it holds at their threshold. No
+background thread is used, and rpmalloc_thread_collect decommits the free pages beyond the kept ones
+right away. Pages are decommitted in batches sorted by address, one call per run of contiguous
+pages. On Apple platforms decommit uses MADV_FREE_REUSABLE, which takes the pages off the process
+footprint, where MADV_DONTNEED freed nothing. On systems with 64KiB pages, and with a huge page or
+custom page size equal to a page type size, the free pages of that type are now decommitted too.
 
-When over budget the huge block cache trims a mapping instead of unmapping it. Cached mappings are
-only reused for requests of at least two fifths of their size, and the headroom kept above peak use
-is lowered from a quarter to a fifth.
+Commit on demand. With decommit enabled, pages commit their memory in parts as their blocks are
+used, at least doubling each time, at most five commit calls per page, instead of in full. A large
+page holding a single block no longer charges 16MiB of commit. A failed commit fails the allocation.
 
-Pages emptied by frees from other threads are queued to the owning heap and retired at its next
-allocation slow path, rpmalloc_thread_collect or thread exit, instead of holding memory until
-reused.
+Transparent huge pages by page type. Huge block mappings are advised for huge pages, also in mode
+"madvise" without enable_thp. Small page spans are advised once their heap uses more than their
+first huge page, in mode "always" or with enable_thp (ENABLE_THP=1). Spans of the other page types
+are advised against them in mode "always", as a partly used page would keep a whole huge page
+resident. disable_thp turns them off for the process. A mapping advised for huge pages is written
+before it is read, as a first read faulted in the huge zero page, which the first write then split
+into small pages. Huge block mappings are rounded up to whole huge pages where that adds at most an
+eighth of their size, and a huge block resized in place or reusing a cached mapping is committed up
+to the end of the huge page holding its end.
 
-Heaps released for over a second hand their pages to per size class orphan lists that any thread can
-allocate from. Previously these pages were only reused when a thread adopted the heap, so their free
-blocks were stuck when a thread pool retired idle workers.
+Huge blocks. Huge block mappings reserve address space up to the next multiple of the span size,
+which span alignment leaves unused anyway, and commit only the block, so cached mappings serve more
+request sizes and realloc grows blocks in place. Not done with strict overcommit, RLIMIT_AS,
+enable_huge_pages, a custom memory interface or on 32-bit platforms. A huge block that cannot grow
+in place grows into a fitting cached mapping, or on Linux moves with mremap instead of a copy, for
+thread and first class heaps, and aligned reallocation with an alignment of up to 256 bytes takes
+the same paths. The huge block cache is bounded by demand instead of a fixed 128MiB: cached plus
+live huge bytes stay within the peak live huge bytes of the current and previous second plus a
+headroom of 20%, at least 64MiB, with at most 1GiB cached. Mappings idle for a second are unmapped,
+a mapping over the budget is trimmed instead of unmapped where it can decommit, and a cached mapping
+is reused for requests of at least two fifths of its committed size, decommitting its tail. calloc
+of a fresh huge mapping no longer clears memory the OS zero filled.
 
-Pages in spans committing on demand are committed in steps as blocks are used, at most five commit
-calls per page, instead of in full. A large page holding a single block no longer charges 16MiB of
-commit. A failed commit now fails the allocation.
+Idle memory reclaim. Added rpmalloc_thread_collect_unused, which releases all memory the calling
+thread heap holds without using it, cached free blocks and empty pages included. Added
+rpmalloc_thread_idle_begin and rpmalloc_thread_idle_end to mark a thread heap idle while the thread
+waits for work, and rpmalloc_reap_idle_heaps to release the unused memory of idle heaps from any
+thread, so thread pools get memory back from waiting workers.
 
-Added rpmalloc_thread_collect_unused to release all memory the calling thread heap holds but does
-not use, including cached free blocks and empty pages. rpmalloc_thread_collect is unchanged.
+Trim and decommit policy. Added rpmalloc_thread_trim and rpmalloc_heap_trim to release the memory of
+every free page of a heap and of the cached huge block mappings at a moment the program chooses,
+also with disable_decommit, which keeps the pages committed and releases only their physical memory.
+Added rpmalloc_thread_set_decommit_policy and rpmalloc_heap_set_decommit_policy to keep the free
+pages of a heap committed (RPMALLOC_DECOMMIT_OFF) or decommit them as they are freed
+(RPMALLOC_DECOMMIT_IMMEDIATE) instead of the default window.
 
-Added rpmalloc_thread_idle_begin and rpmalloc_thread_idle_end to mark a thread heap as idle while
-the thread waits for work, and rpmalloc_reap_idle_heaps to release unused memory of idle heaps from
-any thread. Lets thread pools get memory back from waiting workers.
+First class heaps. Added rpmalloc_heap_reset to free every block of a heap while keeping its pages
+mapped and committed, as for a scratch heap, following the decommit policy of the heap. Added
+rpmalloc_heap_set_huge_pages to request transparent huge pages for the huge blocks of a heap
+(RPMALLOC_HUGE_PAGES_ON) or none (RPMALLOC_HUGE_PAGES_OFF). Added rpmalloc_heap_acquire_ex to
+acquire a heap with its own memory interface and page name, whose memory is never handed to another
+heap or a thread and whose huge blocks bypass the huge block cache; released holding blocks it is
+retired, its free pages decommitted, and its memory unmapped through its interface once the blocks
+are freed (see rpmalloc.h). rpmalloc_heap_acquire reuses a released heap holding no live block
+instead of mapping a new heap, and returns null when a new heap cannot be mapped.
+rpmalloc_heap_thread_set_current releases the previous heap as rpmalloc_heap_release does, and a
+null heap leaves the thread as one that has not allocated yet. Builds with ENABLE_ASSERTS assert
+when a first class heap is used by two threads at once.
 
-Fixed rpcalloc and rpzalloc returning old data on the BSDs and with a custom memory interface whose
-decommit keeps page contents. Fixed a crash in rpmalloc_heap_free with a null pointer. Aligned
-realloc of a null pointer with size zero and alignment above 16 now allocates a block.
+Reserve-only spans. Added the reserve_only configuration option, which on Linux maps spans and huge
+blocks without access and commits their pages with mprotect, keeping the unused part of spans out of
+the commit charge under strict overcommit. ABI change: rpmalloc_config_t has the new reserve_only
+field, programs passing a config to a shared rpmalloc library must be rebuilt against this header.
 
-Fixed a crash at thread exit, and on Windows at process exit, after unloading a DLL or shared object
-with rpmalloc compiled in. The thread exit destructor is now released on unload. Memory mapped by
-the module is only unmapped if rpmalloc_finalize is called with unmap_on_finalize before the unload.
-The fiber local storage callback uses NTAPI as required on 32-bit Windows.
-
-rpmalloc_finalize does nothing if the allocator is not initialized, and the Windows DLL build no
-longer finalizes in DllMain at process termination.
-
-Shared objects with rpmalloc compiled in can be loaded with dlopen on musl. Shared objects on Linux
-without glibc use the local-dynamic TLS model, override with TLS_MODEL.
-
-Blocks freed by other threads into full pages are collected for every page type when a thread needs
-a new page, not just the type it needs, so pages of types a thread no longer uses are reclaimed.
-
-calloc, reallocarray and their variants always check for size overflow and fail with ENOMEM, not
-only with argument validation enabled.
-
-calloc, zalloc and their variants zero only the requested size instead of the whole block.
-
-Free pages are decommitted after a delay (PAGE_DECOMMIT_DELAY_MS, 250 ms by default) instead of past
-a fixed page count, avoiding decommit and page fault cycles in workloads that allocate in phases. No
-background thread is used. rpmalloc_thread_collect decommits the excess immediately.
-
-Released heaps retire their empty medium-large and large pages and decommit their free pages of
-those types.
-
-The last available page of a size class is kept when emptied, so alternating malloc and free of a
-single block no longer reinitializes the page.
-
-calloc of huge blocks no longer clears fresh mappings the OS already zero filled.
-
-Growing a huge block with realloc on Linux moves the mapping with mremap instead of copying it.
-
-Aligned allocations with alignment up to 128 bytes use a naturally aligned size class instead of
-over-allocating.
-
-Block ownership on free is checked by comparing heap pointers, and heap fields used by other threads
-are on their own cache line, reducing contention between owning and freeing threads.
-
-Cross-thread frees store byte offsets instead of block indices, keep the CAS retry loops out of line
-and claim deferred free lists with a single atomic exchange.
-
-Removed a redundant subtraction after the bit scan in the size class computation with GCC.
-
-GCC builds apply the malloc and alloc_size attributes to the allocation API, and no longer apply
-malloc to the realloc style functions.
-
-A custom memory_map function must now store the size of the mapped region in mapped_size, at least
-the alignment offset plus the requested size, and the whole region must be usable. Builds with
-asserts enabled check it.
-
-Fixed a leak on macOS of the heap of every thread exiting without calling rpmalloc_thread_finalize.
-
-rpmalloc_heap_acquire returns null when the memory for a new heap cannot be mapped, instead of
-crashing, and a thread whose heap cannot be mapped gets null from the allocation that needed the
-heap and keeps no heap until a later allocation maps one.
-
-The map fail callback is no longer called when the speculative target mapping of a huge block
-reallocation with mremap fails, the reallocation then falls back to allocate and copy, whose map is
-reported if it fails.
-
-Released first class heaps are kept apart from the queue of released thread heaps, so the orphan
-pass of a heap release no longer walks every released first class heap. A release and a thread exit
-took time linear in the number of first class heaps released before.
-
-rpmalloc_heap_acquire reuses a released first class heap that holds no live block, as after
-rpmalloc_heap_free_all or once every block is freed, instead of mapping a new heap for every
-acquire and release cycle.
-
-The heap structure is 2KiB again without statistics, two heaps per 4KiB heap mapping, halving the
-mappings of a burst of heap creations. Fields other threads access or that are rarely written fill
-the cache line other threads write, which was mostly padding.
-
-Thread heaps take their own free pages before orphan pages, pages emptied by other threads are
-retired when the heap needs a new page instead of on every allocation slow path, and the orphan pass
-of a heap release no longer walks every heap released within the orphan delay. A burst of thread
-exits took time quadratic in the number of threads under the heap lock. A thread start and a thread
-exit take the heap lock once each instead of twice, waiting threads spin on a load, and the lock and
-the heap lists are in cache lines of their own, which shortens a burst of thread starts and exits.
-The cross-thread free and allocation slow path functions are aligned to cache lines, which removes
-speed swings of up to 15% caused by code placement.
-
+Initialization. rpmalloc_initialize and rpmalloc_initialize_config take the memory interface as
+const and copy it, so it can be in read-only memory or go out of scope, and changing it afterwards
+has no effect; a function pointer declared with the old parameter type needs the const added.
 rpmalloc_initialize_config returns RPMALLOC_ALREADY_INITIALIZED when the allocator was already
-initialized and the memory interface and configuration passed were not applied. The configuration is
-copied only by the thread that initializes the allocator, a call racing an initialization on another
-thread no longer writes the configuration it is reading.
+initialized and the interface and configuration were not applied. rpmalloc_thread_initialize and
+rpmalloc_heap_acquire initialize the allocator if needed, also after rpmalloc_finalize.
+rpmalloc_finalize does nothing if the allocator is not initialized, with unmap_on_finalize it also
+unmaps the huge blocks still allocated, and the Windows DLL build no longer finalizes in DllMain at
+process termination. A thread whose heap cannot be mapped gets null from its allocations, each
+retrying, instead of crashing.
 
-Heap statistics (RPMALLOC_HEAP_STATISTICS) stay true: rpmalloc_heap_free_all resets the heap
-counters, so a heap reused after free all or release no longer reports its previous blocks, and
-blocks freed by other threads are uncounted by the owning heap when it collects them instead of by a
-racy update from the freeing thread. Huge block counters are atomic, as huge blocks are freed
-directly by any thread. With statistics enabled, cross-thread frees are about 40 % faster; with
-statistics disabled the code is unchanged.
+Memory interface. memory_map must store the size of the mapped region in mapped_size, and the whole
+region must be usable, as huge block mappings are reused and grown in place within it; builds with
+asserts check it. A global interface may leave out memory_commit and memory_decommit with decommit
+enabled, its memory is then used as mapped. With ENABLE_ASSERTS a failed assert calls the
+error_callback of the memory interface, if set, with the message, condition and source location.
 
-Aligned reallocation with an alignment up to 256 bytes to a huge size takes the huge block paths of
-unaligned reallocation, shrinking, growing in place within the mapping and growing through mremap
-instead of always allocating, copying and freeing. Aligned reallocation accepts every power of two
-alignment below RPMALLOC_MAX_ALIGNMENT like aligned allocation, instead of rejecting alignments
-above 64KiB with ENABLE_VALIDATE_ARGS, and fails with EINVAL for larger alignments in every build.
-
-A huge block of a first class heap grows with mremap like a block of a thread heap, relinking it in
-the huge block list of the heap. A huge block that cannot grow in place grows into a fitting cached
-mapping, already committed, before a remap faults in the grown range of a new mapping, unless
-transparent huge pages back huge blocks and the block grows by less than its size, where the remap
-costs less than the copy.
-
-Builds with ENABLE_ASSERTS assert when a first class heap is used by two threads at once: each heap
-function and each free into the pages of a first class heap mark the heap as used by the calling
-thread for their duration. Builds without asserts are unchanged.
-
-Added rpmalloc_heap_reset to free every block of a first class heap while keeping the memory of its
-pages mapped and committed, so a heap used as a scratch heap allocates its next working set without
-mapping memory or page faults. Huge blocks of the heap are freed to the huge block cache.
-
-Added rpmalloc_thread_trim and rpmalloc_heap_trim to release the memory of every free page of a heap
-and of the cached huge block mappings at a moment the program chooses, whatever the decommit
-configuration. With disable_decommit set the pages stay committed and only their physical memory is
-released.
-
-Free pages are decommitted in batches sorted by address, one call per run of contiguous pages, in
-collects, trims, at the end of a decommit window and at the hard limit, which decommits a quarter of
-its pages together instead of one page per free. Added rpmalloc_heap_set_decommit_policy and
-rpmalloc_thread_set_decommit_policy to keep the free pages of a heap committed
-(RPMALLOC_DECOMMIT_OFF) or decommit them as they are freed (RPMALLOC_DECOMMIT_IMMEDIATE) instead of
-the default delayed decommit. rpmalloc_heap_reset follows the policy for the pages it frees.
-
-Added rpmalloc_heap_set_huge_pages to request transparent huge pages for the huge blocks of a heap
-(RPMALLOC_HUGE_PAGES_ON) or none (RPMALLOC_HUGE_PAGES_OFF) instead of the process configuration,
-applied when a huge block is mapped. A cached huge block mapping keeps its sizing and advice and is
-only reused for a heap with the same effective mode.
-
-Add rpmalloc_heap_acquire_ex to acquire a first class heap with its own memory interface and page
-name, and the reserve_only configuration option mapping spans without access on Linux, committing
-their pages with mprotect. A configured heap is never handed to a thread, its pages are never
-orphaned and its huge blocks bypass the huge block cache. A released configured heap unmaps its
-memory through its interface once it holds no live block (see the retired heap entry below).
-ABI change: rpmalloc_config_t has the new reserve_only field, programs passing a config to a shared
-rpmalloc library must be rebuilt against this header (#459)
-
-A thread heap taking an orphan page takes the other orphan pages of its 8MiB span region along, so
-the pages of a released heap are no longer handed out one at a time across the running threads.
-Threads whose pages were spread over many spans this way ran mixed size loads 6-16% slower than in
-b8455bb (#470)
-
-On systems with 64KiB pages, and with a huge page or custom page size equal to a page type size,
-the free pages of that page type are decommitted as the free pages of the larger page types are.
-Their first memory page held the page header, so they were never decommitted in 2.0.1.
-
-Fixed rpmalloc.h not defining RPMALLOC_CACHE_ALIGNED and RPMALLOC_RESTRICT for compilers that
-define none of __clang__, __GNUC__ and _MSC_VER, on which rpmalloc.c failed to compile at the first
-cache aligned global. rpmalloc.c still needs the GNU C builtins and inline assembly on such a
-compiler, and with glibc the standard library override needs GCC, Clang or TinyCC, as glibc defines
-__attribute__ away for other compilers, which drops the aliases of the override.
-
-Builds with ENABLE_ASSERTS call the error_callback of the memory interface when an assert fails,
-with the assert message, the condition and the source location, and the standard assert() only when
-it is not set, as 1.4.2 to 1.4.5 did with the callback of the configuration. Since the 2.0 rewrite
-the field was ignored. The callback must not call into rpmalloc, and execution continues past the
-failed check if it returns.
-
-rpmalloc_thread_initialize and rpmalloc_heap_acquire initialize the allocator unless its
-initialization is done, instead of testing the page size, which an initialization sets partway
-through and a finalize or a failed initialization leaves set. A thread initializing while another
-thread initialized the allocator took a heap that was never released at thread exit, after a
-finalize or a failed huge page initialization the allocator was left uninitialized and the next
-finalize did nothing, and rpmalloc_thread_initialize as the first call took two heaps.
-rpmalloc_heap_acquire returns null if the initialization fails. The main thread, whose heap is not
-released at thread exit, is the thread of the first initialization of the process, also after a
-finalize, so another thread initializing the allocator again releases its heap at exit.
-
-A global memory interface may leave out memory_commit and memory_decommit with decommit enabled,
-its memory is then used as mapped and never decommitted, as for a first class heap interface. The
-blocks of heap structures and heap configuration entries are committed only if the interface has
-both functions, as spans and huge blocks are. rpmalloc_initialize_config called a null commit
-function for an interface with only memory_map and memory_unmap.
-
-rpmalloc_initialize and rpmalloc_initialize_config take the memory interface as const and copy it,
-instead of keeping a pointer to it and writing the default functions into it when memory_map or
-memory_unmap is missing. The interface can be in read-only memory, where the write crashed, or go
-out of scope after the call, and changing it after the initialization, map_fail_callback and
-error_callback included, has no effect. ABI compatible, and source compatible for calls; a function
-pointer declared with the old non-const parameter type needs the const added. A heap acquired with
-rpmalloc_heap_acquire_ex and the interface passed to the initialization is configured like a heap
-with any other interface, its huge blocks bypass the huge block cache. An interface without
-memory_map or memory_unmap, such as one setting only map_fail_callback, is no longer filled in with
-the default functions, so rpmalloc_heap_acquire_ex rejects it with EINVAL also when it was passed to
-the initialization. Spans and huge blocks that an interface passed to the initialization mapped for
-a first class heap configured with only a page name, and that a finalize keeps, are unmapped through
-the interface of the latest initialization instead of that interface.
-
-rpmalloc_finalize with unmap_on_finalize unmaps the huge blocks still allocated by thread heaps, and by
-first class heaps released or made the heap of a thread, which stayed mapped. While unmap_on_finalize
-is set these blocks are kept in a list of their own, builds with the override have no list.
-
-The active memory statistic is no longer lowered by the whole mapping on an unmap, only by what the
-mapping committed and had counted, so it no longer drops to zero when a first class heap frees all
-while other memory stays committed. A huge block grown by a remap commits and counts only its grown
-range.
-
-rpmalloc_thread_statistics reports the live huge blocks of the heap of the thread as the current huge
-spans, span_use[4].current, which always read zero as only a heap without an owner thread tracks its
-huge blocks. The heap counts the blocks it allocated until any thread frees them.
-
-rpmalloc_dump_statistics with leak detection no longer crashes while other threads free blocks into
-full pages: it followed the links of the freed blocks waiting for their heap, which the owner collects
-and hands back to the program. Each heap counts these blocks, and the dump reads the count inside the
-heap lock. It must not be called concurrently with rpmalloc_heap_free_all, which unmaps spans the
-dump reads.
-
-Blocks a first class heap still holds when it is released are freed through the cross-thread
-path, by any thread. Such a free was taken as local and raced with a new thread taking the released
-heap as its thread heap, handing out blocks twice.
-
-rpmalloc_heap_thread_set_current releases the previous heap as rpmalloc_heap_release and thread exit
-do. A heap from rpmalloc_heap_acquire_ex switched away from with all its blocks freed unmaps its
-memory through its interface instead of keeping it until finalize, a first class heap switched away
-from with all its blocks freed is reused by rpmalloc_heap_acquire, and a thread heap is trimmed. A
-page whose last used block another thread is freeing keeps its heap from being taken as empty at
-release, also at the exit of a thread whose current heap is a first class heap.
-
-rpmalloc_heap_thread_set_current with a null heap leaves the thread as one that has not allocated
-yet, so its next allocation takes a thread heap. The thread was left with a null heap, on which
-every allocation, rpmalloc_thread_finalize, rpmalloc_finalize and the thread collect, trim and
-decommit policy calls crashed and rpmalloc_thread_initialize did nothing.
-
-rpmalloc_heap_release, rpmalloc_heap_free_all, rpmalloc_heap_reset and
-rpmalloc_heap_thread_set_current ignore the internal heap that rpmalloc_get_heap_for_ptr returns for
-a block of an exited thread whose pages are orphaned, as the other heap calls do. Released, it
-became the heap of the next thread, whose allocations all failed. The documentation of
-rpmalloc_get_heap_for_ptr says the heap it returns is for comparison only.
-
-A heap from rpmalloc_heap_acquire_ex released while it still holds blocks is no longer kept with all
-its memory until a finalize with unmap_on_finalize, which the override ignores. Each heap release, by
-rpmalloc_heap_release, rpmalloc_heap_thread_set_current, rpmalloc_thread_finalize or a thread exit,
-sweeps one such retired heap for the blocks other threads freed into it, reading only its pending
-page list and its lists of blocks freed into full pages, and so do rpmalloc_thread_collect,
-rpmalloc_thread_collect_unused and rpmalloc_thread_trim, which only try the heap lock once and skip
-the sweep if another thread holds it. Unless it has the off decommit policy, a retired heap keeps no
-free page committed: its release decommits the free pages it holds and each sweep those it frees,
-through the interface, merging contiguous pages. A heap left with no live block has its memory
-unmapped through its interface and is reused. With no heap retired the thread calls only test a
-flag. While a heap is retired a thread call that gets the lock sweeps, holding the lock for a time
-that grows with the blocks freed into the heap since its last sweep. rpmalloc_thread_finalize
-switches the thread to the fallback heap before releasing its heap, as the other release paths do,
-so a memory interface callback of the sweep that allocates through rpmalloc does not use the
-released heap.
-
-rpmalloc_heap_acquire_ex reusing a released heap that holds no block but still holds spans of the
-global memory interface unmaps those spans first. The heap allocated from them, outside the memory
-of its interface and without its page name.
-
-Sizes above PTRDIFF_MAX fail with null and ENOMEM in every build, as with glibc. The huge block size
-computation wrapped around for a size close to SIZE_MAX, so malloc, realloc and the aligned
-functions returned a block of a few KiB for SIZE_MAX, and realloc to a size in the top 256MiB
-crashed. With ENABLE_VALIDATE_ARGS, realloc and rpmalloc_heap_realloc returned the old block with
-EINVAL instead of null, and the aligned functions did not check sizes with an alignment of 16 or
-less.
-
-valloc and pvalloc of the standard library override align to the system page size, as with glibc.
-With huge pages they aligned to the huge page size and always failed, aligned allocation refusing
-alignments of 256KiB and more, and as the first allocation of a process pvalloc divided by a zero
-page size and valloc returned a block above 2MiB that was not page aligned.
-
+Argument checks in every build. Sizes above PTRDIFF_MAX fail with ENOMEM, and calloc, reallocarray
+and their variants check the size multiplication for overflow. The aligned functions fail an
+alignment that is not a power of two, or of RPMALLOC_MAX_ALIGNMENT or more, with EINVAL, before the
+size is checked, and aligned reallocation accepts the same alignments as aligned allocation.
 posix_memalign returns EINVAL for an alignment that is not a power of two multiple of sizeof(void*),
-zero included, as POSIX requires, in every build. It returned blocks that were not aligned to an
-alignment of 12, 48 or 48KiB, and asserted in builds with ENABLE_ASSERTS. Alignments of
-RPMALLOC_MAX_ALIGNMENT or more still return ENOMEM.
+ENOMEM for one of RPMALLOC_MAX_ALIGNMENT or more, and sets errno to the error. ENABLE_VALIDATE_ARGS
+is removed.
 
-Reallocation with RPMALLOC_GROW_OR_FAIL grows a huge block at its block start in place within its
-mapping, and with no alignment or one of up to 256 bytes keeps a huge block for any size up to its
-capacity, its usable size from its block start. It returned null for every size a huge block did not
-fit as it was, so a flagged growth never used the reserved range of the mapping, and a flagged
-shrink to 2MiB or less, or of a block realigned within its mapping to a size below half of it,
-failed. A huge block realigned within its mapping, as rpaligned_alloc returns for an alignment above
-256 bytes, may come back at its block start, at a different address with its content moved there, so
-always use the returned pointer. A larger alignment keeps only a block aligned to it, for a size up
-to its usable size. A huge block kept for less than half its size is shrunk in place, decommitting
-its tail, also for a size of 2MiB or less. Moving a realigned block to its block start, with or
-without the flag, copies only the content up to the new size, so a shrink no longer copies and
-faults in the whole old block.
+Other behavior changes. calloc, zalloc and their variants zero only the requested size, not the
+whole block. Reallocation with RPMALLOC_GROW_OR_FAIL grows a huge block in place within its mapping
+and, with an alignment of up to 256 bytes, keeps it for any size up to its capacity; a huge block
+realigned within its mapping may then move to its block start, so always use the returned pointer.
+Builds with ENABLE_DECOMMIT=0 report decommit as disabled with disable_decommit. GCC builds apply
+the malloc and alloc_size attributes to the allocation API, and no longer apply malloc to the
+realloc style functions. rpmalloc.c no longer defines _GNU_SOURCE or includes stdlib.h. Shared
+objects with rpmalloc compiled in can be loaded with dlopen on musl, as shared objects on Linux
+without glibc use the local-dynamic TLS model (override with TLS_MODEL).
 
-With transparent huge pages a huge block of the OS memory interface grown or shrunk in place, or
-reusing a cached mapping, in a mapping whose address range holds the huge page of its new end, is
-committed up to the end of that huge page. Its committed size ended inside the huge page, so writing
-the last page of the block made up to 2MiB resident past what the statistics, its heap and the huge
-block cache budget counted, and a shrink decommitted from inside a huge page, splitting it. Mappings
-of a custom memory interface, which are not advised for huge pages, keep the rounded size.
+Performance. The malloc, free, calloc, realloc and usable size entry points and the allocation slow
+path and cross-thread free functions are cache line aligned with GCC and Clang, which removes speed
+swings of up to 15% caused by code placement. Page fields the owning thread writes no longer share a
+cache line with the cross-thread free list, and heap fields other threads access fill a line of
+their own. The heap structure is 2KiB without statistics, two heaps per 4KiB mapping, and a thread
+start and exit take the heap lock once each. realloc returns a block that still fits without a call,
+the last available page of a size class is kept when emptied, so alternating malloc and free of one
+block no longer reinitializes the page, and a page is marked full only when a refill finds it
+without free blocks.
 
-On macOS and iOS the standard library override interposes calloc with rpcalloc. The interpose table
-paired it with rpmalloc, so a calloc(count, size) the interposing redirected allocated count bytes,
-not zeroed.
+Fixed rpcalloc and rpzalloc returning old data on the BSDs and with a custom decommit that keeps
+page contents. Fixed a crash in rpmalloc_heap_free with a null pointer, and in
+rpmalloc_heap_free_all after a huge block of the heap was freed on its own. Fixed blocks handed out
+twice when a first class heap released holding blocks became the heap of a thread while another
+thread freed its blocks. Fixed a crash at thread exit, and on Windows at process exit, after
+unloading a DLL or shared object with rpmalloc compiled in, which now releases its thread exit
+destructor, and the fiber local storage callback uses NTAPI as 32-bit Windows requires. Fixed a leak
+on macOS of the heap of every thread exiting without rpmalloc_thread_finalize. Fixed a thread
+initializing while another thread initialized the allocator taking a heap never released, and a
+racing rpmalloc_initialize_config writing the configuration being read. Fixed rpmalloc.h for
+compilers that define none of __clang__, __GNUC__ and _MSC_VER.
 
-The reallocf of the standard library override frees the block and returns null when the reallocation
-fails, as on the BSDs and macOS, on every platform. It was realloc, which keeps the block, so a
-caller assigning the result to its only pointer to the block leaked it. A null block is an
-allocation, and a size of zero reallocates as realloc does, keeping a block that fits.
+Fixed aligned realloc of a null pointer with size zero and an alignment above 16 not allocating.
+Fixed malloc, realloc and the aligned functions returning a block of a few KiB for sizes close to
+SIZE_MAX, and realloc crashing for sizes in the top 256MiB. Fixed posix_memalign returning blocks
+not aligned to alignments such as 12 or 48. In the standard library override, valloc and pvalloc
+align to the system page size, as with glibc, where they failed with huge pages; reallocf frees the
+block when the reallocation fails, as on the BSDs and macOS, where it was realloc on other
+platforms; malloc_good_size no longer wraps near SIZE_MAX or divides by zero as the first call of a
+process; and on macOS and iOS calloc is interposed with rpcalloc, where it allocated count bytes not
+zeroed.
 
-malloc_good_size of the standard library override returns a size above PTRDIFF_MAX, which every
-allocation fails, as it is. Its rounding up wrapped around near SIZE_MAX, where
-malloc_good_size(SIZE_MAX) returned 3840. It initializes the allocator before rounding a huge size
-up to the page size, which as the first call of a process was zero and the division by it crashed.
-With transparent huge pages it rounds a huge size up as the mapping does, to the huge page size
-where that adds at most an eighth, so it returns the usable size of the block, where it returned a
-size rounded to the page size below it.
-
-posix_memalign sets errno to the error it returns. For an alignment of RPMALLOC_MAX_ALIGNMENT or
-more it returned ENOMEM and left errno set to EINVAL by the aligned allocation.
-
-The aligned allocation and reallocation functions, and the aligned_alloc, memalign and
-_aligned_malloc of the standard library override, fail an alignment that is not a power of two with
-null and EINVAL in every build. They returned a block that was not aligned to it, or asserted in
-builds with ENABLE_ASSERTS, except that ENABLE_VALIDATE_ARGS failed such alignments above 16 bytes.
-An invalid alignment fails with EINVAL before the size is checked, also where the count times size
-of an aligned calloc overflows. ENABLE_VALIDATE_ARGS is no longer used. An alignment of zero is
-still no alignment.
-
-Builds with ENABLE_DECOMMIT=0 report decommit as disabled, with disable_decommit set in the
-configuration, and skip the decommit bookkeeping of free pages, which could decommit nothing.
+Fixed the statistics. Heap statistics stay true across rpmalloc_heap_free_all and cross-thread
+frees, which the owning heap uncounts when it collects them. The active memory statistic is lowered
+on an unmap only by what the mapping committed. rpmalloc_thread_statistics reports the live huge
+blocks of the heap as span_use[4].current, which read zero. rpmalloc_dump_statistics with leak
+detection no longer crashes while other threads free blocks into full pages.
 
 
 2.0.1
