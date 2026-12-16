@@ -76,10 +76,12 @@ needed, made by `build.py` to the fetched sources:
 around it, and from the Windows process accounting the peak working set (the closest
 equivalent of the peak resident set size Linux reports), the user and kernel CPU time and
 the page fault count. As in `bench.sh`, the time of larson, rptest, xmalloc-test and
-glibc-thread is derived from the benchmark's own throughput figure. Three passes run every
+glibc-thread is derived from the benchmark's own throughput figure. Five passes run every
 benchmark once per allocator, the allocators in turn for each benchmark, rotating the
-allocator order between passes. The results file holds, per benchmark and allocator, the
-run with the median elapsed time; a benchmark that failed in any pass is recorded as failed.
+allocator order between passes. The results file holds, per benchmark and allocator, each
+measure as the mean of the middle three runs, without the lowest and highest of the five; a
+benchmark that failed in any pass is recorded as failed. `run.py --from-runs` writes the
+results file again from a runs file, without running anything.
 
 ## Reproducing
 

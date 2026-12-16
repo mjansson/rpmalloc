@@ -162,30 +162,45 @@ the system allocator is the Windows heap.
 - Windows 11 Enterprise 10.0.26200, power plan Ultimate Performance
 - MSVC 14.44.35207 (Visual Studio 2022 17.14), Windows SDK 10.0.28000.0, LLVM clang-cl 18.1.8
 - mimalloc-bench at `79054440`, as on Linux
-- rpmalloc at `e275b53`, with the same allocator sources as `develop` at `135082e`, a default
-  `configure.py` release build with MSVC
+- rpmalloc from `develop` at `135082e`, as on Linux, a default `configure.py` release build with
+  MSVC
 
-Each benchmark ran three times per allocator, in three passes with the allocator order rotated
-between them, and each result is the run with the median elapsed time. The fastest and slowest
-of the three runs differ by 2% at the median. All runs completed, with a 600 second limit per
-run.
+Each allocator ran all 21 benchmarks five times, in five passes with the allocator order
+rotated between them and a 600 second limit per run, and all runs completed. Each result is the
+mean of the middle three runs: for elapsed time without the fastest and slowest of the five,
+for peak working set without the smallest and largest. Across benchmark and allocator pairs,
+the slowest of the five runs takes 3.6% longer than the fastest at the median, and more than
+13% longer for one pair in ten, mostly runs under a second.
 
 ### Results on Windows
 
-- rpmalloc is the fastest of the 8 allocators by more than 2% on 8 of the 21 benchmarks: cfrac,
-  both larson runs, sh6bench, sh8bench, xmalloc-test, glibc-simple and glibc-thread. It is the
-  fastest or within 2% of the fastest on 7 more.
-- Its largest gap is on mstress, 12% behind mimalloc 3 (1.077 against 0.958 seconds). On
-  rptest it is 4% behind tbbmalloc and 2% behind mimalloc 2, on malloc-large 5% behind mimalloc
-  1, on the 0.16 second cache-scratchN 5% behind mimalloc 3, and on mleak10 and mleak100 7% to
-  8% behind the Windows heap.
+- rpmalloc is the fastest of the 8 allocators by more than 2% on 9 of the 21 benchmarks:
+  sh8bench (41% ahead of mimalloc 1), glibc-thread and sh6bench (15% and 14% ahead of mimalloc
+  2), both larson runs (13% and 12% ahead of mimalloc 1), glibc-simple (10% ahead of mimalloc 3),
+  xmalloc-test (7% ahead of mimalloc 3), cfrac (3% ahead of mimalloc 1) and espresso (2.4% ahead
+  of mimalloc 3).
+- It is the fastest or within 2% of the fastest on 5 more: barnes, alloc-test1, alloc-testN,
+  cache-scratch1 and cache-thrash1, the last two with all eight allocators within 0.4%.
+- It is 2% to 4% behind the fastest on malloc-large (mimalloc 1), rptest (mimalloc 2) and the
+  short cache-scratchN run (tbbmalloc), and further behind on mstress (8% longer than mimalloc
+  3), mleak10 and mleak100 (9% to 10% longer than the Windows heap) and the short cache-thrashN
+  run (0.169 seconds, against 0.154 for mimalloc 3 and jemalloc).
 - By the geometric mean of elapsed time the other allocators take longer than rpmalloc: the
-  mimalloc versions 9%, tbbmalloc 33%, jemalloc 2.0 times as long, tcmalloc 2.1 times and the
-  Windows heap 2.3 times, with its largest gaps on the multithreaded alloc-testN, glibc-thread
-  and sh8bench (9.0, 7.1 and 6.8 times rpmalloc's time).
-- rpmalloc's peak working set is within 3% of the mimalloc versions' by the geometric mean.
-  jemalloc peaks 6% and tcmalloc 3% higher, tbbmalloc 4% and the Windows heap 21% lower.
-  rpmalloc is furthest above the leanest on xmalloc-test, larson and mstress.
+  mimalloc versions 8% to 9%, tbbmalloc 34%, jemalloc 1.9 times as long, tcmalloc 2.1 times and
+  the Windows heap 2.3 times, with its largest gaps on the multithreaded alloc-testN, sh8bench
+  and glibc-thread (8.8, 7.0 and 7.0 times rpmalloc's time).
+- By the geometric mean of peak working set, the Windows heap uses 22% less than rpmalloc and
+  tbbmalloc 4% less; the mimalloc versions and tcmalloc are within 3% of it, and jemalloc uses
+  7% more.
+- On the single-threaded benchmarks the Windows heap has the smallest peak working set, except
+  on espresso and alloc-test1. Of the other allocators rpmalloc is within 2% of the smallest
+  except on glibc-simple, alloc-test1 and espresso, at 5%, 8% and 12% above it, and on
+  malloc-large it peaks 14% below mimalloc 1, the next smallest. On the multithreaded stress
+  tests it peaks higher than most: 1.1 GiB on mstress, against 0.6 GiB for mimalloc 3, 1.2 GiB
+  for mimalloc 1 and 0.5 GiB for the Windows heap; 296 MiB on larson, against 287 and 298 MiB
+  for mimalloc 1 and tbbmalloc and 115 MiB for tcmalloc; 88 MiB on xmalloc-test, against 27 and
+  28 MiB for the Windows heap and tcmalloc; and the most of all on alloc-testN, 23.5 MiB against
+  16.8 to 20.2 MiB.
 
 Elapsed wall-clock time per benchmark on Windows, lower is better, with the same derived times
 and omissions as on Linux.
@@ -207,7 +222,7 @@ allocator it crashes on the first allocation of the process, as
 | Key | Allocator | Version | Build |
 |-----|-----------|---------|-------|
 | sys | Windows heap | Windows 11 10.0.26200 | the static C runtime's `malloc`, `HeapAlloc` on the process heap |
-| rp | rpmalloc | `e275b53` | `configure.py` release static library with its own override |
+| rp | rpmalloc | develop `135082e` | `configure.py` release static library with its own override |
 | mi, mi2, mi3 | mimalloc | 1.8.2, 2.1.2, 3.7.0 | CMake release static library |
 | je | jemalloc | 5.4.0 | release archive, the release-static settings of its Visual Studio project |
 | tc | tcmalloc (gperftools minimal) | 2.18 | CMake release static library |
@@ -215,11 +230,15 @@ allocator it crashes on the first allocation of the process, as
 
 ### Reproducing on Windows
 
-The results are `mimalloc-bench-allt-windows.csv` in [benchmark/results](benchmark/results),
-in the same format as on Linux (`rss` holds the peak working set and `page-reclaims` the
-Windows page fault count), and `mimalloc-bench-allt-windows-runs.csv` with every run. From a
-Visual Studio x64 developer command prompt, with LLVM, Python 3, CMake, Ninja and Git for
-Windows (including its `usr\bin` directory, for `sh` and `patch`) on `PATH`:
+The results are in [benchmark/results](benchmark/results):
+
+- `mimalloc-bench-allt-windows.csv` - the mean of the middle three of each benchmark's five
+  runs, in the same format as on Linux, with the peak working set in `rss` and the Windows page
+  fault count in `page-reclaims`.
+- `mimalloc-bench-allt-windows-runs.csv` - every run behind the means, with its pass.
+
+From a Visual Studio x64 developer command prompt, with LLVM, Python 3, CMake, Ninja and Git
+for Windows (including its `usr\bin` directory, for `sh` and `patch`) on `PATH`:
 
 ```
 python benchmark\windows\build.py --workdir C:\bench --setup
@@ -227,3 +246,5 @@ python benchmark\windows\run.py --workdir C:\bench --output benchmark\results\mi
     --runs-output benchmark\results\mimalloc-bench-allt-windows-runs.csv
 python benchmark\plot.py
 ```
+
+`run.py --from-runs` writes the results file again from a runs file, without running anything.

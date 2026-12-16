@@ -18,7 +18,8 @@ graphs shown in the [README](../README.md) and [BENCHMARKS](../BENCHMARKS.md) do
   page-faults page-reclaims`), and `results/mimalloc-bench-allt-runs.csv` with every individual
   run behind it.
 - `results/mimalloc-bench-allt-windows.csv` - the `allt` benchmarks that build natively on
-  Windows, run on Windows, in the same format, and `results/mimalloc-bench-allt-windows-runs.csv`
+  Windows, run on Windows, each the mean of the middle three of five runs, in the same format,
+  and `results/mimalloc-bench-allt-windows-runs.csv`
   with every individual run behind it. [windows/README.md](windows/README.md) describes how they
   are built and run.
 - `images/` - the generated PNG graphs.
