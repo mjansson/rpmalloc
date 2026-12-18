@@ -157,7 +157,9 @@ their own. The heap structure is 2KiB without statistics, two heaps per 4KiB map
 start and exit take the heap lock once each. realloc returns a block that still fits without a call,
 the last available page of a size class is kept when emptied, so alternating malloc and free of one
 block no longer reinitializes the page, and a page is marked full only when a refill finds it
-without free blocks.
+without free blocks. An allocation prefetches the next block of its free list, whose link the next
+allocation from the list reads, a cache miss when the block was freed long ago or by another thread,
+which cut the allocator time of a ThinLTO link of clang with lld by a third.
 
 Fixed rpcalloc and rpzalloc returning old data on the BSDs and with a custom decommit that keeps
 page contents. Fixed a crash in rpmalloc_heap_free with a null pointer, and in

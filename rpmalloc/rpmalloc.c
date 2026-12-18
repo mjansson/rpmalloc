@@ -566,6 +566,16 @@ wait_spin(uint32_t* spin_count) {
 #endif
 }
 
+//! Prefetch a block for writing, the block at the head of a free list: the next allocation from the list reads its link
+//  and the caller writes the block. A prefetch of a null or unmapped address does not fault
+#if defined(__GNUC__) || defined(__clang__)
+#define block_prefetch(block) __builtin_prefetch((block), 1, 3)
+#elif defined(_MSC_VER)
+#define block_prefetch(block) PreFetchCacheLine(PF_TEMPORAL_LEVEL_1, (block))
+#else
+#define block_prefetch(block) ((void)sizeof(block))
+#endif
+
 #if RPMALLOC_TEST_YIELD_POINTS
 #if !PLATFORM_WINDOWS
 #include <time.h>
@@ -6052,13 +6062,18 @@ heap_get_page(heap_t* heap, uint32_t size_class) {
 	return heap_get_page_generic(heap, size_class);
 }
 
-//! Pop a block from the heap local free list
+//! Pop a block from the heap local free list and prefetch the next one. Reading the link of the popped block is the
+//  costliest part of an allocation, a cache miss whenever the block was freed long ago or by another thread, and the
+//  prefetch lets the miss of the next allocation from the list overlap with the work of the caller in between
 static inline RPMALLOC_ALLOCATOR void*
 heap_pop_local_free(heap_t* heap, uint32_t size_class) {
 	block_t** free_list = heap->local_free + size_class;
 	block_t* block = *free_list;
-	if (EXPECTED(block != 0))
-		*free_list = block->next;
+	if (EXPECTED(block != 0)) {
+		block_t* next = block->next;
+		*free_list = next;
+		block_prefetch(next);
+	}
 	return block;
 }
 
