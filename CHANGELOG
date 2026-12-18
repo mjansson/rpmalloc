@@ -32,22 +32,29 @@ thread stopped using are reclaimed.
 Pages of released heaps. A heap released for a second (HEAP_ORPHAN_DELAY_MS) without a thread taking
 it hands its pages to per size class orphan lists that any thread allocates from, a thread taking
 the other orphan pages of the same 8MiB region along. The free blocks of a thread pool's retired
-workers were stuck until a thread took their heap. A heap takes its own free pages first, then
-partly used and empty orphan pages, then new pages. A released heap retires its empty medium-large
-and large pages and decommits its free pages of those types.
+workers were stuck until a thread took their heap. A heap takes its own committed free pages first,
+then shared free pages (see Free page decommit), its own decommitted free pages, partly used and
+empty orphan pages, then new pages. A released heap retires its empty medium-large and large pages
+and decommits its free pages of those types.
 
-Free page decommit. Free pages beyond a few kept for reuse (4 small, 2 medium-small, 1 medium-large
-and 1 large page) are decommitted once unused through a decommit window of PAGE_DECOMMIT_DELAY_MS,
-250 ms by default, instead of past a fixed page count, so workloads that allocate in phases no
-longer decommit and fault in the same pages. The window is shortened, to a quarter at most, while
-more heaps free pages than there are processors, and within it a hard limit (64 small, 32
-medium-small, 16 medium-large or 8 large free pages) decommits a quarter of the limit at once. A
-heap taking a new page decommits the free pages of other types it holds at their threshold. No
-background thread is used, and rpmalloc_thread_collect decommits the free pages beyond the kept ones
-right away. Pages are decommitted in batches sorted by address, one call per run of contiguous
-pages. On Apple platforms decommit uses MADV_FREE_REUSABLE, which takes the pages off the process
-footprint, where MADV_DONTNEED freed nothing. On systems with 64KiB pages, and with a huge page or
-custom page size equal to a page type size, the free pages of that type are now decommitted too.
+Free page decommit. A heap keeps a few free pages for reuse (4 small, 2 medium-small, 1 medium-large
+and 1 large page) and gives up those beyond them once unused through a decommit window of
+PAGE_DECOMMIT_DELAY_MS, 250 ms by default, instead of decommitting past a fixed page count, so
+workloads that allocate in phases no longer decommit and fault in the same pages. The window is
+shortened, to a quarter at most, while more heaps free pages than there are processors, and within
+it a hard limit (64 small, 32 medium-small, 16 medium-large or 8 large free pages) gives up a
+quarter of the limit at once. A thread heap gives its pages to shared free pages of each page type,
+which any thread heap takes, a batch at a time, before committing memory, and which are decommitted
+once unused for PAGE_SHARE_DELAY_MS, 1 s by default, so threads freeing and allocating large amounts
+in turn, as the ThinLTO backends of lld, reuse the memory instead of faulting it in again. First
+class heaps, heaps with another decommit policy and builds with PAGE_SHARE_DELAY_MS=0 decommit the
+pages they give up. A heap taking a new page decommits the free pages of other types it holds at
+their threshold. No background thread is used, and rpmalloc_thread_collect decommits the free pages
+beyond the kept ones right away. Pages are decommitted in batches sorted by address, one call per
+run of contiguous pages. On Apple platforms decommit uses MADV_FREE_REUSABLE, which takes the pages
+off the process footprint, where MADV_DONTNEED freed nothing. On systems with 64KiB pages, and with
+a huge page or custom page size equal to a page type size, the free pages of that type are now
+decommitted too.
 
 Commit on demand. With decommit enabled, pages commit their memory in parts as their blocks are
 used, at least doubling each time, at most five commit calls per page, instead of in full. A large
