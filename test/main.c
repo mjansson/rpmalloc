@@ -6807,14 +6807,20 @@ test_page_decommit(void) {
 // Memory interface failing the next commit or decommit when asked to, used by test_huge_cache and
 // test_page_commit_parts. It keeps the alignment padding mapped and reports it in the mapped size, so the mapped region
 // extends beyond the requested size. It counts the unmapped mappings and the decommitted bytes. The memory is mapped
-// accessible and a decommit discards it, as on Linux, and on Windows too
+// accessible and a decommit discards it, as on Linux, and on Windows too. The counts are declared only where the tests
+// reading them are built, clang warns of a global set but never read
 static int test_commit_fail_next;
 static int test_commit_collect_next;
 static int test_decommit_fail_next;
 static size_t test_commit_calls;
 static size_t test_commit_fail_maps;
+#if !defined(_WIN32) || (!RPMALLOC_TEST_OVERRIDE && RPMALLOC_FIRST_CLASS_HEAPS)
+#define TEST_COMMIT_FAIL_COUNT_UNMAPS 1
 static size_t test_commit_fail_unmaps;
+#endif
+#if !defined(_WIN32)
 static size_t test_commit_fail_decommitted;
+#endif
 
 static void*
 test_commit_fail_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
@@ -6843,7 +6849,9 @@ test_commit_fail_unmap(void* address, size_t offset, size_t mapped_size) {
 #else
 	munmap(pointer_offset(address, -(ptrdiff_t)offset), mapped_size);
 #endif
+#if TEST_COMMIT_FAIL_COUNT_UNMAPS
 	++test_commit_fail_unmaps;
+#endif
 }
 
 static int
@@ -6868,12 +6876,12 @@ test_commit_fail_decommit(void* address, size_t size) {
 		test_decommit_fail_next = 0;
 		return 1;
 	}
-	test_commit_fail_decommitted += size;
 #if defined(_WIN32)
 	if (!VirtualFree(address, size, MEM_DECOMMIT))
 		return 1;
 	return VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) ? 0 : 1;
 #else
+	test_commit_fail_decommitted += size;
 	return madvise(address, size, MADV_DONTNEED);
 #endif
 }
