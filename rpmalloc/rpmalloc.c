@@ -1230,8 +1230,11 @@ static const uint32_t global_page_units[4] = {1, MEDIUM_SMALL_PAGE_SIZE / SMALL_
 static uint32_t global_thp_mask;
 
 //! Page types of span mappings advised against huge pages when mapped, in system mode "always". Small page spans
-//  are advised for huge pages again once their heap uses more than their first huge page
+//  are advised for huge pages again once their heap uses more than their first huge page. Only read where the
+//  platform has MADV_HUGEPAGE, and only declared there, clang warns of a global set but never read
+#if defined(MADV_HUGEPAGE)
 static uint32_t global_thp_nohuge_mask;
+#endif
 //! Set if the system backs huge block mappings advised for transparent huge pages, whether or not enable_thp is set.
 //  Huge blocks then get huge pages by default, and for heaps whose huge page mode is RPMALLOC_HUGE_PAGES_ON
 static int os_thp_capable;
@@ -1241,8 +1244,10 @@ static int os_thp_always;
 //  protection, see rpmalloc_config_t::reserve_only
 static int os_reserve_only;
 //! Set from the first initialization in reserve-only mode and never cleared, as its spans can outlive a finalize:
-//  commits of the OS interface then change the protection
+//  commits of the OS interface then change the protection. Reserve-only mappings exist on Linux with decommit only
+#if defined(__linux__) && ENABLE_DECOMMIT
 static int os_reserve_protect;
+#endif
 
 //! Index of the first page of a small page span past its first huge page, whose initialization advises the span for
 //  huge pages, so a heap using less than a huge page of small pages does not make a whole huge page resident. Zero
@@ -7158,8 +7163,10 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 		os_reserve_only = 1;
 #endif
 	// Never cleared, spans mapped reserve-only can be kept across a finalize
+#if defined(__linux__) && ENABLE_DECOMMIT
 	if (os_reserve_only)
 		os_reserve_protect = 1;
+#endif
 	global_config.reserve_only = os_reserve_only;
 
 	os_huge_reserve = 0;
@@ -7214,15 +7221,19 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 	global_config.enable_thp = os_thp;
 	os_thp_always = thp_always;
 	global_thp_mask = 0;
+#if defined(MADV_HUGEPAGE)
 	global_thp_nohuge_mask = 0;
+#endif
 	global_thp_small_page = 0;
 	if (os_thp) {
 		if ((os_thp_size >= global_config.page_size) && (os_thp_size <= (2 * 1024 * 1024)))
 			global_thp_mask |= (1U << PAGE_HUGE);
+#if defined(MADV_HUGEPAGE)
 		if (thp_always)
 			global_thp_nohuge_mask =
 			    ((1U << PAGE_SMALL) | (1U << PAGE_MEDIUM_SMALL) | (1U << PAGE_MEDIUM_LARGE) | (1U << PAGE_LARGE)) &
 			    ~global_thp_mask;
+#endif
 		size_t thp_page = os_thp_size / SMALL_PAGE_SIZE;
 		global_thp_small_page = (thp_page > SPAN_SMALL_FIRST_PAGE) ? (uint32_t)thp_page : SPAN_SMALL_FIRST_PAGE;
 	} else if (os_thp_capable) {

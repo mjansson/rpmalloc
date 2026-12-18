@@ -45,6 +45,10 @@
  * Time under TSAN matters more for finding races than raw wall-clock time.
  */
 
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <rpmalloc.h>
 #include <thread.h>
 
