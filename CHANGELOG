@@ -180,6 +180,20 @@ on an unmap only by what the mapping committed. rpmalloc_thread_statistics repor
 blocks of the heap as span_use[4].current, which read zero. rpmalloc_dump_statistics with leak
 detection no longer crashes while other threads free blocks into full pages.
 
+32-bit targets build and run again. Spans are 32MiB on 32-bit targets, the smallest span holding a
+large page. A heap maps a span for each page type it uses, and with 256MiB spans a few threads used
+up the address space. On 32-bit POSIX targets a span is first mapped at its exact size, holding up
+to four maps that start off a span boundary while it tries again and falling back to the oversized
+map if none starts on one, so spans also fit in the free ranges of the span size that a fragmented
+address space has left. Slot table entries are padded to 16 bytes as on 64-bit targets, and the
+overflow check of the calloc functions compiles on 32-bit Linux, where gcc rejected its pointer
+type.
+
+rpmalloc_dump_statistics with leak detection no longer crashes in builds without optimization while
+another thread allocates. It read the partial span of each page type of a heap twice, and the thread
+of the heap can clear it in between, once the span has no page left to initialize, as a 32MiB span
+of large pages has after its first page.
+
 
 2.0.1
 

@@ -249,7 +249,13 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #define LARGE_PAGE_SIZE (1 << LARGE_PAGE_SIZE_SHIFT)
 #define LARGE_PAGE_MASK (~((uintptr_t)LARGE_PAGE_SIZE - 1))
 
+//! A heap allocates from spans of its own, at least one for each page type it uses. A 32-bit address space holds only
+//  sixteen spans of 256MiB, so 32-bit targets take the smallest span holding a large page past its metadata page
+#if ARCH_64BIT
 #define SPAN_SIZE (256 * 1024 * 1024)
+#else
+#define SPAN_SIZE (32 * 1024 * 1024)
+#endif
 #define SPAN_MASK (~((uintptr_t)(SPAN_SIZE - 1)))
 
 //! A span is divided in slots of the small page size. The slot table at the span start maps each slot to the page
@@ -265,9 +271,13 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 #define SPAN_HEAD_SLOT_COUNT 4
 //! The page structures of a span of pages are packed after the slot table, indexed by page
 #define SPAN_PAGE_ARRAY_OFFSET SPAN_SLOT_TABLE_SIZE
-//! The slot table and page structures of a span of small pages cover its first pages, which are not used
+//! The slot table and page structures of a span of small pages cover its first pages, which are not used, and so do
+//  the slots whose slot table entries the span header overlays, more than the metadata covers in a 32MiB span
 #define SPAN_SMALL_METADATA_SIZE (SPAN_PAGE_ARRAY_OFFSET + ((SPAN_SIZE / SMALL_PAGE_SIZE) * PAGE_HEADER_SIZE))
-#define SPAN_SMALL_FIRST_PAGE ((SPAN_SMALL_METADATA_SIZE + (SMALL_PAGE_SIZE - 1)) / SMALL_PAGE_SIZE)
+#define SPAN_SMALL_METADATA_PAGES ((SPAN_SMALL_METADATA_SIZE + (SMALL_PAGE_SIZE - 1)) / SMALL_PAGE_SIZE)
+#define SPAN_HEADER_SLOT_ENTRIES (SPAN_HEADER_SIZE >> SPAN_SLOT_ENTRY_SHIFT)
+#define SPAN_SMALL_FIRST_PAGE \
+	((SPAN_SMALL_METADATA_PAGES > SPAN_HEADER_SLOT_ENTRIES) ? SPAN_SMALL_METADATA_PAGES : SPAN_HEADER_SLOT_ENTRIES)
 //! Spans of larger pages keep the metadata in the first page, which is not used
 #define SPAN_FIRST_PAGE 1
 //! Spans committing on demand commit their metadata in chunks of this size, the slot table and the first chunk of
@@ -319,13 +329,14 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 	} while (0)
 #endif
 
-//! Store num * size in total, returning non-zero on overflow
+//! Store num * size in total, returning non-zero on overflow. The type generic builtin takes size_t as it is, which
+//  is unsigned int on 32-bit Linux, where the unsigned long pointer of __builtin_umull_overflow does not match it
 static inline int
 size_mul_overflow(size_t num, size_t size, size_t* total) {
 #if PLATFORM_WINDOWS
 	return (SizeTMult(num, size, total) != S_OK);
 #else
-	return __builtin_umull_overflow(num, size, total);
+	return __builtin_mul_overflow(num, size, total);
 #endif
 }
 
@@ -826,6 +837,11 @@ typedef struct page_slot_t {
 	//  without a heap never matches, and the fast path checks ownership and eligibility with one compare. Threads
 	//  freeing into the page read it while the owner updates it, and never find their own heap in it
 	atomic_uintptr_t key;
+#if ARCH_32BIT
+	//! Pads the entry to the 16 bytes of SPAN_SLOT_ENTRY_SHIFT, so the span header overlays the same eight entries as
+	//  on 64-bit, of slots a span of small pages does not use (see SPAN_SMALL_FIRST_PAGE)
+	uintptr_t padding[2];
+#endif
 } page_slot_t;
 
 //! Fast free key of a page that takes the generic free path
@@ -1010,6 +1026,7 @@ _Static_assert(SPAN_SMALL_METADATA_SIZE <= (SPAN_SMALL_FIRST_PAGE * SMALL_PAGE_S
 _Static_assert((SPAN_PAGE_ARRAY_OFFSET + ((SPAN_SIZE / MEDIUM_SMALL_PAGE_SIZE) * PAGE_HEADER_SIZE)) <=
                    (SPAN_FIRST_PAGE * MEDIUM_SMALL_PAGE_SIZE),
                "Span metadata overlaps pages");
+_Static_assert(SPAN_SIZE >= ((SPAN_FIRST_PAGE + 1) * LARGE_PAGE_SIZE), "Span does not hold a large page");
 // An aligned huge block starts at the first multiple of the alignment past the header, below the maximum alignment
 _Static_assert((RPMALLOC_MAX_ALIGNMENT <= (SPAN_HEAD_SLOT_COUNT << SPAN_SLOT_SHIFT)),
                "Huge block span head slots do not cover the largest alignment");
@@ -1729,6 +1746,39 @@ os_set_page_name(void* address, size_t size) {
 	os_set_page_name_to(address, size, os_huge_pages ? global_config.huge_page_name : global_config.page_name);
 }
 
+#if ARCH_32BIT && !PLATFORM_WINDOWS
+static void*
+os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail, int reserve);
+
+//! Map exactly a size of whole alignments at an alignment. As spans and huge blocks are unmapped, a 32-bit address
+//  space fragments into free ranges of the span size at span boundaries, which a map of the size plus the alignment
+//  does not fit while a map of the size does. The system places a map in the highest free range it fits, which need not
+//  start at an alignment, so a map off an alignment is held to keep the next map out of its range until a map starts at
+//  an alignment, and the held maps are then unmapped. A held map is address space other threads cannot map meanwhile,
+//  so at most four are held before falling back to the map of the size plus the alignment
+static void*
+os_mmap_aligned_exact(size_t size, size_t alignment, int reserve) {
+	void* held[4];
+	size_t held_count = 0;
+	void* ptr = 0;
+	while (held_count < (sizeof(held) / sizeof(held[0]))) {
+		size_t offset = 0;
+		size_t mapped_size = 0;
+		ptr = os_mmap_report(size, 0, &offset, &mapped_size, 0, reserve);
+		if (!ptr || !((uintptr_t)ptr & (uintptr_t)(alignment - 1)))
+			break;
+		held[held_count++] = ptr;
+		ptr = 0;
+	}
+	for (size_t iheld = 0; iheld < held_count; ++iheld)
+		munmap(held[iheld], size);
+#if ENABLE_STATISTICS
+	statistics_sub_saturating(&global_statistics.page_mapped, (held_count * size) / global_config.page_size);
+#endif
+	return ptr;
+}
+#endif
+
 //! Map memory, aligned to the alignment if not zero. Only a map with report_fail set calls the map fail callback, a
 //  caller recovering from the failure, as for the speculative target of a huge block remap, does not report it. A
 //  reserve map (Linux) has no access until committed, see os_mcommit. A huge page map that fails, as on fragmented
@@ -1736,10 +1786,21 @@ os_set_page_name(void* address, size_t size) {
 //  backed by transparent huge pages. Windows commits at map time only with decommit disabled, as committed pages count
 //  against the commit limit even untouched, and without VirtualAlloc2 (before Windows 10) keeps the alignment padding
 //  mapped, returning the part before the block in offset. Other platforms unmap the padding (whole mapping pages) not
-//  to hold unusable address space or huge page reservations, offset is zero. Offset is not written without an alignment
+//  to hold unusable address space or huge page reservations, offset is zero, and on 32-bit targets first map a size of
+//  whole alignments as is, see os_mmap_aligned_exact. Offset is not written without an alignment
 static void*
 os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail, int reserve) {
 	(void)sizeof(reserve);
+#if ARCH_32BIT && !PLATFORM_WINDOWS
+	if (alignment && !(size & (alignment - 1))) {
+		void* exact = os_mmap_aligned_exact(size, alignment, reserve);
+		if (exact) {
+			*offset = 0;
+			*mapped_size = size;
+			return exact;
+		}
+	}
+#endif
 	size_t map_size = size + alignment;
 #if PLATFORM_WINDOWS
 #if ENABLE_DECOMMIT
@@ -7319,7 +7380,8 @@ span_deferred_block_count(span_t* span) {
 //  They stay counted in alloc_current until their heap collects them, so the outstanding count less these is the
 //  blocks not freed. Huge blocks are freed at once and never wait. The heap level lists are read from their count,
 //  the spans of a heap are walked and must not be unmapped meanwhile by rpmalloc_heap_free_all. The other calls
-//  freeing all of a listed heap take its spans under the lock (see heap_free_all_take_spans)
+//  freeing all of a listed heap take its spans under the lock (see heap_free_all_take_spans). The thread of a heap
+//  clears a partial span pointer meanwhile once the span has no page left to initialize, so each is read once
 static long long
 statistics_pending_deferred_blocks(void) {
 	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
@@ -7332,8 +7394,9 @@ statistics_pending_deferred_blocks(void) {
 		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
 			deferred += (long long)atomic_load_explicit(&heap->thread_free_count, memory_order_relaxed);
 			for (uint32_t itype = 0; itype < 4; ++itype) {
-				if (heap->span_partial[itype])
-					deferred += span_deferred_block_count(heap->span_partial[itype]);
+				span_t* span_partial = heap->span_partial[itype];
+				if (span_partial)
+					deferred += span_deferred_block_count(span_partial);
 			}
 			for (span_t* span = heap->span_full; span; span = span->next)
 				deferred += span_deferred_block_count(span);
