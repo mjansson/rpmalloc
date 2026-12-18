@@ -7185,6 +7185,118 @@ test_page_size_decommit(void) {
 	return 0;
 }
 
+#if !RPMALLOC_TEST_OVERRIDE
+// 32MiB of 1000 byte blocks in 64KiB pages
+#define PAGE_SHARE_BLOCKS 32768
+static void* test_share_block[PAGE_SHARE_BLOCKS];
+
+static int
+test_share_alloc(void) {
+	for (size_t iblock = 0; iblock < PAGE_SHARE_BLOCKS; ++iblock) {
+		test_share_block[iblock] = rpmalloc(1000);
+		if (!test_share_block[iblock])
+			return test_fail("Allocation failed");
+		memset(test_share_block[iblock], (int)(iblock & 0xFF), 1000);
+	}
+	return 0;
+}
+
+static int
+test_share_free(void) {
+	for (size_t iblock = 0; iblock < PAGE_SHARE_BLOCKS; ++iblock) {
+		const unsigned char* block = (const unsigned char*)test_share_block[iblock];
+		if ((block[0] != (iblock & 0xFF)) || (block[999] != (iblock & 0xFF)))
+			return test_fail("Block in a page another thread heap gave up overlaps another block");
+		rpfree(test_share_block[iblock]);
+	}
+	return 0;
+}
+
+static void
+test_share_burst_thread(void* arg) {
+	(void)sizeof(arg);
+	int failed = test_share_alloc() || test_share_free();
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)failed);
+}
+
+static int
+test_share_burst(void) {
+	thread_arg targ;
+	targ.fn = test_share_burst_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	if (!thread)
+		return test_fail("Failed to start thread in page share test");
+	return thread_join(thread) ? -1 : 0;
+}
+#endif
+
+static int
+test_page_share(void) {
+#if !RPMALLOC_TEST_OVERRIDE && (!defined(PAGE_SHARE_DELAY_MS) || PAGE_SHARE_DELAY_MS)
+	// The free pages a thread heap gives up at the hard limit of its decommit window stay committed for any thread heap
+	// to take: a thread freeing a burst of 32MiB of small pages decommits none of them, and another thread allocating
+	// as much right after takes them, committing at most the memory of the pages the first heap kept, its blocks
+	// intact. A trim decommits the pages given up right away, and a collect once none took them for the share delay.
+	// Counted by the statistics of the default memory interface, skipped without statistics or with decommit disabled
+#ifdef PAGE_SHARE_DELAY_MS
+	const int share_delay_ms = PAGE_SHARE_DELAY_MS;
+#else
+	const int share_delay_ms = 1000;
+#endif
+	rpmalloc_initialize(0);
+	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536)) {
+		rpmalloc_finalize();
+		printf("Page share test skipped\n");
+		return 0;
+	}
+	const size_t mib = 1024 * 1024;
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+
+	rpmalloc_global_statistics(&before);
+	if (test_share_burst())
+		return -1;
+	rpmalloc_global_statistics(&after);
+	if (!after.mapped) {
+		rpmalloc_finalize();
+		printf("Page share test skipped (statistics)\n");
+		return 0;
+	}
+	if (after.decommitted != before.decommitted)
+		return test_fail("Free pages a thread heap gave up at the hard limit decommitted right away");
+
+	rpmalloc_global_statistics(&before);
+	if (test_share_alloc())
+		return -1;
+	rpmalloc_global_statistics(&after);
+	if ((after.committed - before.committed) >= (16 * mib))
+		return test_fail("Free pages another thread heap gave up not taken before committing memory");
+	if (test_share_free())
+		return -1;
+
+	// The calling thread gave up the pages it took as the other thread did, the trim decommits them all
+	rpmalloc_global_statistics(&before);
+	rpmalloc_thread_trim();
+	rpmalloc_global_statistics(&after);
+	if ((after.decommitted - before.decommitted) < (16 * mib))
+		return test_fail("Trim did not decommit the free pages thread heaps gave up");
+
+	if (test_share_burst())
+		return -1;
+	thread_sleep(share_delay_ms + 500);
+	rpmalloc_global_statistics(&before);
+	rpmalloc_thread_collect();
+	rpmalloc_global_statistics(&after);
+	if ((after.decommitted - before.decommitted) < (16 * mib))
+		return test_fail("Collect did not decommit the free pages thread heaps gave up after the share delay");
+	rpmalloc_finalize();
+	printf("Page share tests passed\n");
+#endif
+	return 0;
+}
+
 #if defined(__linux__) && ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
 #include <sys/wait.h>
 // Memory interface blocking a map while test_overlap_map_block is set, until the process exits
@@ -11090,6 +11202,8 @@ test_run(int argc, char** argv) {
 	if (test_decommit_policy())
 		return -1;
 	if (test_page_size_decommit())
+		return -1;
+	if (test_page_share())
 		return -1;
 	if (test_heap_block_share())
 		return -1;

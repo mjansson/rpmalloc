@@ -356,8 +356,9 @@ RPMALLOC_EXPORT void
 rpmalloc_thread_finalize(void);
 
 //! Perform deferred deallocations pending for the calling thread heap: collect the blocks other threads freed into
-//  its full pages, and decommit its free pages beyond the retain count right away. It leaves the heap the free blocks
-//  and pages it keeps for its next allocations, and is cheap enough to call often while no heap is retired. With first
+//  its full pages, and decommit its free pages beyond the retain count right away, and the free pages thread heaps
+//  gave up that none took for the share delay (PAGE_SHARE_DELAY_MS, 1s). It leaves the heap the free blocks and pages
+//  it keeps for its next allocations, and is cheap enough to call often while no heap is retired. With first
 //  class heaps, while a heap from rpmalloc_heap_acquire_ex released holding blocks is retired (see
 //  rpmalloc_heap_acquire_ex), each call also tries the global heap lock once and never waits for it. A call that gets
 //  the lock sweeps one retired heap, holding the lock for a time that grows with the blocks other threads freed into
@@ -370,18 +371,19 @@ rpmalloc_thread_collect(void);
 //! Collect all of the memory the calling thread heap holds without using it: the blocks other threads freed into its
 //  pages, the free blocks it keeps for its next allocations and the pages left without used blocks, including the
 //  last available page of each size class, and decommit its free pages beyond the few small and medium-small pages
-//  it keeps for reuse. For a thread about to wait for work or stop allocating for a while, its next allocations
-//  initialize pages again. Sweeps a retired heap as rpmalloc_thread_collect does
+//  it keeps for reuse, and the shared free pages as rpmalloc_thread_collect does. For a thread about to wait for work
+//  or stop allocating for a while, its next allocations initialize pages again. Sweeps a retired heap as
+//  rpmalloc_thread_collect does
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect_unused(void);
 
-//! Release the memory of every free page of the calling thread heap and of the cached huge block mappings, whatever
-//  the decommit configuration, after collecting the blocks other threads freed and the pages left without used
-//  blocks. With disable_decommit set the pages stay committed and only their physical memory is released (default
-//  memory interface without huge pages only). The huge block cache is shared by all threads, the cached mappings of
-//  every thread are released. For a program giving memory back at a moment it chooses, as between phases of work or
-//  after a temporary peak, its next allocations fault the pages in again. Sweeps a retired heap as
-//  rpmalloc_thread_collect does
+//! Release the memory of every free page of the calling thread heap and of the cached huge block mappings, whatever the
+//  decommit configuration, after collecting the blocks other threads freed and the pages left without used blocks, and
+//  decommit the free pages thread heaps gave up that none took yet. With disable_decommit set the pages stay committed
+//  and only their physical memory is released (default memory interface without huge pages only). The huge block cache
+//  and the given up pages are shared by all threads, those of every thread are released. For a program giving memory
+//  back at a moment it chooses, as between phases of work or after a temporary peak, its next allocations fault the
+//  pages in again. Sweeps a retired heap as rpmalloc_thread_collect does
 RPMALLOC_EXPORT void
 rpmalloc_thread_trim(void);
 
