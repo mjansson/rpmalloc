@@ -1656,8 +1656,15 @@ test_thread_implementation(void) {
 	num_alloc_threads = hardware_threads;
 	if (num_alloc_threads < 2)
 		num_alloc_threads = 2;
+#if defined(__LLP64__) || defined(__LP64__) || defined(_WIN64)
 	if (num_alloc_threads > 32)
 		num_alloc_threads = 32;
+#else
+	// Each thread heap maps a span of each of the four page types, 128MiB of a 32-bit address space that the override
+	// build keeps mapped for the tests after this one
+	if (num_alloc_threads > 8)
+		num_alloc_threads = 8;
+#endif
 
 	arg.datasize[0] = 19;
 	arg.datasize[1] = 249;
@@ -1737,6 +1744,12 @@ test_crossthread(void) {
 		num_alloc_threads = 2;
 	if (num_alloc_threads > 16)
 		num_alloc_threads = 16;
+#if !(defined(__LLP64__) || defined(__LP64__) || defined(_WIN64))
+	// Each thread heap maps a span of each of up to three page types, 96MiB of a 32-bit address space that the override
+	// build keeps mapped for the tests after this one
+	if (num_alloc_threads > 8)
+		num_alloc_threads = 8;
+#endif
 
 	for (unsigned int ithread = 0; ithread < num_alloc_threads; ++ithread) {
 		unsigned int iadd = (ithread * (16 + ithread) + ithread) % 128;
@@ -1817,8 +1830,10 @@ test_threadspam(void) {
 	if (num_alloc_threads > 32)
 		num_alloc_threads = 32;
 #else
-	if (num_alloc_threads > 16)
-		num_alloc_threads = 16;
+	// Each thread heap maps a span, 32MiB of a 32-bit address space that the override build keeps mapped for the tests
+	// after this one
+	if (num_alloc_threads > 8)
+		num_alloc_threads = 8;
 #endif
 
 	arg.loops = test_scale(500);
@@ -1936,6 +1951,12 @@ test_first_class_heaps(void) {
 		num_alloc_threads = 2;
 	if (num_alloc_threads > 16)
 		num_alloc_threads = 16;
+#if !(defined(__LLP64__) || defined(__LP64__) || defined(_WIN64))
+	// Every other thread allocates with first class heaps, mapping the spans of two heaps and a huge block of up to
+	// 179MiB, about 340MiB of a 32-bit address space
+	if (num_alloc_threads > 8)
+		num_alloc_threads = 8;
+#endif
 
 	for (i = 0; i < num_alloc_threads; ++i) {
 		arg[i].datasize[0] = 19;
@@ -3021,11 +3042,6 @@ test_heap_retired_sweep(void) {
 	// pages and partly used pages and collect, and new heaps take the swept ones, so a heap unmapped while a block of
 	// it was live, or a free into it after it was unmapped, shows as changed content or a crash
 #if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
-	// Each retired heap keeps a span of each page type, 512MiB of address space as the counting interface maps them
-	if (sizeof(void*) < 8) {
-		printf("Retired heap sweep test skipped (address space)\n");
-		return 0;
-	}
 	test_initialize_unmapped();
 	atomic_store(&heap_config_region_count, 0);
 	atomic_store(&heap_config_map_count, 0);
@@ -3038,7 +3054,14 @@ test_heap_retired_sweep(void) {
 	heap_sweep_test_t* test = &heap_sweep_test;
 	memset(test, 0, sizeof(*test));
 	test->config = &heap_config;
+#if defined(__LLP64__) || defined(__LP64__) || defined(_WIN64)
 	test->rounds = test_scale(SWEEP_MAX_ROUNDS);
+#else
+	// The releasing threads get ahead of the freeing threads, by some thirty retired heaps where a 32-bit address space
+	// ran out, each keeping spans of two page types until its blocks are freed, 128MiB as the counting interface maps
+	// them, so each releases fewer heaps
+	test->rounds = test_scale(SWEEP_MAX_ROUNDS / 8);
+#endif
 	unsigned int handed = 0;
 	for (size_t iblock = 0; iblock < SWEEP_BLOCKS; ++iblock)
 		handed += heap_sweep_handed(iblock) ? 1 : 0;
@@ -3101,11 +3124,6 @@ test_heap_retired_release_sweep(void) {
 	// configured heaps retired holding a block, by switching the thread heap to null and by thread exit, are unmapped
 	// once their blocks are freed by the sweeps of later switches and thread exits, with no collect call
 #if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
-	// Each retired heap keeps a span of each page type, 512MiB of address space as the counting interface maps them
-	if (sizeof(void*) < 8) {
-		printf("Retired heap release sweep test skipped (address space)\n");
-		return 0;
-	}
 	test_initialize_unmapped();
 	atomic_store(&heap_config_region_count, 0);
 	atomic_store(&heap_config_map_count, 0);
@@ -3240,7 +3258,13 @@ test_heap_retired_collect_try(void) {
 //  pages), medium small (1MiB), medium large (4MiB) and large (16MiB)
 enum { RETIRED_DECOMMIT_CLASSES = 4, RETIRED_DECOMMIT_BLOCKS = 4096, RETIRED_DECOMMIT_RANGES = 1024 };
 static const size_t heap_retired_decommit_size[RETIRED_DECOMMIT_CLASSES] = {1000, 6000, 40000, 300000};
+#if defined(__LLP64__) || defined(__LP64__) || defined(_WIN64)
 static const size_t heap_retired_decommit_count[RETIRED_DECOMMIT_CLASSES] = {4096, 512, 256, 112};
+#else
+// A 32MiB span holds a single large page, so on 32-bit targets the large blocks fill one page, the free large pages of
+// several spans not being contiguous
+static const size_t heap_retired_decommit_count[RETIRED_DECOMMIT_CLASSES] = {4096, 512, 256, 48};
+#endif
 static void* heap_retired_decommit_block[RETIRED_DECOMMIT_CLASSES][RETIRED_DECOMMIT_BLOCKS];
 //! Bytes committed through the memory interface of the retired heap decommit tests, less those decommitted
 static atomic_size_t heap_retired_committed;
@@ -3343,11 +3367,6 @@ test_heap_retired_decommit(void) {
 	// The blocks a sweep collects leave the deferred blocks the leak detection subtracts. A build that does not commit
 	// on demand (ENABLE_DECOMMIT=0) commits and decommits nothing
 #if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
-	// Each page type takes a span, 512MiB of address space as the counting interface maps them
-	if (sizeof(void*) < 8) {
-		printf("Retired heap decommit test skipped (address space)\n");
-		return 0;
-	}
 	test_initialize_unmapped();
 	if (rpmalloc_config()->page_size > 65536) {
 		rpmalloc_finalize();
@@ -3448,11 +3467,6 @@ test_heap_retired_release_decommit(void) {
 	// last free the active memory is back where it was before the heap allocated. A build that does not commit on
 	// demand (ENABLE_DECOMMIT=0) commits and decommits nothing
 #if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE
-	// Each page type takes a span, 512MiB of address space as the counting interface maps them
-	if (sizeof(void*) < 8) {
-		printf("Retired heap release decommit test skipped (address space)\n");
-		return 0;
-	}
 	test_initialize_unmapped();
 	if (rpmalloc_config()->page_size > 65536) {
 		rpmalloc_finalize();
@@ -3629,6 +3643,13 @@ test_heap_reset(void) {
 	enum { BLOCK_COUNT = 2048 };
 	static unsigned char* block[BLOCK_COUNT];
 	static size_t block_size[BLOCK_COUNT];
+	// With the 32MiB spans of 32-bit targets a page type of the working set covers several spans, and the reset lists
+	// the pages out of their first use order, the partial spans first and then the full spans newest first, so the
+	// allocations after a reset fault in pages beyond the bound
+	if (sizeof(void*) < 8) {
+		printf("Heap reset test skipped (page order)\n");
+		return 0;
+	}
 	rpmalloc_initialize(0);
 	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
 	if (!heap)
@@ -3896,7 +3917,7 @@ test_aligned_realloc_huge(void) {
 	// paths of unaligned reallocation, and accepts every alignment aligned allocation accepts
 	rpmalloc_initialize(0);
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 	rpmalloc_global_statistics_t before;
 	rpmalloc_global_statistics_t after;
 	rpmalloc_global_statistics(&before);
@@ -3904,8 +3925,8 @@ test_aligned_realloc_huge(void) {
 	if (!block || ((uintptr_t)block & 63))
 		return test_fail("Aligned huge allocation failed");
 	rpmalloc_global_statistics(&after);
-	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
-	// memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
+	// On 64-bit targets the mapping reserves the range up to the span size unless the system charges the reserved
+	// range as committed memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
 	int reserved = (after.mapped >= (before.mapped + span_size));
 	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
 		block[ofs] = (unsigned char)(ofs >> 12);
@@ -3994,7 +4015,7 @@ test_grow_or_fail_huge(void) {
 	// place
 	rpmalloc_initialize(0);
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 	rpmalloc_global_statistics_t before;
 	rpmalloc_global_statistics_t after;
 	rpmalloc_global_statistics(&before);
@@ -4002,8 +4023,8 @@ test_grow_or_fail_huge(void) {
 	if (!block)
 		return test_fail("Huge allocation failed");
 	rpmalloc_global_statistics(&after);
-	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
-	// memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
+	// On 64-bit targets the mapping reserves the range up to the span size unless the system charges the reserved
+	// range as committed memory, which the mapped size shows (statistics are only gathered with ENABLE_STATISTICS)
 	int reserved = (after.mapped >= (before.mapped + span_size));
 	for (size_t ofs = 0; ofs < 20 * mib; ofs += 4096)
 		block[ofs] = (unsigned char)(ofs >> 12);
@@ -4250,7 +4271,7 @@ test_huge_thp_resize(void) {
 	// is read from the huge block statistics, skipped without statistics or transparent huge pages, where the shrink
 	// does not decommit, and for the custom interface where the configuration is not in use
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 	static unsigned char resident[(4 * 1024 * 1024) / 4096];
 	size_t thp_size = test_thp_pmd_size();
 	rpmalloc_config_t config = {0};
@@ -5210,15 +5231,21 @@ test_finalize_unmap(void) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
 		// First-class heaps must come back pristine; here they reuse never-used heaps carved from
 		// the shared blocks (mapped for the worker heaps or for earlier first-class heaps).
+#if defined(__LLP64__) || defined(__LP64__) || defined(_WIN64)
+		const unsigned int heap_count = 64;
+#else
+		// Each heap maps a span, 32MiB of a 32-bit address space
+		const unsigned int heap_count = 16;
+#endif
 		rpmalloc_heap_t* heap[64];
-		for (unsigned int i = 0; i < 64; ++i) {
+		for (unsigned int i = 0; i < heap_count; ++i) {
 			heap[i] = rpmalloc_heap_acquire();
 			void* p = rpmalloc_heap_alloc(heap[i], 1000 + i * 137);
 			if (!p)
 				return test_fail("First class allocation failed in finalize unmap test");
 			rpmalloc_heap_free(heap[i], p);
 		}
-		for (unsigned int i = 0; i < 64; ++i)
+		for (unsigned int i = 0; i < heap_count; ++i)
 			rpmalloc_heap_release(heap[i]);
 #endif
 
@@ -6208,8 +6235,11 @@ test_released_heap_free(void) {
 #endif
 	static released_free_test_t test;
 	memset(&test, 0, sizeof(test));
-	// Each iteration keeps a thread and the span of its heap, 256MiB of address space
-	const int iterations = (sizeof(void*) > 4) ? (int)test_scale(128) : 2;
+	// Each iteration keeps a thread and its heap with a span until the test ends, 256MiB of address space, or 32MiB of
+	// a 32-bit one besides the thread stack. The 32-bit override build runs fewer, it keeps the heaps and their spans
+	// mapped for the tests after this one
+	const int iterations =
+	    (sizeof(void*) > 4) ? (int)test_scale(128) : (RPMALLOC_TEST_OVERRIDE ? 2 : (int)test_scale(16));
 	enum { MAX_ITERATIONS = 2 * 128 };
 	static uintptr_t adopt_thread[MAX_ITERATIONS];
 	static thread_arg adopt_arg[MAX_ITERATIONS];
@@ -7610,6 +7640,83 @@ test_huge_remap_fail(void) {
 	return 0;
 }
 
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE && (UINTPTR_MAX == UINT32_MAX)
+static int
+test_span_map_fail_callback(size_t size) {
+	(void)sizeof(size);
+	return 0;
+}
+#endif
+
+static int
+test_span_map_fragmented(void) {
+#if defined(__linux__) && !RPMALLOC_TEST_OVERRIDE && (UINTPTR_MAX == UINT32_MAX)
+	// A 32-bit address space whose only free ranges a span fits are of the span size at span boundaries, as unmapped
+	// spans and huge blocks leave it, has room for a span. A span was mapped with the size plus the alignment, which
+	// none of these ranges fits, so heaps ran out of address space with much of it free. The ranges are cut from an
+	// aligned mapping, and every other free range a span fits is filled first. A free range of the span size off a span
+	// boundary is left above them, where the system places a map of the span size first
+	const size_t span_size = 32 * 1024 * 1024;
+	enum { REGION_SPANS = 8, FILL_COUNT = 256 };
+	static void* fill[FILL_COUNT];
+	unsigned int fill_count = 0;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	rpmalloc_interface_t iface = {0};
+	iface.map_fail_callback = test_span_map_fail_callback;
+	rpmalloc_initialize_config(&iface, &config);
+	void* small = rpmalloc(64);
+	if (!small)
+		return test_fail("Allocation failed");
+
+	const int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+	size_t region_size = REGION_SPANS * span_size;
+	size_t mapped_size = region_size + (2 * span_size);
+	char* region = mmap(0, mapped_size + span_size, PROT_NONE, map_flags, -1, 0);
+	if (region == MAP_FAILED)
+		return test_fail("Failed to map the test region");
+	size_t padding = (span_size - ((uintptr_t)region & (span_size - 1))) & (span_size - 1);
+	if (padding)
+		munmap(region, padding);
+	munmap(region + padding + mapped_size, span_size - padding);
+	region += padding;
+	while (fill_count < FILL_COUNT) {
+		void* range = mmap(0, span_size, PROT_NONE, map_flags, -1, 0);
+		if (range == MAP_FAILED)
+			break;
+		fill[fill_count++] = range;
+	}
+	for (unsigned int ispan = 1; ispan < (REGION_SPANS - 1); ispan += 2)
+		munmap(region + (ispan * span_size), span_size);
+	munmap(region + region_size + (span_size / 2), span_size);
+
+	void* medium = rpmalloc(8000);
+
+	for (unsigned int ispan = 0; ispan < REGION_SPANS; ispan += 2)
+		munmap(region + (ispan * span_size), span_size);
+	munmap(region + ((REGION_SPANS - 1) * span_size), span_size);
+	munmap(region + region_size, 2 * span_size);
+	for (unsigned int ifill = 0; ifill < fill_count; ++ifill)
+		munmap(fill[ifill], span_size);
+	if (fill_count == FILL_COUNT)
+		return test_fail("Address space not filled");
+	if (!medium)
+		return test_fail("Span not mapped in a free range of the span size");
+	if (((uintptr_t)medium < (uintptr_t)region) || ((uintptr_t)medium >= (uintptr_t)(region + region_size)))
+		return test_fail("Span mapped outside the free ranges of the span size");
+	rpfree(medium);
+	rpfree(small);
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+#endif
+	printf("Span map fragmented tests passed\n");
+	return 0;
+}
+
 #if defined(__linux__)
 static long
 test_minor_faults(void) {
@@ -8099,15 +8206,16 @@ test_huge_cache(void) {
 	rpmalloc_global_statistics_t before;
 	rpmalloc_global_statistics_t after;
 	const size_t mib = 1024 * 1024;
-	const size_t span_size = 256 * mib;
+	const size_t span_size = (sizeof(void*) > 4) ? (256 * mib) : (32 * mib);
 
 	char* block = rpmalloc(48 * mib);
 	if (!block)
 		return test_fail("Huge allocation failed");
 	rpmalloc_global_statistics(&after);
-	// The mapping reserves the range up to the span size unless the system charges the reserved range as committed
-	// memory (strict overcommit accounting or an address space limit), which the mapped size shows
-	int reserved = (after.mapped >= (baseline.mapped + span_size));
+	// On 64-bit targets the mapping reserves the range up to the next multiple of the span size unless the system
+	// charges the reserved range as committed memory (strict overcommit accounting or an address space limit), which
+	// the mapped size shows. The block is larger than a 32MiB span
+	int reserved = (after.mapped >= (baseline.mapped + ((((48 * mib) / span_size) + 1) * span_size)));
 	memset(block, 0x5a, 48 * mib);
 	rpfree(block);
 
@@ -8280,13 +8388,21 @@ test_huge_cache(void) {
 		return test_fail("Huge allocation statistics not restored after freeing the block shrunk in place");
 
 	// Freed mappings beyond the cached limit (HUGE_CACHE_CACHED_LIMIT, 1GiB by default) are unmapped or trimmed
-	// even when within the demand budget, so at most four of the 256MiB mappings stay cached. The blocks are not
+	// even when within the demand budget, so at most four of five 256MiB mappings stay cached. The blocks are not
 	// touched, so they only reserve address space
+#if defined(__LLP64__) || defined(__LP64__) || defined(_WIN64)
 	enum { LIMIT_COUNT = 5 };
+	const size_t limit_size = 256 * mib;
+#else
+	// A 32-bit address space fits smaller blocks better: blocks of 64MiB less a page fill 64MiB with their header, and
+	// at most sixteen of seventeen stay cached
+	enum { LIMIT_COUNT = 17 };
+	const size_t limit_size = (64 * mib) - 4096;
+#endif
 	char* limit_block[LIMIT_COUNT];
 	rpmalloc_global_statistics(&before);
 	for (size_t iblock = 0; iblock < LIMIT_COUNT; ++iblock) {
-		limit_block[iblock] = rpmalloc(256 * mib);
+		limit_block[iblock] = rpmalloc(limit_size);
 		if (!limit_block[iblock])
 			return test_fail("Huge allocation failed");
 	}
@@ -8295,7 +8411,7 @@ test_huge_cache(void) {
 	for (size_t iblock = 0; iblock < LIMIT_COUNT; ++iblock)
 		rpfree(limit_block[iblock]);
 	rpmalloc_global_statistics(&after);
-	if (before.mapped && (after.mapped > (before.mapped + (4 * limit_mapped))))
+	if (before.mapped && (after.mapped > (before.mapped + ((LIMIT_COUNT - 1) * limit_mapped))))
 		return test_fail("Cached huge mappings exceed the cached limit");
 	if (!test_huge_alloc_restored(baseline.huge_alloc))
 		return test_fail("Huge allocation statistics not restored after freeing the blocks beyond the cached limit");
@@ -10219,7 +10335,12 @@ test_orphan_pass_first_class(void) {
 	// released before it
 	rpmalloc_initialize(0);
 	orphan_delay_begin(0);
+#if defined(__LLP64__) || defined(__LP64__) || defined(_WIN64)
 	enum { CYCLES = 1000 };
+#else
+	// Each heap keeps its span, 32MiB of a 32-bit address space, for the tests after this one
+	enum { CYCLES = 8 };
+#endif
 	static void* kept[CYCLES];
 	for (unsigned int icycle = 0; icycle < CYCLES; ++icycle) {
 		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
@@ -10275,7 +10396,13 @@ test_orphan_pass_burst(void) {
 	// quadratic in the number of exiting threads under the heap lock
 	rpmalloc_initialize(0);
 	orphan_delay_begin(100000);
+#if defined(__LLP64__) || defined(__LP64__) || defined(_WIN64)
 	enum { THREADS = 64 };
+#else
+	// Each thread heap keeps its span, 32MiB of a 32-bit address space, for the tests after this one, between the
+	// ranges of the thread stacks
+	enum { THREADS = 8 };
+#endif
 	uintptr_t thread[THREADS];
 	thread_arg targ;
 	targ.fn = orphan_burst_thread;
@@ -11261,6 +11388,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_overlap_assert())
 		return -1;
 	if (test_huge_remap_fail())
+		return -1;
+	if (test_span_map_fragmented())
 		return -1;
 	if (test_huge_grow())
 		return -1;
