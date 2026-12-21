@@ -1269,7 +1269,7 @@ static int os_reserve_protect;
 
 //! Index of the first page of a small page span past its first huge page, whose initialization advises the span for
 //  huge pages, so a heap using less than a huge page of small pages does not make a whole huge page resident. Zero
-//  without transparent huge pages, below the first page of any span
+//  without transparent huge pages for small page spans, below the first page of any span
 static uint32_t global_thp_small_page;
 
 static void*
@@ -1356,8 +1356,9 @@ thp_advise_small_span(span_t* span) {
 
 //! Set if huge pages are enabled, requested with enable_huge_pages and supported by the system
 static int os_huge_pages;
-//! Set if transparent huge pages are used for small page spans as well as huge blocks (Linux/Android): without huge
-//  pages or disable_thp, the system mode is "always", or "madvise" with enable_thp
+//! Set if rpmalloc manages transparent huge pages for small page spans as well as huge blocks (Linux/Android):
+//  without huge pages or disable_thp, the system mode is "always", or "madvise" with enable_thp. Small page spans
+//  only use them if a huge page is smaller than a span, huge blocks if it is at most 2MiB
 static int os_thp;
 //! Size of a transparent huge page
 static size_t os_thp_size;
@@ -7562,7 +7563,9 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 	if (global_config.disable_thp)
 		(void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
 #endif
-	global_config.enable_thp = os_thp;
+	// Small page spans use huge pages only if one fits in a span, not with the 512MiB huge pages of 64KiB base pages
+	int thp_small_span = os_thp && (os_thp_size < SPAN_SIZE);
+	global_config.enable_thp = thp_small_span;
 	os_thp_always = thp_always;
 	global_thp_mask = 0;
 #if defined(MADV_HUGEPAGE)
@@ -7578,8 +7581,10 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 			    ((1U << PAGE_SMALL) | (1U << PAGE_MEDIUM_SMALL) | (1U << PAGE_MEDIUM_LARGE) | (1U << PAGE_LARGE)) &
 			    ~global_thp_mask;
 #endif
-		size_t thp_page = os_thp_size / SMALL_PAGE_SIZE;
-		global_thp_small_page = (thp_page > SPAN_SMALL_FIRST_PAGE) ? (uint32_t)thp_page : SPAN_SMALL_FIRST_PAGE;
+		if (thp_small_span) {
+			size_t thp_page = os_thp_size / SMALL_PAGE_SIZE;
+			global_thp_small_page = (thp_page > SPAN_SMALL_FIRST_PAGE) ? (uint32_t)thp_page : SPAN_SMALL_FIRST_PAGE;
+		}
 	} else if (os_thp_capable) {
 		// Mode "madvise" without enable_thp: huge blocks still get huge pages, which cost little memory as their
 		// mappings are rounded up to whole huge pages only by at most an eighth of their size

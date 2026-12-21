@@ -252,7 +252,8 @@ typedef struct rpmalloc_config_t {
 	//  transparent huge page support (currently implemented for Linux and Android only).
 	//  Set by the build option ENABLE_THP (default 0) when no configuration is passed.
 	//  After initialization the config value reflects if transparent huge pages are used
-	//  for small page spans.
+	//  for small page spans, which they are not if a huge page is as large as a span (256MiB)
+	//  or larger, as the 512MiB huge pages of systems with 64KiB base pages.
 	int enable_thp;
 	//! Disable decommitting unused pages. If set to non-zero, mappings are committed in full
 	//  when mapped and free pages are kept committed (rpmalloc_thread_trim can still release
