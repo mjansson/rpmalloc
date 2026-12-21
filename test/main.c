@@ -2222,6 +2222,23 @@ test_trim(void) {
 	return 0;
 }
 
+#if defined(__linux__)
+//! Size of a transparent huge page, 512MiB on systems with 64KiB base pages, 2MiB if not known
+static size_t
+test_thp_pmd_size(void) {
+	size_t thp_size = 2 * 1024 * 1024;
+	char buf[64] = {0};
+	int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY);
+	if (fd != -1) {
+		ssize_t was_read = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (was_read > 0)
+			thp_size = (size_t)strtoull(buf, 0, 10);
+	}
+	return thp_size;
+}
+#endif
+
 #if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
 //! Read the VmFlags of the mapping holding the address from /proc/self/smaps, returns zero if not found
 static int
@@ -2262,7 +2279,8 @@ static int
 test_heap_huge_pages(void) {
 #if defined(__linux__) && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
 	// The huge page mode of a heap advises its huge block mappings at map time, and a cached mapping is only reused
-	// for a heap with the same mode. Skipped without transparent huge page support in mode "madvise"
+	// for a heap with the same mode. Skipped without transparent huge page support in mode "madvise", or with huge
+	// pages larger than the 2MiB huge blocks use, as the 512MiB huge pages of 64KiB base pages
 	char thp_state[128] = {0};
 	int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY);
 	if (fd >= 0) {
@@ -2270,7 +2288,7 @@ test_heap_huge_pages(void) {
 		(void)got;
 		close(fd);
 	}
-	if (!strstr(thp_state, "[madvise]")) {
+	if (!strstr(thp_state, "[madvise]") || (test_thp_pmd_size() > (2 * 1024 * 1024))) {
 		printf("Heap huge pages test skipped\n");
 		return 0;
 	}
@@ -4234,15 +4252,7 @@ test_huge_thp_resize(void) {
 	const size_t mib = 1024 * 1024;
 	const size_t span_size = 256 * mib;
 	static unsigned char resident[(4 * 1024 * 1024) / 4096];
-	size_t thp_size = 2 * mib;
-	char buf[64] = {0};
-	int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY);
-	if (fd != -1) {
-		ssize_t was_read = read(fd, buf, sizeof(buf) - 1);
-		close(fd);
-		if (was_read > 0)
-			thp_size = (size_t)strtoull(buf, 0, 10);
-	}
+	size_t thp_size = test_thp_pmd_size();
 	rpmalloc_config_t config = {0};
 	config.enable_thp = 1;
 	rpmalloc_initialize_config(0, &config);
@@ -5082,18 +5092,14 @@ test_transparent_huge_pages(void) {
 	int ret = test_huge_pages_alloc();
 
 #if defined(__linux__)
-	if ((ret == 0) && thp_in_use) {
+	size_t thp_size = test_thp_pmd_size();
+	// Small page spans cannot use a huge page as large as a span, as the 512MiB huge pages of 64KiB base pages
+	if ((ret == 0) && thp_in_use && (thp_size >= (256 * 1024 * 1024)))
+		ret = test_fail("Transparent huge pages in use with a huge page too large for small page spans");
+	// Huge blocks use huge pages of at most 2MiB
+	if ((ret == 0) && thp_in_use && (thp_size <= (2 * 1024 * 1024))) {
 		// A huge block mapping ends on a huge page boundary when that adds at most an eighth of its size, so its
 		// last huge page can be a huge page
-		size_t thp_size = 2 * 1024 * 1024;
-		char buf[64] = {0};
-		int fd = open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", O_RDONLY);
-		if (fd != -1) {
-			ssize_t was_read = read(fd, buf, sizeof(buf) - 1);
-			close(fd);
-			if (was_read > 0)
-				thp_size = (size_t)strtoull(buf, 0, 10);
-		}
 		void* block = rpmalloc((17 * 1024 * 1024) + 1);
 		if (!block || (((uintptr_t)block + rpmalloc_usable_size(block)) % thp_size))
 			ret = test_fail("Huge block mapping not a whole number of transparent huge pages");
@@ -8031,14 +8037,17 @@ test_interface_copy(void) {
 	return 0;
 }
 
-//! Set if huge blocks may use transparent huge pages: with enable_thp, and on Linux unless explicit huge pages are
-//  in use, disable_thp is set or the system mode is "never", as huge blocks then get huge pages by default
+//! Set if huge blocks may use transparent huge pages: on Linux with a huge page of at most 2MiB, either with
+//  enable_thp or unless explicit huge pages are in use, disable_thp is set or the system mode is "never", as huge
+//  blocks then get huge pages by default
 static int
 test_huge_thp(void) {
 	const rpmalloc_config_t* config = rpmalloc_config();
+#if defined(__linux__)
+	if (test_thp_pmd_size() > (2 * 1024 * 1024))
+		return 0;
 	if (config->enable_thp)
 		return 1;
-#if defined(__linux__)
 	if (config->enable_huge_pages || config->disable_thp)
 		return 0;
 	char thp_state[128] = {0};
@@ -8050,7 +8059,7 @@ test_huge_thp(void) {
 	}
 	return !strstr(thp_state, "[never]");
 #else
-	return 0;
+	return config->enable_thp;
 #endif
 }
 

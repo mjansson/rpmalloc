@@ -62,13 +62,14 @@ page holding a single block no longer charges 16MiB of commit. A failed commit f
 
 Transparent huge pages by page type. Huge block mappings are advised for huge pages, also in mode
 "madvise" without enable_thp. Small page spans are advised once their heap uses more than their
-first huge page, in mode "always" or with enable_thp (ENABLE_THP=1). Spans of the other page types
-are advised against them in mode "always", as a partly used page would keep a whole huge page
-resident. disable_thp turns them off for the process. A mapping advised for huge pages is written
-before it is read, as a first read faulted in the huge zero page, which the first write then split
-into small pages. Huge block mappings are rounded up to whole huge pages where that adds at most an
-eighth of their size, and a huge block resized in place or reusing a cached mapping is committed up
-to the end of the huge page holding its end.
+first huge page, in mode "always" or with enable_thp (ENABLE_THP=1), if a huge page is smaller than
+a span, so not with the 512MiB huge pages of 64KiB base pages, where enable_thp then reads zero
+after initialization. Spans of the other page types are advised against them in mode "always", as a
+partly used page would keep a whole huge page resident. disable_thp turns them off for the process.
+A mapping advised for huge pages is written before it is read, as a first read faulted in the huge
+zero page, which the first write then split into small pages. Huge block mappings are rounded up to
+whole huge pages where that adds at most an eighth of their size, and a huge block resized in place
+or reusing a cached mapping is committed up to the end of the huge page holding its end.
 
 Huge blocks. Huge block mappings reserve address space up to the next multiple of the span size,
 which span alignment leaves unused anyway, and commit only the block, so cached mappings serve more
