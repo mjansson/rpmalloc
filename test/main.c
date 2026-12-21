@@ -8037,15 +8037,17 @@ test_interface_copy(void) {
 	return 0;
 }
 
-//! Set if huge blocks may use transparent huge pages: with enable_thp, and on Linux unless explicit huge pages are
-//  in use, disable_thp is set, the system mode is "never" or the huge page is larger than 2MiB, as huge blocks then
-//  get huge pages by default
+//! Set if huge blocks may use transparent huge pages: on Linux with a huge page of at most 2MiB, either with
+//  enable_thp or unless explicit huge pages are in use, disable_thp is set or the system mode is "never", as huge
+//  blocks then get huge pages by default
 static int
 test_huge_thp(void) {
 	const rpmalloc_config_t* config = rpmalloc_config();
+#if defined(__linux__)
+	if (test_thp_pmd_size() > (2 * 1024 * 1024))
+		return 0;
 	if (config->enable_thp)
 		return 1;
-#if defined(__linux__)
 	if (config->enable_huge_pages || config->disable_thp)
 		return 0;
 	char thp_state[128] = {0};
@@ -8055,9 +8057,9 @@ test_huge_thp(void) {
 		(void)got;
 		close(fd);
 	}
-	return !strstr(thp_state, "[never]") && (test_thp_pmd_size() <= (2 * 1024 * 1024));
+	return !strstr(thp_state, "[never]");
 #else
-	return 0;
+	return config->enable_thp;
 #endif
 }
 

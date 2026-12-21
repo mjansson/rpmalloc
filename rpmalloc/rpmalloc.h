@@ -246,10 +246,11 @@ typedef struct rpmalloc_config_t {
 	//  also when not set, unless disable_thp is set. Unlike enable_huge_pages this does not
 	//  affect page size or accounting, and unused memory ranges can still be decommitted.
 	//  When the system backs every mapping by huge pages (mode "always") they are used
-	//  regardless, and the allocator advises the mappings where huge pages would keep
-	//  partially used memory resident not to be backed by them. Use disable_thp to opt
-	//  out. Ignored if enable_huge_pages is in effect or if the platform has no
-	//  transparent huge page support (currently implemented for Linux and Android only).
+	//  regardless, except for small page spans with a huge page as large as a span, and
+	//  the allocator advises the mappings where huge pages would keep partially used memory
+	//  resident not to be backed by them. Use disable_thp to opt out. Ignored if
+	//  enable_huge_pages is in effect or if the platform has no transparent huge page
+	//  support (currently implemented for Linux and Android only).
 	//  Set by the build option ENABLE_THP (default 0) when no configuration is passed.
 	//  After initialization the config value reflects if transparent huge pages are used
 	//  for small page spans, which they are not if a huge page is as large as a span (256MiB)
