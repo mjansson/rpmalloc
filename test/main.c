@@ -11338,7 +11338,12 @@ test_initialize(void) {
 
 static void
 test_initialize(void) {
+#if defined(_SC_NPROCESSORS_ONLN)
+	long num = sysconf(_SC_NPROCESSORS_ONLN);
+	hardware_threads = (size_t)(num > 1 ? num : 1);
+#else
 	hardware_threads = 1;
+#endif
 }
 
 #endif
