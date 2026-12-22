@@ -589,6 +589,11 @@ static atomic_uint test_pending_push_count;
 //  hold a thread that found the page full while other threads orphan the page and take it
 atomic_uint rpmalloc_test_full_free_delay_ms;
 
+//! Delay (ms) of the next push of blocks freed into a full page of an orphaned heap after it read the page's heap and
+//  before it takes the heap lock to orphan the page, set by the tests to hold a thread while other threads orphan the
+//  page, take it and fill it again
+atomic_uint rpmalloc_test_orphan_full_delay_ms;
+
 static void
 test_sleep_us(unsigned int delay_us) {
 #if PLATFORM_WINDOWS
@@ -610,23 +615,28 @@ test_pending_push_delay(void) {
 		test_sleep_us(delay_us);
 }
 
-//! Hold the thread pushing blocks freed into a full page for the delay the tests set, or pass a yield point
+//! Hold the calling thread once for the delay the tests set, or pass a yield point
 static void
-test_full_free_delay(void) {
+test_delay_point(atomic_uint* delay) {
 	unsigned int delay_ms = 0;
-	if (atomic_load_explicit(&rpmalloc_test_full_free_delay_ms, memory_order_relaxed))
-		delay_ms = atomic_exchange_explicit(&rpmalloc_test_full_free_delay_ms, 0, memory_order_relaxed);
+	if (atomic_load_explicit(delay, memory_order_relaxed))
+		delay_ms = atomic_exchange_explicit(delay, 0, memory_order_relaxed);
 	if (delay_ms)
 		test_sleep_us(delay_ms * 1000);
 	else
 		test_yield_point();
 }
+#define test_full_free_delay() test_delay_point(&rpmalloc_test_full_free_delay_ms)
+#define test_orphan_full_delay() test_delay_point(&rpmalloc_test_orphan_full_delay_ms)
 #else
 #define test_pending_push_delay() \
 	do {                          \
 	} while (0)
 #define test_full_free_delay() \
 	do {                       \
+	} while (0)
+#define test_orphan_full_delay() \
+	do {                         \
 	} while (0)
 #endif
 
@@ -5570,19 +5580,24 @@ heap_orphan_pages(heap_t* heap) {
 //! Orphan a full page of an orphaned heap that a thread frees blocks into, the freed blocks becoming its thread free
 //  list. The pages that were full when the heap was released are in none of its lists, and the blocks freed into them
 //  would otherwise wait in the heap level list until a thread adopted the heap. The heap lock, taken without waiting,
-//  keeps the heap from being adopted meanwhile; if another thread holds it the page stays with its heap. Returns 1 if
-//  orphaned, 0 if the page stays with its heap, and -1 if the page is no longer full, orphaned by another thread or
-//  taken back by its heap since the full flag was read
+//  keeps the heap from being adopted meanwhile; if another thread holds it the page stays with its heap. The page can
+//  have left the heap since its heap was read: another thread orphaned it, a running heap took it, which needs only the
+//  orphan lock, and flagged it full again. It is then a page of that heap in use by its thread, while the heap it came
+//  from is still orphaned, so the heap of the page is checked again with the lock held, under which no page leaves an
+//  orphaned heap. Returns 1 if orphaned, 0 if the page stays with its heap, and -1 if the page is no longer full or no
+//  longer a page of the heap, orphaned by another thread or taken back by its heap since the full flag was read
 static int
 page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link, uint32_t count) {
-	test_yield_point();
+	test_orphan_full_delay();
 	uintptr_t unlocked = 0;
 	if (atomic_load_explicit(&global_heap_lock, memory_order_relaxed) ||
 	    !atomic_compare_exchange_strong_explicit(&global_heap_lock, &unlocked, get_thread_id(), memory_order_acquire,
 	                                             memory_order_relaxed))
 		return 0;
 	int orphaned = 0;
-	if (atomic_load_explicit(&heap->orphaned, memory_order_relaxed) && !heap->first_class) {
+	if (UNEXPECTED(page->heap != heap)) {
+		orphaned = -1;
+	} else if (atomic_load_explicit(&heap->orphaned, memory_order_relaxed) && !heap->first_class) {
 		unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 		uint64_t list = page_block_to_thread_free_list(page, page_block_offset(page, head), count) | THREAD_FREE_QUEUED;
 		*tail_link = 0;
