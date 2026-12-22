@@ -110,6 +110,7 @@ madvise(caddr_t, size_t, int);
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #if !defined(MREMAP_MAYMOVE)
 // The C library declares mremap and its flags only with _GNU_SOURCE, the values are the kernel's
 #define MREMAP_MAYMOVE 1
@@ -1275,6 +1276,17 @@ static uint32_t global_thp_small_page;
 static void*
 os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size);
 
+#if defined(MADV_HUGEPAGE)
+//! Advise a mapping for or against huge pages, keeping errno: a kernel without transparent huge pages refuses it
+static int
+os_advise_huge(void* address, size_t size, int advice) {
+	int error = errno;
+	int failed = madvise(address, size, advice);
+	errno = error;
+	return failed;
+}
+#endif
+
 //! Advise a fresh mapping of the OS interface for or against huge pages by its page type, before anything accesses
 //  it. A mapping advised for huge pages is written first: the first access, to its header, would otherwise be a read
 //  faulting in the huge zero page, and the write fault after it would split that into small pages instead of
@@ -1285,8 +1297,8 @@ thp_advise(void* address, size_t size, uint32_t type) {
 	if (global_memory_interface->memory_map != os_mmap)
 		return;
 	if (global_thp_nohuge_mask & (1U << type)) {
-		(void)madvise(address, size, MADV_NOHUGEPAGE);
-	} else if ((global_thp_mask & (1U << type)) && !madvise(address, size, MADV_HUGEPAGE)) {
+		(void)os_advise_huge(address, size, MADV_NOHUGEPAGE);
+	} else if ((global_thp_mask & (1U << type)) && !os_advise_huge(address, size, MADV_HUGEPAGE)) {
 		*(volatile uintptr_t*)address = 0;
 		__asm__ __volatile__("" ::: "memory");
 	}
@@ -1327,12 +1339,12 @@ thp_advise_huge(void* address, size_t size, int advice) {
 	}
 #if defined(MADV_HUGEPAGE)
 	if (thp) {
-		if (!madvise(address, size, MADV_HUGEPAGE)) {
+		if (!os_advise_huge(address, size, MADV_HUGEPAGE)) {
 			*(volatile uintptr_t*)address = 0;
 			__asm__ __volatile__("" ::: "memory");
 		}
 	} else if (advice & HUGE_ADVICE_NOHUGE) {
-		(void)madvise(address, size, MADV_NOHUGEPAGE);
+		(void)os_advise_huge(address, size, MADV_NOHUGEPAGE);
 	}
 #else
 	(void)sizeof(address);
@@ -1348,7 +1360,7 @@ thp_advise_small_span(span_t* span) {
 #if defined(MADV_HUGEPAGE)
 	const rpmalloc_interface_t* memory_interface = span->configured ? span->memory_interface : global_memory_interface;
 	if (memory_interface->memory_map == os_mmap)
-		(void)madvise(span, SPAN_SIZE, MADV_HUGEPAGE);
+		(void)os_advise_huge(span, SPAN_SIZE, MADV_HUGEPAGE);
 #else
 	(void)sizeof(span);
 #endif
@@ -1814,7 +1826,7 @@ os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_siz
 	if ((ptr == MAP_FAILED || !ptr) && os_huge_pages) {
 		ptr = mmap(0, map_size, PROT_READ | PROT_WRITE, flags, -1, 0);
 		if (ptr && (ptr != MAP_FAILED)) {
-			(void)madvise(ptr, map_size, MADV_HUGEPAGE);
+			(void)os_advise_huge(ptr, map_size, MADV_HUGEPAGE);
 		}
 	}
 #endif
@@ -6526,6 +6538,53 @@ span_huge_shrink(span_t* span, size_t size) {
 #endif
 
 #if ENABLE_HUGE_REMAP
+//! Check if the kernel can have unmapped the target of a move that failed with the given error, called once the checks
+//  span_huge_remap makes before the move have passed. Only a program changing the mapping during the reallocation still
+//  gets EFAULT or EAGAIN, and a signal can interrupt the move of pages the kernel merged. Out of memory is mostly the
+//  limit on the number of mappings, which the kernel checks before it unmaps the target from Linux 5.2, and after
+//  before
+static NOINLINE int
+os_remap_target_lost(int error) {
+	if (error != ENOMEM)
+		return (error == EFAULT) || (error == EAGAIN) || (error == EINTR);
+	struct utsname name;
+	if (uname(&name))
+		return 1;
+	unsigned int version[2] = {0, 0};
+	const char* release = name.release;
+	for (int ipart = 0; ipart < 2; ++ipart) {
+		for (; (*release >= '0') && (*release <= '9'); ++release)
+			version[ipart] = (version[ipart] * 10) + (unsigned int)(*release - '0');
+		if (*release == '.')
+			++release;
+	}
+	return (version[0] < 5) || ((version[0] == 5) && (version[1] < 2));
+}
+
+#if RPMALLOC_TEST_YIELD_POINTS
+//! Error the next move of a huge block fails with, set by the tests. Where the target can be gone, another thread is
+//  taken to have mapped a page there since, whose address is stored
+atomic_int rpmalloc_test_remap_error;
+_Atomic(void*) rpmalloc_test_remap_page;
+
+static int
+test_remap_fail(void* target, size_t size) {
+	int error = atomic_exchange_explicit(&rpmalloc_test_remap_error, 0, memory_order_relaxed);
+	if (!error)
+		return 0;
+	if (os_remap_target_lost(error)) {
+		munmap(target, size);
+		void* page = mmap(target, global_config.page_size, PROT_READ | PROT_WRITE,
+		                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+		atomic_store_explicit(&rpmalloc_test_remap_page, page, memory_order_relaxed);
+	}
+	errno = error;
+	return 1;
+}
+#else
+#define test_remap_fail(target, size) 0
+#endif
+
 //! Grow a huge block by moving its mapping into a new, larger span aligned reservation with mremap. The kernel moves
 //  the page table entries, so the moved range is neither copied nor faulted in again. Only plain mappings of the
 //  default OS interface are moved: not huge page (hugetlb) mappings, which have stricter remap rules, not spans of a
@@ -6534,8 +6593,14 @@ span_huge_shrink(span_t* span, size_t size) {
 //  map reports a failure that fails the reallocation. A tracked span is relinked in the huge span list of its first
 //  class heap, which only the thread using the heap changes, as it does the block. A span in the global huge span
 //  list leaves it for the move and is added again after, as another thread freeing a neighbour in the list would
-//  write into the old mapping. The moved pages stay committed, only the grown range is committed. Returns the new
-//  block, or 0 if the block cannot be remapped.
+//  write into the old mapping. The moved pages stay committed, only the grown range is committed.
+//  Up to Linux 6.16 a move to a given address unmaps what is there before it checks the mapping to move. When it then
+//  fails, the target can neither be unmapped, as another thread can have mapped memory there since, nor be known to
+//  be gone, as later kernels check first and keep it. Mappings the kernel refuses are not rare: a program call on part
+//  of a block, as madvise with MADV_DONTFORK or MADV_DONTDUMP, mlock or mprotect, splits its mapping, and a locked one
+//  can be at the lock limit. So the block is first grown by as much in place, for which the kernel makes the same
+//  checks while the target is still held, and only fails with ENOMEM once they passed, mostly as other memory follows
+//  the block. If the range is free the block has grown without a move. Returns the block, or 0 if it cannot be remapped
 static void*
 span_huge_remap(span_t* span, size_t size) {
 	if ((global_memory_interface->memory_map != os_mmap) || os_huge_pages || span->offset || span->configured ||
@@ -6545,27 +6610,53 @@ span_huge_remap(span_t* span, size_t size) {
 	size_t old_mapped_size = span->mapped_size;
 	if (alloc_size <= old_mapped_size)
 		return 0;
+	const int caller_errno = errno;
 	size_t offset = 0;
 	size_t mapped_size = 0;
 	size_t reserve_size = os_commit_on_demand() ? os_huge_reserve_size(alloc_size, (int)span->huge_thp) : alloc_size;
 	void* target = os_mmap_report(reserve_size, SPAN_SIZE, &offset, &mapped_size, 0, 0);
-	if (!target)
-		return 0;
-#if !ENABLE_OVERRIDE
-	int global_tracked = span_get_huge_page(span)->is_global_tracked;
-	if (global_tracked)
-		span_huge_global_remove(span);
-#endif
-	void* moved = mremap(span, old_mapped_size, mapped_size, MREMAP_MAYMOVE | MREMAP_FIXED, target);
-	if (moved != target) {
-		os_munmap(target, offset, mapped_size);
-#if !ENABLE_OVERRIDE
-		if (global_tracked)
-			span_huge_global_add(span);
-#endif
+	if (!target) {
+		errno = caller_errno;
 		return 0;
 	}
-	span = target;
+#if !ENABLE_OVERRIDE
+	int global_tracked = 0;
+#endif
+	void* moved = mremap(span, old_mapped_size, mapped_size, 0);
+	if (moved == span) {
+		// The map of the target stays counted, for the grown mapping
+		(void)munmap(target, mapped_size);
+	} else {
+		if (errno != ENOMEM) {
+			os_munmap(target, offset, mapped_size);
+			errno = caller_errno;
+			return 0;
+		}
+#if !ENABLE_OVERRIDE
+		global_tracked = span_get_huge_page(span)->is_global_tracked;
+		if (global_tracked)
+			span_huge_global_remove(span);
+#endif
+		if (!test_remap_fail(target, mapped_size))
+			moved = mremap(span, old_mapped_size, mapped_size, MREMAP_MAYMOVE | MREMAP_FIXED, target);
+		if (moved != target) {
+			// A target that can be gone is left alone, at worst its address range stays mapped
+			if (!os_remap_target_lost(errno))
+				os_munmap(target, offset, mapped_size);
+#if ENABLE_STATISTICS
+			else
+				statistics_sub_saturating(&global_statistics.page_mapped, mapped_size / global_config.page_size);
+#endif
+#if !ENABLE_OVERRIDE
+			if (global_tracked)
+				span_huge_global_add(span);
+#endif
+			errno = caller_errno;
+			return 0;
+		}
+	}
+	errno = caller_errno;
+	span = moved;
 	// The slot table entries and the page hold addresses in the old mapping
 	page_t* page = span_get_huge_page(span);
 	page->block_start = pointer_offset(span, HUGE_HEADER_SIZE);
