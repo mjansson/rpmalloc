@@ -9,6 +9,7 @@
 # writes. See heap_push_pending_page and heap_use_enter in rpmalloc.c.
 race:span_deallocate_block
 race:page_put_thread_free_block
+race:page_put_thread_free_chain
 
 # A cross-thread free reads the used block count of the page, which the owner writes without synchronization,
 # to queue a page whose used blocks are then all in its thread free list. A stale count only queues a page the

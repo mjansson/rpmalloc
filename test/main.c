@@ -11642,7 +11642,7 @@ orphan_worker_stop(orphan_worker_t* worker) {
 	thread_join(worker->thread);
 }
 
-enum { ORPHAN_STEP_BLOCKS = 256 };
+enum { ORPHAN_STEP_BLOCKS = 2048 };
 
 typedef struct orphan_alloc_t {
 	void* block[ORPHAN_STEP_BLOCKS];
@@ -11652,6 +11652,12 @@ typedef struct orphan_alloc_t {
 	unsigned int alloc;
 	unsigned char fill;
 } orphan_alloc_t;
+
+//! Page of a block, of the small page type up to 4KiB and of the medium-small type above
+static uintptr_t
+orphan_page(const void* block, size_t size) {
+	return (uintptr_t)block & ~(uintptr_t)(((size > 4096) ? 1024 : 64) * 1024 - 1);
+}
 
 static void
 orphan_step_alloc(void* arg) {
@@ -11663,7 +11669,7 @@ orphan_step_alloc(void* arg) {
 			break;
 		memset(block, alloc->fill, alloc->size);
 		alloc->block[alloc->count++] = block;
-		if (!alloc->alloc && (pending_page(block) != pending_page(alloc->block[0])))
+		if (!alloc->alloc && (orphan_page(block, alloc->size) != orphan_page(alloc->block[0], alloc->size)))
 			break;
 	}
 }
@@ -11755,6 +11761,12 @@ orphan_step_collect(void* arg) {
 }
 
 static void
+orphan_step_collect_unused(void* arg) {
+	(void)sizeof(arg);
+	rpmalloc_thread_collect_unused();
+}
+
+static void
 orphan_step_free(void* arg) {
 	rpfree(arg);
 	// The free waits in the thread free chain until a flush point, flush it to the page
@@ -11769,6 +11781,8 @@ orphan_alloc_has(const orphan_alloc_t* alloc, const void* block) {
 	}
 	return 0;
 }
+
+extern atomic_uint rpmalloc_test_heap_lock_busy;
 
 //! Free a block into a full page of the released heap, pushed to the heap list at once, and chain a second block of
 //  the page, then flush the chain with the flush held after it found the page full
@@ -11791,7 +11805,7 @@ enum { ORPHAN_WINDOW_TAKEN, ORPHAN_WINDOW_LATE, ORPHAN_WINDOW_OWNED, ORPHAN_WIND
 //  a page of the heap that took it. With chain, the held thread flushes a chain of the page and the orphan pass of the
 //  heap collects the block it pushed before and hands the page to the orphan list in the window
 static int
-orphan_full_window(int mode) {
+orphan_full_window(int mode, int busy) {
 	int late = (mode == ORPHAN_WINDOW_LATE) || (mode == ORPHAN_WINDOW_OWNED);
 	test_initialize_unmapped();
 	orphan_delay_begin(0);
@@ -11842,7 +11856,9 @@ orphan_full_window(int mode) {
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	rpmalloc_heap_t* taker_heap = late ? rpmalloc_get_heap_for_ptr(taken.block[0]) : 0;
 #endif
+	atomic_store(&rpmalloc_test_heap_lock_busy, busy);
 	orphan_worker_wait(&free_held);
+	atomic_store(&rpmalloc_test_heap_lock_busy, 0);
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	if (late && (rpmalloc_get_heap_for_ptr(taken.block[0]) != taker_heap))
 		return test_fail("Full page of a running heap taken from it by a free that read its former heap");
@@ -11972,11 +11988,659 @@ orphan_full_window_chain_owned(void) {
 
 static int
 test_orphan_full_window(void) {
-	if (orphan_full_window(ORPHAN_WINDOW_TAKEN) || orphan_full_window(ORPHAN_WINDOW_LATE) ||
-	    orphan_full_window(ORPHAN_WINDOW_OWNED) || orphan_full_window(ORPHAN_WINDOW_CHAIN) ||
-	    orphan_full_window_chain_owned())
+	// The last one has the heap lock held by another thread when the held free finds the page taken
+	if (orphan_full_window(ORPHAN_WINDOW_TAKEN, 0) || orphan_full_window(ORPHAN_WINDOW_LATE, 0) ||
+	    orphan_full_window(ORPHAN_WINDOW_OWNED, 0) || orphan_full_window(ORPHAN_WINDOW_CHAIN, 0) ||
+	    orphan_full_window_chain_owned() || orphan_full_window(ORPHAN_WINDOW_OWNED, 1))
 		return -1;
 	printf("Orphan full page window tests passed\n");
+	return 0;
+}
+
+extern atomic_uint rpmalloc_test_full_push_hold;
+
+enum { ORPHAN_PUSH_USED, ORPHAN_PUSH_CHAIN, ORPHAN_PUSH_ADOPTED };
+
+//! A thread freeing a block into a full page of a heap in use is held before it pushes the block to the list of the
+//  heap, and the heap is released and orphaned meanwhile. The page must be handed to the orphan lists once the block is
+//  pushed, for another thread to allocate the block. With chain the thread flushes a chain of blocks of the page. With
+//  adopted the heap was orphaned when the free read its flag, a thread adopts it before the free has the heap lock and
+//  exits again while the free is held before the push. If that thread is not started in time the free orphans the page
+//  and is not held. Returns -1 if failed and 1 if the free was not held
+static int
+orphan_full_push(int mode) {
+	const int adopted = (mode == ORPHAN_PUSH_ADOPTED);
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t producer, middle, free_held, taker;
+	static orphan_alloc_t produced, small, taken;
+	static void* freed[3];
+	orphan_worker_start(&free_held);
+	orphan_worker_start(&taker);
+	orphan_worker_start(&producer);
+	produced.size = PENDING_SIZE;
+	produced.count = 0;
+	produced.alloc = 0;
+	produced.fill = 0xcd;
+	orphan_worker_run(&producer, orphan_step_alloc, &produced);
+	unsigned int n = produced.count - 1;
+	if ((n < 4) || (pending_page(produced.block[n]) == pending_page(produced.block[0])))
+		return test_fail("Blocks of the size class not allocated page by page");
+	memcpy(freed, produced.block, sizeof(freed));
+	unsigned int freed_count = 1;
+	if (adopted) {
+		orphan_worker_stop(&producer);
+		atomic_store(&rpmalloc_test_orphan_full_delay_ms, 400);
+	} else if (mode == ORPHAN_PUSH_CHAIN) {
+		// The first of the blocks goes to the list of the heap and the others are chained until the thread collects
+		orphan_worker_run(&free_held, orphan_step_free_three, freed);
+		freed_count = 3;
+	}
+	atomic_store(&rpmalloc_test_full_push_hold, 1);
+	orphan_worker_step(&free_held, (freed_count == 3) ? orphan_step_collect : orphan_step_free, freed[0]);
+	if (adopted) {
+		thread_sleep(100);
+		orphan_worker_start(&middle);
+		small.size = 64;
+		small.count = 0;
+		small.alloc = 1;
+		small.fill = 0x33;
+		orphan_worker_run(&middle, orphan_step_alloc, &small);
+		orphan_worker_run(&middle, orphan_step_free_all, &small);
+	}
+	for (int iwait = 0; (atomic_load(&rpmalloc_test_full_push_hold) != 2) && (iwait < 2000); ++iwait)
+		thread_sleep(1);
+	int held = (atomic_load(&rpmalloc_test_full_push_hold) == 2);
+	orphan_worker_stop(adopted ? &middle : &producer);
+	atomic_store(&rpmalloc_test_full_push_hold, 0);
+	orphan_worker_wait(&free_held);
+	// Take every free page there is, which page comes first depends on whether a sweep ran before
+	taken.size = PENDING_SIZE;
+	taken.count = 0;
+	taken.alloc = ORPHAN_STEP_BLOCKS;
+	taken.fill = 0x77;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	for (unsigned int i = 0; i < freed_count; ++i) {
+		if (!orphan_alloc_has(&taken, freed[i]))
+			return test_fail("Block pushed to the list of a heap orphaned meanwhile not allocated again");
+	}
+	if (orphan_alloc_check(&produced, freed_count) || orphan_alloc_check(&taken, 0))
+		return test_fail("Block content changed while live");
+	orphan_worker_run(&taker, orphan_step_free_all, &taken);
+	for (unsigned int i = freed_count; i < produced.count; ++i)
+		rpfree(produced.block[i]);
+	rpmalloc_thread_collect();
+	orphan_worker_stop(&taker);
+	orphan_worker_stop(&free_held);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	return held ? 0 : 1;
+}
+
+static int
+test_orphan_full_push(void) {
+	for (int mode = ORPHAN_PUSH_USED; mode <= ORPHAN_PUSH_ADOPTED; ++mode) {
+		int result = 1;
+		for (int iround = 0; (iround < 10) && (result > 0); ++iround)
+			result = orphan_full_push(mode);
+		if (result)
+			return (result < 0) ? -1 : test_fail("Free into a full page of an orphaned heap not held");
+	}
+	printf("Orphan full page push tests passed\n");
+	return 0;
+}
+
+extern atomic_uint rpmalloc_test_orphan_pass_hold;
+extern atomic_uint rpmalloc_test_orphan_flag_hold;
+
+// Blocks of this size are initialized one at a time, the only block allocated from a page is its only used block
+enum { PASS_SIZE = 10000 };
+
+static int
+test_orphan_pass_held(void) {
+	// The orphan pass collects the blocks other threads freed into a released heap, which can take long, without the
+	// heap lock: while a pass is held in it, a thread starts and exits, with another heap than the one in the pass. The
+	// blocks of a full page of the heap freed in that time, after the pass collected the heap, are freed into the page
+	// again, which other threads then take. The only block of the last page, with room for more, is freed too, which
+	// queues the page to the heap: the pass empties it, for any thread and size class
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t producer, started, free_other, taker;
+	static orphan_alloc_t produced, taken, other;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&taker);
+	orphan_worker_start(&producer);
+	produced.size = PASS_SIZE;
+	produced.count = 0;
+	produced.alloc = 0;
+	produced.fill = 0xcd;
+	orphan_worker_run(&producer, orphan_step_alloc, &produced);
+	unsigned int n = produced.count - 1;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* pass_heap = rpmalloc_get_heap_for_ptr(produced.block[0]);
+#endif
+	if ((n < 4) || (orphan_page(produced.block[n], PASS_SIZE) == orphan_page(produced.block[0], PASS_SIZE)))
+		return test_fail("Blocks of the size class not allocated page by page");
+	// With the delay at zero the release of the heap orphans it
+	atomic_store(&rpmalloc_test_orphan_pass_hold, 1);
+	atomic_store(&producer.quit, 1);
+	for (int iwait = 0; (atomic_load(&rpmalloc_test_orphan_pass_hold) != 2) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = (atomic_load(&rpmalloc_test_orphan_pass_hold) == 2);
+	uintptr_t last_page = orphan_page(produced.block[n], PASS_SIZE);
+	orphan_worker_run(&free_other, orphan_step_free, produced.block[n]);
+	produced.count = n;
+	static void* freed[ORPHAN_STEP_BLOCKS];
+	memcpy(freed, produced.block, n * sizeof(void*));
+	orphan_worker_run(&free_other, orphan_step_free_all, &produced);
+	orphan_worker_run(&free_other, orphan_step_collect, 0);
+	orphan_worker_start(&started);
+	other.size = 64;
+	other.count = 0;
+	other.alloc = 1;
+	other.fill = 0x11;
+	orphan_worker_run(&started, orphan_step_alloc, &other);
+	int adopted = 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	adopted = (rpmalloc_get_heap_for_ptr(other.block[0]) == pass_heap);
+#endif
+	orphan_worker_run(&started, orphan_step_free_all, &other);
+	orphan_worker_stop(&started);
+	int still_held = (atomic_load(&rpmalloc_test_orphan_pass_hold) == 2);
+	atomic_store(&rpmalloc_test_orphan_pass_hold, 0);
+	thread_join(producer.thread);
+	if (!held)
+		return test_fail("Orphan pass of a heap release not held");
+	if (adopted)
+		return test_fail("Thread adopted a heap during its orphan pass");
+	if (!still_held)
+		return test_fail("Thread start or exit waited for an orphan pass");
+	// Take every free page there is, which page comes first depends on whether a sweep ran before
+	taken.size = PASS_SIZE;
+	taken.count = 0;
+	taken.alloc = ORPHAN_STEP_BLOCKS;
+	taken.fill = 0x77;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	for (unsigned int i = 0; i < n; ++i) {
+		if (!orphan_alloc_has(&taken, freed[i]))
+			return test_fail("Block freed into a heap during its orphan pass not allocated again");
+	}
+	if (orphan_alloc_check(&taken, 0))
+		return test_fail("Block content changed while live");
+	int reused = 0;
+	for (unsigned int i = 0; i < taken.count; ++i)
+		reused |= (orphan_page(taken.block[i], PASS_SIZE) == last_page);
+	if (!reused)
+		return test_fail("Page emptied during the orphan pass of its heap not used again");
+	orphan_worker_run(&taker, orphan_step_free_all, &taken);
+	orphan_worker_stop(&taker);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	printf("Orphan pass hold tests passed\n");
+	return 0;
+}
+
+//! A free flags a page of a heap queued and is held before it pushes the page to the list of the heap, while the heap
+//  is released and the orphan pass leaves the page with it. The push comes after the pass flagged the heap orphaned or,
+//  with late, after it looked at the list and before it flagged the heap. The page is handed over by the heap release
+//  or by the next collect of the unused memory
+static int
+orphan_pass_queued(int late) {
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t producer, free_held, free_other, taker;
+	static orphan_alloc_t produced, taken;
+	orphan_worker_start(&free_held);
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&taker);
+	orphan_worker_start(&producer);
+	produced.size = PASS_SIZE;
+	produced.count = 0;
+	produced.alloc = 0;
+	produced.fill = 0xcd;
+	orphan_worker_run(&producer, orphan_step_alloc, &produced);
+	unsigned int n = produced.count - 1;
+	uintptr_t last_page = orphan_page(produced.block[n], PASS_SIZE);
+	int held = 1;
+	atomic_store(&rpmalloc_test_pending_push_delay_ms, 400);
+	orphan_worker_step(&free_held, orphan_step_free, produced.block[n]);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_pending_push_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	if (late) {
+		atomic_store(&rpmalloc_test_orphan_flag_hold, 1);
+		atomic_store(&producer.quit, 1);
+		for (int iwait = 0; (atomic_load(&rpmalloc_test_orphan_flag_hold) != 2) && (iwait < 5000); ++iwait)
+			thread_sleep(1);
+		orphan_worker_wait(&free_held);
+		held = (atomic_load(&rpmalloc_test_orphan_flag_hold) == 2);
+		atomic_store(&rpmalloc_test_orphan_flag_hold, 0);
+		thread_join(producer.thread);
+	} else {
+		orphan_worker_stop(&producer);
+		orphan_worker_wait(&free_held);
+	}
+	if (!held)
+		return test_fail("Orphan pass of a heap release not held");
+	orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+	taken.size = PASS_SIZE;
+	taken.count = 0;
+	taken.alloc = ORPHAN_STEP_BLOCKS;
+	taken.fill = 0x77;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	int reused = 0;
+	for (unsigned int i = 0; i < taken.count; ++i)
+		reused |= (orphan_page(taken.block[i], PASS_SIZE) == last_page);
+	if (!reused)
+		return test_fail("Page queued to a heap after its orphan pass not used again");
+	produced.count = n;
+	if (orphan_alloc_check(&produced, 0) || orphan_alloc_check(&taken, 0))
+		return test_fail("Block content changed while live");
+	orphan_worker_run(&taker, orphan_step_free_all, &taken);
+	orphan_worker_run(&free_other, orphan_step_free_all, &produced);
+	orphan_worker_stop(&taker);
+	orphan_worker_stop(&free_held);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	return 0;
+}
+
+static int
+test_orphan_pass_queued(void) {
+	if (orphan_pass_queued(0) || orphan_pass_queued(1))
+		return -1;
+	printf("Orphan pass queued page tests passed\n");
+	return 0;
+}
+
+extern atomic_uint rpmalloc_test_heap_lock_hold;
+
+//! Wait for a hold point to be reached
+static int
+orphan_hold_wait(atomic_uint* hold) {
+	for (int iwait = 0; (atomic_load(hold) != 2) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	return (atomic_load(hold) == 2);
+}
+
+//! Another pass goes over an orphaned heap, for a page queued to it late, run by a call collecting memory. Another
+//  thread takes the heap lock and keeps it before the pass ends. The call returns all the same. Returns 1 if the
+//  threads were not held where they should be
+static int
+orphan_pass_end(void) {
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t producer, holder, free_held, free_other;
+	static orphan_alloc_t produced;
+	orphan_worker_start(&free_held);
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&holder);
+	orphan_worker_start(&producer);
+	produced.size = PASS_SIZE;
+	produced.count = 0;
+	produced.alloc = 0;
+	produced.fill = 0xcd;
+	orphan_worker_run(&producer, orphan_step_alloc, &produced);
+	atomic_store(&rpmalloc_test_pending_push_delay_ms, 400);
+	orphan_worker_step(&free_held, orphan_step_free, produced.block[--produced.count]);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_pending_push_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	orphan_worker_stop(&producer);
+	atomic_store(&rpmalloc_test_orphan_flag_hold, 1);
+	// The pass is run by the collect of this step or of the next one
+	thread_sleep(500);
+	orphan_worker_step(&free_other, orphan_step_collect_unused, 0);
+	int held = orphan_hold_wait(&rpmalloc_test_orphan_flag_hold);
+	atomic_store(&rpmalloc_test_heap_lock_hold, held);
+	atomic_store(&holder.quit, 1);
+	held = held && orphan_hold_wait(&rpmalloc_test_heap_lock_hold);
+	atomic_store(&rpmalloc_test_orphan_flag_hold, 0);
+	for (int iwait = 0; ((atomic_load(&free_held.done) != atomic_load(&free_held.start)) ||
+	                     (atomic_load(&free_other.done) != atomic_load(&free_other.start))) &&
+	                    (iwait < 5000);
+	     ++iwait)
+		thread_sleep(1);
+	int still_held = (atomic_load(&rpmalloc_test_heap_lock_hold) == 2);
+	int returned = (atomic_load(&free_held.done) == atomic_load(&free_held.start)) &&
+	               (atomic_load(&free_other.done) == atomic_load(&free_other.start));
+	atomic_store(&rpmalloc_test_heap_lock_hold, 0);
+	thread_join(holder.thread);
+	orphan_worker_wait(&free_held);
+	orphan_worker_wait(&free_other);
+	orphan_worker_run(&free_other, orphan_step_free_all, &produced);
+	orphan_worker_stop(&free_held);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (held && still_held && !returned)
+		return test_fail("Collect waited for a thread holding the heap lock to end an orphan pass");
+	return !held || !still_held;
+}
+
+extern atomic_uint rpmalloc_test_full_kept_hold;
+
+//! A free finds a full page queued to its orphaned heap, where it stays, and is held before it pushes the block to the
+//  list of the heap. The page gets to the pending list only then, and another pass hands it over. The block pushed
+//  after that is found all the same. Returns 1 if the threads were not held where they should be
+static int
+orphan_pass_kept(void) {
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t producer, free_queued, free_held, free_other, taker;
+	static orphan_alloc_t first, produced, taken;
+	orphan_worker_start(&free_queued);
+	orphan_worker_start(&free_held);
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&taker);
+	orphan_worker_start(&producer);
+	first.size = PASS_SIZE;
+	first.count = 0;
+	first.alloc = 1;
+	first.fill = 0x33;
+	orphan_worker_run(&producer, orphan_step_alloc, &first);
+	// Frees the only used block of the page, which queues the page, and is held before the push
+	atomic_store(&rpmalloc_test_pending_push_delay_ms, 1000);
+	orphan_worker_step(&free_queued, orphan_step_free, first.block[0]);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_pending_push_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	// The owner fills the queued page and leaves it full
+	produced.size = PASS_SIZE;
+	produced.count = 0;
+	produced.alloc = 0;
+	produced.fill = 0xcd;
+	orphan_worker_run(&producer, orphan_step_alloc, &produced);
+	orphan_worker_stop(&producer);
+	atomic_store(&rpmalloc_test_full_kept_hold, 1);
+	void* kept = produced.block[1];
+	orphan_worker_step(&free_held, orphan_step_free, kept);
+	int held = 0;
+	while (!held && (atomic_load(&free_held.done) != atomic_load(&free_held.start))) {
+		held = (atomic_load(&rpmalloc_test_full_kept_hold) == 2);
+		thread_sleep(1);
+	}
+	orphan_worker_wait(&free_queued);
+	orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+	atomic_store(&rpmalloc_test_full_kept_hold, 0);
+	orphan_worker_wait(&free_held);
+	produced.block[1] = produced.block[--produced.count];
+	orphan_worker_run(&free_other, orphan_step_free_all, &produced);
+	orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+	orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+	taken.size = PASS_SIZE;
+	taken.count = 0;
+	taken.alloc = ORPHAN_STEP_BLOCKS;
+	taken.fill = 0x77;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	int found = orphan_alloc_has(&taken, kept);
+	orphan_worker_run(&taker, orphan_step_free_all, &taken);
+	orphan_worker_stop(&taker);
+	orphan_worker_stop(&free_queued);
+	orphan_worker_stop(&free_held);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (!found)
+		return test_fail("Block freed into a queued full page of an orphaned heap not allocated again");
+	return !held;
+}
+
+extern atomic_uint rpmalloc_test_free_flushed;
+
+//! Many blocks are freed into a heap while a pass is on it, and wait in its list as the pass ends, while it frees those
+//  of another heap again. One more free then does not free them all. The block it freed is found all the same
+static int
+orphan_pass_pile(void) {
+	test_initialize_unmapped();
+	orphan_delay_begin(60000);
+	static orphan_worker_t producer[2], releaser, free_other, free_held, taker;
+	static orphan_alloc_t produced[2], freed, taken;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&free_held);
+	orphan_worker_start(&taker);
+	orphan_worker_start(&releaser);
+	for (int iheap = 0; iheap < 2; ++iheap)
+		orphan_worker_start(&producer[iheap]);
+	for (int iheap = 0; iheap < 2; ++iheap) {
+		produced[iheap].size = PASS_SIZE;
+		produced[iheap].count = 0;
+		produced[iheap].alloc = 0;
+		produced[iheap].fill = 0xcd;
+		orphan_worker_run(&producer[iheap], orphan_step_alloc, &produced[iheap]);
+	}
+	// The pass takes the heaps in this order
+	for (int iheap = 0; iheap < 2; ++iheap)
+		orphan_worker_stop(&producer[iheap]);
+	atomic_store(&rpmalloc_test_orphan_delay_ms, 0);
+	atomic_store(&rpmalloc_test_orphan_flag_hold, 1);
+	atomic_store(&releaser.quit, 1);
+	int held = orphan_hold_wait(&rpmalloc_test_orphan_flag_hold);
+	atomic_store(&rpmalloc_test_orphan_delay_ms, 60000);
+	freed.count = 0;
+	freed.block[freed.count++] = produced[0].block[0];
+	for (unsigned int iblock = 1; iblock < 60; ++iblock)
+		freed.block[freed.count++] = produced[1].block[iblock];
+	orphan_worker_run(&free_other, orphan_step_free_all, &freed);
+	orphan_worker_run(&free_other, orphan_step_collect, 0);
+	atomic_store(&rpmalloc_test_free_flushed, 0);
+	atomic_store(&rpmalloc_test_full_push_hold, 1);
+	void* late = produced[1].block[0];
+	orphan_worker_step(&free_held, orphan_step_free, late);
+	held = orphan_hold_wait(&rpmalloc_test_full_push_hold) && held;
+	// Holds the end of the pass at the block of the first heap
+	atomic_store(&rpmalloc_test_full_free_delay_ms, 500);
+	atomic_store(&rpmalloc_test_orphan_flag_hold, 0);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_full_free_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	atomic_store(&rpmalloc_test_full_push_hold, 0);
+	orphan_worker_wait(&free_held);
+	unsigned int flushed = atomic_load(&rpmalloc_test_free_flushed);
+	atomic_store(&rpmalloc_test_full_free_delay_ms, 0);
+	thread_join(releaser.thread);
+	atomic_store(&rpmalloc_test_orphan_delay_ms, 0);
+	orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+	taken.size = PASS_SIZE;
+	taken.count = 0;
+	taken.alloc = ORPHAN_STEP_BLOCKS;
+	taken.fill = 0x77;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	int found = orphan_alloc_has(&taken, late);
+	orphan_worker_run(&taker, orphan_step_free_all, &taken);
+	for (int iheap = 0; iheap < 2; ++iheap) {
+		for (unsigned int iblock = iheap ? 60 : 1; iblock < produced[iheap].count; ++iblock)
+			rpfree(produced[iheap].block[iblock]);
+	}
+	orphan_worker_stop(&taker);
+	orphan_worker_stop(&free_held);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (!held)
+		return 1;
+	if (flushed > 10)
+		return test_fail("One free freed all blocks waiting in the list of an orphaned heap again");
+	if (!found)
+		return test_fail("Block freed into a heap as its orphan pass ended not allocated again");
+	return 0;
+}
+
+static int
+test_orphan_pass_again(void) {
+	int result = 1;
+	for (int iround = 0; (iround < 10) && (result > 0); ++iround)
+		result = orphan_pass_end();
+	if (result)
+		return (result < 0) ? -1 : test_fail("Second orphan pass of a heap not held");
+	result = 1;
+	for (int iround = 0; (iround < 10) && (result > 0); ++iround)
+		result = orphan_pass_kept();
+	if (result)
+		return (result < 0) ? -1 : test_fail("Free into a queued full page of an orphaned heap not held");
+	result = 1;
+	for (int iround = 0; (iround < 10) && (result > 0); ++iround)
+		result = orphan_pass_pile();
+	if (result)
+		return (result < 0) ? -1 : test_fail("Free into a heap during its orphan pass not held");
+	printf("Second orphan pass tests passed\n");
+	return 0;
+}
+
+extern atomic_uint rpmalloc_test_heap_lock_wait_ms;
+extern atomic_uint rpmalloc_test_heap_lock_given_up;
+extern atomic_uint rpmalloc_test_heap_lock_waited_out;
+
+//! Frees into a full page of an orphaned heap wait for a thread holding the heap lock, here one releasing its heap.
+//  Left in the list of the heap, a block kept the page from being emptied once the other blocks were freed, here to be
+//  used for another size class. With bounded the first free gives up on the lock, and the ones after it do not wait at
+//  all. The blocks they leave are freed again by the heap release that held it
+static int
+orphan_full_lock(int bounded) {
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t producer, holder, free_other, taker;
+	static orphan_alloc_t produced, other;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&taker);
+	orphan_worker_start(&holder);
+	orphan_worker_start(&producer);
+	produced.size = PENDING_SIZE;
+	produced.count = 0;
+	produced.alloc = 0;
+	produced.fill = 0xcd;
+	orphan_worker_run(&producer, orphan_step_alloc, &produced);
+	uintptr_t page = pending_page(produced.block[0]);
+	orphan_worker_stop(&producer);
+
+	atomic_store(&rpmalloc_test_heap_lock_given_up, 0);
+	atomic_store(&rpmalloc_test_heap_lock_waited_out, 0);
+	unsigned int wait_ms = atomic_load(&rpmalloc_test_heap_lock_wait_ms);
+	if (!bounded)
+		atomic_store(&rpmalloc_test_heap_lock_wait_ms, 60000);
+	atomic_store(&rpmalloc_test_heap_lock_hold, 1);
+	atomic_store(&holder.quit, 1);
+	for (int iwait = 0; (atomic_load(&rpmalloc_test_heap_lock_hold) != 2) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = (atomic_load(&rpmalloc_test_heap_lock_hold) == 2);
+	const unsigned int freed = bounded ? 3 : 1;
+	if (bounded) {
+		for (unsigned int i = 0; i < freed; ++i)
+			orphan_worker_run(&free_other, orphan_step_free, produced.block[i]);
+		// Nor does a collect wait, which would free the blocks again
+		orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+		held &= (atomic_load(&rpmalloc_test_heap_lock_hold) == 2);
+	} else {
+		orphan_worker_step(&free_other, orphan_step_free, produced.block[0]);
+		thread_sleep(50);
+	}
+	atomic_store(&rpmalloc_test_heap_lock_hold, 0);
+	thread_join(holder.thread);
+	orphan_worker_wait(&free_other);
+	atomic_store(&rpmalloc_test_heap_lock_wait_ms, wait_ms);
+	if (!held)
+		return test_fail(bounded ? "Free waited for a thread holding the heap lock" : "Heap release not held");
+	if (atomic_load(&rpmalloc_test_heap_lock_given_up) != (bounded ? freed : 0))
+		return test_fail(bounded ? "Free did not give up on the heap lock" : "Free did not wait for the heap lock");
+	if (atomic_load(&rpmalloc_test_heap_lock_waited_out) != (bounded ? 1U : 0U))
+		return test_fail("Each free waited for the heap lock after one gave up");
+	produced.count -= freed;
+	memmove(produced.block, produced.block + freed, produced.count * sizeof(void*));
+	orphan_worker_run(&free_other, orphan_step_free_all, &produced);
+	// The exit flushes the chain of the thread, and its heap release sweeps the emptied orphan pages
+	orphan_worker_stop(&free_other);
+	other.size = PENDING_OTHER_SIZE;
+	other.count = 0;
+	other.alloc = ORPHAN_STEP_BLOCKS;
+	other.fill = 0x11;
+	orphan_worker_run(&taker, orphan_step_alloc, &other);
+	int reused = 0;
+	for (unsigned int i = 0; i < other.count; ++i)
+		reused |= (pending_page(other.block[i]) == page);
+	orphan_worker_run(&taker, orphan_step_free_all, &other);
+	orphan_worker_stop(&taker);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (!reused)
+		return test_fail("Page of an orphaned heap not emptied by freeing its blocks while the heap lock was held");
+	return 0;
+}
+
+static int
+test_orphan_full_lock(void) {
+	if (orphan_full_lock(0) || orphan_full_lock(1))
+		return -1;
+	printf("Orphan full page lock tests passed\n");
+	return 0;
+}
+
+enum { ORPHAN_LEFT_HEAPS = 40 };
+
+//! Free the first block of each producer, all of them in full pages of orphaned heaps
+static void
+orphan_step_free_first(void* arg) {
+	orphan_alloc_t* produced = arg;
+	for (int iheap = 0; iheap < ORPHAN_LEFT_HEAPS; ++iheap)
+		rpfree(produced[iheap].block[0]);
+	rpmalloc_thread_collect();
+}
+
+static int
+test_orphan_left_many(void) {
+	// Frees gave up on the heap lock and left a block in each of more heaps than one lock section of the flush takes.
+	// Between two of the sections a thread starts and takes the top heap of the queue, which moves the others up. No
+	// heap may be skipped, nothing looks for its block later
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t producer[ORPHAN_LEFT_HEAPS], free_other, started, taker;
+	static orphan_alloc_t produced[ORPHAN_LEFT_HEAPS], taken;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&taker);
+	for (int iheap = 0; iheap < ORPHAN_LEFT_HEAPS; ++iheap)
+		orphan_worker_start(&producer[iheap]);
+	for (int iheap = 0; iheap < ORPHAN_LEFT_HEAPS; ++iheap) {
+		produced[iheap].size = PENDING_SIZE;
+		produced[iheap].count = 0;
+		produced[iheap].alloc = 0;
+		produced[iheap].fill = (unsigned char)(iheap + 1);
+		orphan_worker_run(&producer[iheap], orphan_step_alloc, &produced[iheap]);
+	}
+	for (int iheap = 0; iheap < ORPHAN_LEFT_HEAPS; ++iheap)
+		orphan_worker_stop(&producer[iheap]);
+	atomic_store(&rpmalloc_test_heap_lock_given_up, 0);
+	atomic_store(&rpmalloc_test_heap_lock_busy, 1);
+	orphan_worker_run(&free_other, orphan_step_free_first, produced);
+	atomic_store(&rpmalloc_test_heap_lock_busy, 0);
+	if (atomic_load(&rpmalloc_test_heap_lock_given_up) < ORPHAN_LEFT_HEAPS)
+		return test_fail("Free did not give up on the heap lock");
+	// The first page the flush hands over is held before it takes the heap lock, past the first lock section
+	atomic_store(&rpmalloc_test_orphan_full_delay_ms, 400);
+	orphan_worker_step(&free_other, orphan_step_collect_unused, 0);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_orphan_full_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	orphan_worker_start(&started);
+	orphan_worker_wait(&free_other);
+	orphan_worker_stop(&started);
+	taken.size = PENDING_SIZE;
+	taken.count = 0;
+	taken.alloc = ORPHAN_STEP_BLOCKS;
+	taken.fill = 0x77;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	for (int iheap = 0; iheap < ORPHAN_LEFT_HEAPS; ++iheap) {
+		if (!orphan_alloc_has(&taken, produced[iheap].block[0]))
+			return test_fail("Block left in the list of an orphaned heap not allocated again");
+		if (orphan_alloc_check(&produced[iheap], 1))
+			return test_fail("Block content changed while live");
+	}
+	orphan_worker_run(&taker, orphan_step_free_all, &taken);
+	for (int iheap = 0; iheap < ORPHAN_LEFT_HEAPS; ++iheap) {
+		for (unsigned int i = 1; i < produced[iheap].count; ++i)
+			rpfree(produced[iheap].block[i]);
+	}
+	rpmalloc_thread_collect();
+	orphan_worker_stop(&taker);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	printf("Orphan blocks left in many heaps tests passed\n");
 	return 0;
 }
 #endif
@@ -12108,6 +12772,18 @@ test_run(int argc, char** argv) {
 		return -1;
 #if RPMALLOC_TEST_YIELD_POINTS
 	if (test_orphan_full_window())
+		return -1;
+	if (test_orphan_full_push())
+		return -1;
+	if (test_orphan_pass_held())
+		return -1;
+	if (test_orphan_pass_queued())
+		return -1;
+	if (test_orphan_pass_again())
+		return -1;
+	if (test_orphan_full_lock())
+		return -1;
+	if (test_orphan_left_many())
 		return -1;
 #endif
 #endif

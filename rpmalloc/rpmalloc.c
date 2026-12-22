@@ -365,7 +365,8 @@ statistics_sub_saturating(atomic_size_t* counter, size_t value) {
 }
 
 //! Per size class block counters. Not atomic: written by the heap's owner (counting cross-thread frees when it
-//  collects them) or, once the heap is released, under the heap lock; the orphan heap's under the orphan lock
+//  collects them) or, once the heap is released, under the heap lock or by the orphan pass that has the heap; the
+//  orphan heap's under the orphan lock
 typedef struct heap_size_use_t {
 	int32_t alloc_current;
 	int32_t alloc_peak;
@@ -641,25 +642,97 @@ test_delay_point(atomic_uint* delay) {
 	} while (0)
 #endif
 
-#if RPMALLOC_TEST_YIELD_POINTS && RPMALLOC_FIRST_CLASS_HEAPS
-//! Set to 1 by the tests to hold the next sweep of a retired heap with the heap lock held, the sweep sets it to 2 and
-//  waits until the tests clear it, at most 10 seconds before clearing it itself
-atomic_uint rpmalloc_test_sweep_hold;
+//! Most milliseconds a free waits for the heap lock, in steps of the clock, which are longer on some systems
+#define HEAP_LOCK_WAIT_MS 2
 
+#if RPMALLOC_TEST_YIELD_POINTS
+//! Milliseconds a free waits for the heap lock, see heap_lock_acquire_bounded, raised by the tests holding the lock
+atomic_uint rpmalloc_test_heap_lock_wait_ms = HEAP_LOCK_WAIT_MS;
+#define heap_lock_wait_ms() atomic_load_explicit(&rpmalloc_test_heap_lock_wait_ms, memory_order_relaxed)
+//! Set to 1 by the tests to hold the next push of blocks freed into a full page to the list of the page's heap, after
+//  the heap was found not orphaned, see test_hold_point
+atomic_uint rpmalloc_test_full_push_hold;
+//! Set to 1 by the tests to hold the next push of blocks freed into a full page that stays with an orphaned heap
+atomic_uint rpmalloc_test_full_kept_hold;
+//! Set to 1 by the tests to hold the next orphan pass while it hands the pages of a released heap to the orphan lists,
+//  see test_hold_point
+atomic_uint rpmalloc_test_orphan_pass_hold;
+//! Set to 1 by the tests to hold the next orphan pass after it handed over the pages, before it flags the heaps
+//  orphaned
+atomic_uint rpmalloc_test_orphan_flag_hold;
+//! Set to 1 by the tests to hold the next heap release with the heap lock held, see test_hold_point
+atomic_uint rpmalloc_test_heap_lock_hold;
+//! Set by the tests for every free to give up on the heap lock at once
+atomic_uint rpmalloc_test_heap_lock_busy;
+//! Frees that gave up on the heap lock, and the ones of them that waited as long as a free waits
+atomic_uint rpmalloc_test_heap_lock_given_up;
+atomic_uint rpmalloc_test_heap_lock_waited_out;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+//! Set to 1 by the tests to hold the next sweep of a retired heap with the heap lock held, see test_hold_point
+atomic_uint rpmalloc_test_sweep_hold;
+#endif
+
+//! Hold the calling thread if the tests set the hold to 1: sets it to 2 and waits until the tests clear it, at most 10
+//  seconds before clearing it itself
 static void
-test_sweep_hold(void) {
-	unsigned int hold = 1;
-	if (!atomic_compare_exchange_strong_explicit(&rpmalloc_test_sweep_hold, &hold, 2, memory_order_relaxed,
-	                                             memory_order_relaxed))
+test_hold_point(atomic_uint* hold) {
+	unsigned int expected = 1;
+	if (!atomic_compare_exchange_strong_explicit(hold, &expected, 2, memory_order_relaxed, memory_order_relaxed))
 		return;
 	for (unsigned int iwait = 0; iwait < 10000; ++iwait) {
-		if (!atomic_load_explicit(&rpmalloc_test_sweep_hold, memory_order_relaxed))
+		if (!atomic_load_explicit(hold, memory_order_relaxed))
 			return;
 		test_sleep_us(1000);
 	}
-	atomic_store_explicit(&rpmalloc_test_sweep_hold, 0, memory_order_relaxed);
+	atomic_store_explicit(hold, 0, memory_order_relaxed);
 }
+#define test_full_push_hold(was_orphaned)                   \
+	do {                                                    \
+		if (!(was_orphaned))                                \
+			test_hold_point(&rpmalloc_test_full_push_hold); \
+	} while (0)
+//! Most blocks one free freed again as the heap it pushed its block to was orphaned meanwhile
+atomic_uint rpmalloc_test_free_flushed;
+#define test_free_flushed(count)                                                                      \
+	do {                                                                                              \
+		if ((count) > atomic_load_explicit(&rpmalloc_test_free_flushed, memory_order_relaxed))        \
+			atomic_store_explicit(&rpmalloc_test_free_flushed, (count), memory_order_relaxed);        \
+	} while (0)
+#define test_full_kept_hold(orphaned)                       \
+	do {                                                    \
+		if ((orphaned) == PAGE_ORPHAN_FULL_KEPT)            \
+			test_hold_point(&rpmalloc_test_full_kept_hold); \
+	} while (0)
+#define test_orphan_pass_hold() test_hold_point(&rpmalloc_test_orphan_pass_hold)
+#define test_orphan_flag_hold() test_hold_point(&rpmalloc_test_orphan_flag_hold)
+#define test_heap_lock_hold() test_hold_point(&rpmalloc_test_heap_lock_hold)
+#define test_heap_lock_busy() (atomic_load_explicit(&rpmalloc_test_heap_lock_busy, memory_order_relaxed) != 0)
+#define test_heap_lock_count(counter) atomic_fetch_add_explicit(&counter, 1, memory_order_relaxed)
+#define test_sweep_hold() test_hold_point(&rpmalloc_test_sweep_hold)
 #else
+#define heap_lock_wait_ms() HEAP_LOCK_WAIT_MS
+#define test_full_push_hold(was_orphaned) \
+	do {                                  \
+	} while (0)
+#define test_full_kept_hold(orphaned) \
+	do {                              \
+	} while (0)
+#define test_free_flushed(count) \
+	do {                         \
+	} while (0)
+#define test_orphan_pass_hold() \
+	do {                        \
+	} while (0)
+#define test_orphan_flag_hold() \
+	do {                        \
+	} while (0)
+#define test_heap_lock_hold() \
+	do {                      \
+	} while (0)
+#define test_heap_lock_busy() 0
+#define test_heap_lock_count(counter) \
+	do {                              \
+	} while (0)
 #define test_sweep_hold() \
 	do {                  \
 	} while (0)
@@ -931,6 +1004,11 @@ struct span_t {
 	const rpmalloc_interface_t* memory_interface;
 };
 
+//! States of a heap in the queue of released heaps, see the orphaned member of heap_t. No thread adopts a heap while a
+//  pass is on it, and only the thread of the pass touches it
+#define HEAP_ORPHANED 1
+#define HEAP_ORPHANING 2
+
 //! Control structure of a thread heap or a first class heap. The first HEAP_ALIGNMENT bytes hold the fields other
 //  threads access, kept apart from the owner's hot allocation state so remote frees do not invalidate the owner's
 //  local free lists and owner writes do not pull away the line of the remote CAS. The first cache line holds what a
@@ -947,9 +1025,10 @@ struct heap_t {
 			atomic_uintptr_t thread_free[4];
 			//! Pages other threads freed every used block of, linked through pending_next
 			atomic_uintptr_t page_pending;
-			//! Set while the heap is in the queue of released heaps with its pages handed to the orphan lists,
-			//  written under the heap lock. Read by the threads freeing into its full pages, so it is on the line
-			//  of the thread free lists they write
+			//! HEAP_ORPHANED while the heap is in the queue of released heaps with its pages handed to the orphan
+			//  lists, HEAP_ORPHANING while an orphan pass hands them over, else zero. Written under the heap lock, but
+			//  for the pass that ends. Read by the threads freeing into its full pages, before and after they push to
+			//  its thread free lists, so it is on the line of the lists
 			atomic_uint orphaned;
 			//! Mapping of the heap block, set only in the first heap carved from it, which unmaps it at finalize
 			uint32_t offset;
@@ -978,7 +1057,7 @@ struct heap_t {
 			//! Set when the heap was released without being trimmed, the thread adopting it trims it first
 			uint16_t release_trim;
 			//! Set while the orphan pass hands the pages of the released heap to the orphan lists, or a sweep collects
-			//  a retired configured heap, under the heap lock. The pages they free are then not decommitted
+			//  a retired configured heap under the heap lock. The pages they free are then not decommitted
 			uint16_t orphaning;
 			//! Size classes of the medium-large and of the large page type, a bit each counted from the first of the
 			//  type, that took the unused page of another class of late, see heap_retire_unused_page. Kept here for the
@@ -1115,8 +1194,9 @@ typedef struct heap_list_t {
 	//! Released thread heaps, a stack linked through the heap next pointer. They may hold live blocks, so they are
 	//  handed only to thread heap requests: rpmalloc_heap_free_all of a first class heap would free those blocks
 	heap_t* queue;
-	//! Oldest queued heap not orphaned, null if every queued heap is. The queue changes only at its top, so the
-	//  heaps below this one are orphaned and the heaps above it were released later
+	//! Oldest queued heap no orphan pass has taken, null if every queued heap is orphaned or being orphaned. The
+	//  queue changes only at its top, so the heaps below this one are orphaned, or are once the passes that took them
+	//  are done, and the heaps above it were released later
 	heap_t* orphan_next;
 	//! Queued heap up to which the heaps from orphan_next are linked to the heap above through their prev pointer,
 	//  for the orphan pass to walk up. Heaps released since are linked by the next pass, walking down from the top,
@@ -1203,6 +1283,18 @@ static RPMALLOC_CACHE_ALIGNED heap_lock_t global_heap_lock_line;
 //  and bit 2 while configured heaps are retired. Written under the heap lock and read without it, by a releasing heap
 //  deciding whether to trim its pages now and by the thread collect and trim calls deciding whether to sweep
 static RPMALLOC_CACHE_ALIGNED atomic_uint global_heap_queued;
+//! Set when a free left its blocks in the list of an orphaned heap as the heap lock was held for too long, or queued a
+//  page to an orphaned heap, until the blocks left are freed again, see heap_orphaned_flush_left
+static atomic_uint global_heap_blocks_left;
+
+//! A read-modify-write, for the exchange clearing the flag to see the blocks of every thread that set it since the last
+static inline void
+heap_blocks_left_set(void) {
+	(void)atomic_fetch_or_explicit(&global_heap_blocks_left, 1, memory_order_release);
+}
+
+//! Heaps threads took from the queue of released heaps, counted under the heap lock. Each moves the heaps below it up
+static uint32_t global_heap_adopted;
 static atomic_uint global_heap_id = 1;
 //! Global initialization state. The first allocation of any thread can run rpmalloc_initialize, so threads can race
 //  to it: one performs the global setup while the others wait, as they must never allocate against a partially
@@ -1563,6 +1655,15 @@ page_orphan_empty_add(page_t* page);
 
 static void
 page_orphan_sweep(uint64_t now);
+
+static NOINLINE void
+heap_orphaned_flush_left(int wait);
+
+static NOINLINE void
+heap_orphan_batch(heap_t** heap, uint32_t count);
+
+static inline int
+heap_has_thread_free(heap_t* heap);
 
 static inline void
 heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page);
@@ -2629,19 +2730,33 @@ page_adopt_thread_free_block_list(page_t* page) {
 	}
 }
 
-//! Contended retry path for pushing a block to the heap level thread free list of full pages
-static NOINLINE void
+//! Contended retry path for pushing a block to the heap level thread free list of full pages. Returns the head of the
+//  list before the push
+static NOINLINE uintptr_t
 heap_put_thread_free_block_retry(atomic_uintptr_t* list, block_t* block, uintptr_t prev_head) {
 	uint32_t spin = 0;
 	do {
 		block->next = (void*)prev_head;
 		wait_spin(&spin);
-	} while (!atomic_compare_exchange_weak_explicit(list, &prev_head, (uintptr_t)block, memory_order_release,
+	} while (!atomic_compare_exchange_weak_explicit(list, &prev_head, (uintptr_t)block, memory_order_seq_cst,
 	                                                memory_order_relaxed));
+	return prev_head;
 }
+
+//! Outcome of handing a full page of an orphaned heap to the orphan lists, see page_orphan_full: the page is no longer
+//  full or no longer a page of the heap, it stays with the orphaned heap, it was handed over with the freed blocks, a
+//  thread adopted the heap, or the heap lock was held for too long
+#define PAGE_ORPHAN_FULL_LEFT (-1)
+#define PAGE_ORPHAN_FULL_KEPT 0
+#define PAGE_ORPHAN_FULL_DONE 1
+#define PAGE_ORPHAN_FULL_ADOPTED 2
+#define PAGE_ORPHAN_FULL_BUSY 3
 
 static int
 page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link, uint32_t count);
+
+static NOINLINE void
+heap_orphaned_push_flush(heap_t* heap, uint32_t page_type, uintptr_t prev_head);
 
 static NOINLINE void
 page_put_thread_free_block(page_t* page, block_t* block);
@@ -2653,7 +2768,12 @@ page_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 //  block until a thread local free happens. A full page of an orphaned heap is handed to the orphan lists when
 //  possible, see page_orphan_full. A page another thread orphaned since the full flag was read is no longer full,
 //  and the block goes to its thread free list instead, the orphan heap collects no list. The fence pairs with the
-//  owner, which wrote the heap of a page it took from the orphan lists before it flagged the page full
+//  owner, which wrote the heap of a page it took from the orphan lists before it flagged the page full. The push and
+//  the check after it are sequentially consistent, as are the orphan pass setting the flag and taking the lists after:
+//  if the heap was orphaned since the flag was last found unset, the pass or this thread finds the block, which would
+//  otherwise wait in the list of a heap no thread uses and keep its page from being emptied. A block page_orphan_full
+//  did not take, as the heap lock was held or the page is queued to the heap, is left in the list, and is freed again
+//  by heap_orphaned_flush_left
 static NOINLINE CODE_ALIGNED void
 heap_put_thread_free_block(page_t* page, block_t* block) {
 	test_full_free_delay();
@@ -2663,29 +2783,40 @@ heap_put_thread_free_block(page_t* page, block_t* block) {
 		page_put_thread_free_block(page, block);
 		return;
 	}
-	if (UNEXPECTED(atomic_load_explicit(&heap->orphaned, memory_order_relaxed))) {
+	int was_orphaned = (atomic_load_explicit(&heap->orphaned, memory_order_relaxed) == HEAP_ORPHANED);
+	if (UNEXPECTED(was_orphaned)) {
 		int orphaned = page_orphan_full(page, heap, block, &block->next, 1);
-		if (orphaned > 0)
+		if (orphaned == PAGE_ORPHAN_FULL_DONE)
 			return;
-		if (orphaned < 0) {
+		if (orphaned == PAGE_ORPHAN_FULL_LEFT) {
 			page_put_thread_free_block(page, block);
 			return;
 		}
+		was_orphaned = (orphaned != PAGE_ORPHAN_FULL_ADOPTED);
+		test_full_kept_hold(orphaned);
 	}
+	test_full_push_hold(was_orphaned);
 #if ENABLE_LEAK_DETECTION
 	atomic_fetch_add_explicit(&heap->thread_free_count, 1, memory_order_relaxed);
 #endif
 	atomic_uintptr_t* list = &heap->thread_free[page->page_type];
 	uintptr_t prev_head = atomic_load_explicit(list, memory_order_relaxed);
 	block->next = (void*)prev_head;
-	if (UNEXPECTED(!atomic_compare_exchange_weak_explicit(list, &prev_head, (uintptr_t)block, memory_order_release,
+	if (UNEXPECTED(!atomic_compare_exchange_weak_explicit(list, &prev_head, (uintptr_t)block, memory_order_seq_cst,
 	                                                      memory_order_relaxed)))
-		heap_put_thread_free_block_retry(list, block, prev_head);
+		prev_head = heap_put_thread_free_block_retry(list, block, prev_head);
+	if (UNEXPECTED(was_orphaned))
+		heap_blocks_left_set();
+	else if (UNEXPECTED(atomic_load_explicit(&heap->orphaned, memory_order_seq_cst) == HEAP_ORPHANED))
+		heap_orphaned_push_flush(heap, (uint32_t)(list - heap->thread_free), prev_head);
 }
 
 //! Push a page to the pending page list of its heap. The page has the queued flag set, so it is not retired and
 //  stays owned by the heap until the heap takes it from the list. The fence pairs with a heap taking the page from
-//  the orphan lists, which wrote the heap before it cleared the queued flag
+//  the orphan lists, which wrote the heap before it cleared the queued flag. An orphan pass can have run between the
+//  queued flag and the push. It left the page with the heap, whose list no thread takes, and which is then left to
+//  heap_orphaned_flush_left. The push and the check are sequentially consistent, as are the pass flagging the heap and
+//  looking at the list after, so one of them finds the page
 static NOINLINE void
 heap_push_pending_page(page_t* page) {
 	test_pending_push_delay();
@@ -2694,8 +2825,10 @@ heap_push_pending_page(page_t* page) {
 	uintptr_t head = atomic_load_explicit(&heap->page_pending, memory_order_relaxed);
 	do {
 		page->pending_next = (page_t*)head;
-	} while (!atomic_compare_exchange_weak_explicit(&heap->page_pending, &head, (uintptr_t)page, memory_order_release,
+	} while (!atomic_compare_exchange_weak_explicit(&heap->page_pending, &head, (uintptr_t)page, memory_order_seq_cst,
 	                                                memory_order_relaxed));
+	if (UNEXPECTED(atomic_load_explicit(&heap->orphaned, memory_order_seq_cst) == HEAP_ORPHANED))
+		heap_blocks_left_set();
 }
 
 //! Thread free token of a push leaving the list with the given head and size, queuing the page when the list then
@@ -2766,15 +2899,19 @@ heap_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 		page_put_thread_free_chain(page, head, tail_link, count);
 		return;
 	}
-	if (UNEXPECTED(atomic_load_explicit(&heap->orphaned, memory_order_relaxed))) {
+	int was_orphaned = (atomic_load_explicit(&heap->orphaned, memory_order_relaxed) == HEAP_ORPHANED);
+	if (UNEXPECTED(was_orphaned)) {
 		int orphaned = page_orphan_full(page, heap, head, tail_link, count);
-		if (orphaned > 0)
+		if (orphaned == PAGE_ORPHAN_FULL_DONE)
 			return;
-		if (orphaned < 0) {
+		if (orphaned == PAGE_ORPHAN_FULL_LEFT) {
 			page_put_thread_free_chain(page, head, tail_link, count);
 			return;
 		}
+		was_orphaned = (orphaned != PAGE_ORPHAN_FULL_ADOPTED);
+		test_full_kept_hold(orphaned);
 	}
+	test_full_push_hold(was_orphaned);
 #if ENABLE_LEAK_DETECTION
 	atomic_fetch_add_explicit(&heap->thread_free_count, count, memory_order_relaxed);
 #else
@@ -2785,11 +2922,15 @@ heap_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 	uint32_t spin = 0;
 	while (1) {
 		*tail_link = (void*)prev_head;
-		if (atomic_compare_exchange_weak_explicit(list, &prev_head, (uintptr_t)head, memory_order_release,
+		if (atomic_compare_exchange_weak_explicit(list, &prev_head, (uintptr_t)head, memory_order_seq_cst,
 		                                          memory_order_relaxed))
-			return;
+			break;
 		wait_spin(&spin);
 	}
+	if (UNEXPECTED(was_orphaned))
+		heap_blocks_left_set();
+	else if (UNEXPECTED(atomic_load_explicit(&heap->orphaned, memory_order_seq_cst) == HEAP_ORPHANED))
+		heap_orphaned_push_flush(heap, (uint32_t)(list - heap->thread_free), prev_head);
 }
 
 //! Push a chain of count blocks into a page owned by another heap with one CAS, to the page thread free list or to
@@ -3957,8 +4098,45 @@ heap_lock_release(void) {
 	atomic_store_explicit(&global_heap_lock, 0, memory_order_release);
 }
 
-//! Take the heap lock only if no thread holds it, without waiting, as page_orphan_full does. Returns non-zero if it was
-//  taken
+//! Check if the calling thread holds the heap lock
+static inline int
+heap_lock_is_held(void) {
+	return ((uintptr_t)atomic_load_explicit(&global_heap_lock, memory_order_relaxed) == get_thread_id());
+}
+
+static inline int
+heap_lock_try_acquire(void);
+
+//! Take the heap lock unless the calling thread holds it, waiting for up to HEAP_LOCK_WAIT_MS. The sweep of a retired
+//  heap and the statistics dump can hold the lock far longer than the other lock sections, which a free must not wait
+//  for. After a free gave up the others only try, or a thread freeing many blocks would wait for each. Returns non-zero
+//  if it was taken
+static int
+heap_lock_acquire_bounded(void) {
+	uint32_t spin = 0;
+	uint64_t start = 0;
+	int given_up = heap_lock_is_held() || test_heap_lock_busy();
+	while (!given_up && !heap_lock_try_acquire()) {
+		given_up = (atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed) != 0);
+		if (given_up)
+			break;
+		wait_spin(&spin);
+		if (spin >= WAIT_SPIN_YIELD_THRESHOLD) {
+			uint64_t now = monotonic_time_ms();
+			if (!start) {
+				start = now;
+			} else if ((now - start) >= heap_lock_wait_ms()) {
+				given_up = 1;
+				test_heap_lock_count(rpmalloc_test_heap_lock_waited_out);
+			}
+		}
+	}
+	if (UNEXPECTED(given_up))
+		test_heap_lock_count(rpmalloc_test_heap_lock_given_up);
+	return !given_up;
+}
+
+//! Take the heap lock only if no thread holds it, without waiting. Returns non-zero if it was taken
 static inline int
 heap_lock_try_acquire(void) {
 	uintptr_t unlocked = 0;
@@ -4080,13 +4258,20 @@ heap_allocate_new(int first_class) {
 	heap_lock_acquire();
 	uint32_t spin = 0;
 	while (1) {
-		if (!first_class && (global_heap_queue || global_heap_queue_first_class)) {
+		// Skip the heaps an orphan pass is using, at most a batch for each thread in one. The passes take the oldest
+		// heaps, so one at the top means they took every queued heap, and nothing walks the links of the ones below
+		heap_t** queued = &global_heap_queue;
+		while (*queued && (atomic_load_explicit(&(*queued)->orphaned, memory_order_acquire) == HEAP_ORPHANING))
+			queued = &(*queued)->next;
+		if (!first_class && (*queued || global_heap_queue_first_class)) {
 			heap_t* heap;
-			if (global_heap_queue) {
-				heap = global_heap_queue;
-				global_heap_queue = heap->next;
-				// The top heap is orphaned only if every queued heap is, and if it is the oldest heap not orphaned
-				// the heaps below all are. The new top needs no prev link, the orphan pass never walks up from it
+			if (*queued) {
+				heap = *queued;
+				*queued = heap->next;
+				++global_heap_adopted;
+				// The top heap is orphaned only if every queued heap is or is being orphaned, and if it is the oldest
+				// heap no pass has taken, passes took all the heaps below. The new top needs no prev link, the orphan
+				// pass never walks up from it
 				rpmalloc_assert(
 				    !global_heap_orphan_next || !atomic_load_explicit(&heap->orphaned, memory_order_relaxed),
 				    "Heap above the oldest heap not orphaned is orphaned");
@@ -4436,9 +4621,9 @@ span_chain_unmap(span_t* span) {
 
 //! Sweep one retired configured heap, round robin, with the heap lock held. Only what other threads freed since is
 //  read, the heap level thread free lists and the pending list: each used block counted in retired_used comes back
-//  through one of them (see heap_retire_pages), so a sweep walks no page. A freeing thread touches the heap and the
-//  page last in the push handing over the block or the page, before the sweep takes the list, and a queued page is
-//  counted until the sweep takes it from the pending list. A sweep finding nothing freed stores nothing but the next
+//  through one of them (see heap_retire_pages), so a sweep walks no page. A freeing thread touches the page
+//  last in the push handing over the block or the page, before the sweep takes the list, and a queued page is counted
+//  until the sweep takes it from the pending list. A sweep finding nothing freed stores nothing but the next
 //  heap to sweep, when that changes. The pages a sweep frees are not decommitted under the lock, the decommit window
 //  does not run while it collects: once the heap stays retired, holding used blocks or, with heap statistics, untracked
 //  huge blocks it allocated as the heap of a thread, its committed free pages are taken for the caller to decommit
@@ -4601,10 +4786,11 @@ heap_retired_collect(void) {
 //  so it looks at most one heap past those it orphans, where walking down from the top would pass every heap released
 //  within the delay, all of the queue in a burst of thread exits. This needs release times clamped to not decrease
 //  towards the queue top, the latest kept apart so a release reads no line of another heap. The pass, not the
-//  release, links the heaps released since it last ran up to the heap above. A retired configured heap is swept first,
-//  see heap_retired_sweep, so each release, by rpmalloc_heap_release, a heap switch, a thread finalize or a thread
-//  exit, sweeps one. An empty configured heap is freed under the lock as a swept heap left without used blocks is, its
-//  spans unmapped once the lock is dropped (see heap_free_all_take_spans)
+//  release, links the heaps released since it last ran up to the heap above. It only takes the heaps under the lock and
+//  hands their pages over after dropping it, see heap_orphan_batch. A retired configured heap is swept first, see
+//  heap_retired_sweep, so each release, by rpmalloc_heap_release, a heap switch, a thread finalize or a thread exit,
+//  sweeps one. An empty configured heap is freed under the lock as a swept heap left without used blocks is, its spans
+//  unmapped once the lock is dropped (see heap_free_all_take_spans)
 static inline void
 heap_release(heap_t* heap, uint64_t now, int empty) {
 	if (heap == global_heap_default)
@@ -4613,6 +4799,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 	statistics_sub_saturating(&global_statistics.heap_count, 1);
 #endif
 	heap_lock_acquire();
+	test_heap_lock_hold();
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	heap_retired_work_t sweep = {0, 0, 0};
 	if (global_heap_configured)
@@ -4682,7 +4869,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 		heap_queued_update(1U, 1);
 	}
 	uint32_t orphan_count = 0;
-	page_t* orphan_free = 0;
+	heap_t* orphan[HEAP_ORPHAN_BATCH];
 	heap_t* queued = global_heap_orphan_next;
 	if (queued && ((now - global_heap_orphan_next_ms) < heap_orphan_delay_ms()))
 		queued = 0;
@@ -4699,15 +4886,8 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 			break;
 		rpmalloc_assert(!queued->first_class, "First class heap in the queue of released thread heaps");
 		rpmalloc_assert(!atomic_load_explicit(&queued->orphaned, memory_order_relaxed), "Queued heap orphaned twice");
-		queued->orphaning = 1;
-		if (atomic_load_explicit(&queued->page_pending, memory_order_relaxed))
-			heap_collect_pending_pages(queued);
-		heap_collect_thread_free(queued);
-		heap_orphan_pages(queued);
-		orphan_free = heap_orphan_free_pages(queued, orphan_free);
-		queued->orphaning = 0;
-		atomic_store_explicit(&queued->orphaned, 1, memory_order_relaxed);
-		++orphan_count;
+		atomic_store_explicit(&queued->orphaned, HEAP_ORPHANING, memory_order_relaxed);
+		orphan[orphan_count++] = queued;
 		// The prev pointer of the top heap is not kept
 		queued = (queued != global_heap_queue) ? queued->prev : 0;
 	}
@@ -4717,7 +4897,10 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 			global_heap_orphan_next_ms = queued->release_ms;
 	}
 	heap_lock_release();
-	page_orphan_empty_add(orphan_free);
+	if (orphan_count)
+		heap_orphan_batch(orphan, orphan_count);
+	if (UNEXPECTED(atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed)))
+		heap_orphaned_flush_left(1);
 	page_orphan_sweep(now);
 #if RPMALLOC_FIRST_CLASS_HEAPS
 	heap_retired_sweep_finish(&sweep);
@@ -5136,9 +5319,12 @@ page_reset_initialized(page_t* page) {
 //  of their page type and decommit them, at most once per orphan delay. A page of a size class no running thread
 //  takes pages of would otherwise stay resident, while an empty orphan page serves any size class of its page type.
 //  No thread holds a block of a swept page, so no free races its reset. The given time can be older than the last
-//  sweep, as a reap takes it once for all the heaps it reaps
+//  sweep, as a reap takes it once for all the heaps it reaps. Every call first frees the blocks left in the lists of
+//  orphaned heaps again
 static void
 page_orphan_sweep(uint64_t now) {
+	if (UNEXPECTED(atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed)))
+		heap_orphaned_flush_left(0);
 	unsigned long long last = atomic_load_explicit(&global_page_orphan_sweep_ms, memory_order_relaxed);
 	if ((now < last) || ((now - last) < heap_orphan_delay_ms()) ||
 	    !atomic_compare_exchange_strong_explicit(&global_page_orphan_sweep_ms, &last, now, memory_order_relaxed,
@@ -5468,7 +5654,7 @@ heap_take_shared_page(heap_t* heap, uint32_t page_type, uint32_t size_class) {
 #endif
 
 //! Take the free pages of a heap the orphan pass orphans, chained in front of the given pages, for the pass to add to
-//  the empty orphan pages once it has released the heap lock. The decommit window of a heap only runs while its thread
+//  the empty orphan pages once it is done with all its heaps. The decommit window of a heap only runs while its thread
 //  frees pages, a queued heap would otherwise keep its free pages committed until a thread adopts it
 static page_t*
 heap_orphan_free_pages(heap_t* heap, page_t* chain) {
@@ -5601,7 +5787,7 @@ heap_take_orphan_empty_page(heap_t* heap, uint32_t page_type, uint32_t size_clas
 //! Hand the available pages of a released thread heap to the orphan lists. The blocks of the heap local free lists
 //  count as used in their pages and are given back first, they would otherwise stay unused and keep their pages from
 //  being emptied until a thread adopted the heap. A page queued to the heap pending list by a cross-thread free stays
-//  with the heap, which retires it once a thread adopts the heap
+//  with the heap, until it is taken from the list by this or another pass or by the thread adopting the heap
 static void
 heap_orphan_pages(heap_t* heap) {
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
@@ -5677,34 +5863,44 @@ heap_orphan_pages(heap_t* heap) {
 
 //! Orphan a full page of an orphaned heap that a thread frees blocks into, the freed blocks becoming its thread free
 //  list. The pages that were full when the heap was released are in none of its lists, and the blocks freed into them
-//  would otherwise wait in the heap level list until a thread adopted the heap. The heap lock, taken without waiting,
-//  keeps the heap from being adopted meanwhile; if another thread holds it the page stays with its heap. The page can
-//  have left the heap since its heap was read: another thread orphaned it, a running heap took it, which needs only the
-//  orphan lock, and flagged it full again. It is then a page of that heap in use by its thread, while the heap it came
-//  from is still orphaned, so the heap of the page is checked again with the lock held, under which no page leaves an
-//  orphaned heap. Returns 1 if orphaned, 0 if the page stays with its heap, and -1 if the page is no longer full or no
-//  longer a page of the heap, orphaned by another thread or taken back by its heap since the full flag was read
+//  would otherwise wait in the heap level list until a thread adopted the heap. The heap lock keeps the heap from being
+//  adopted meanwhile. It is waited for, as a block left in the list of the heap would keep the page, handed to the
+//  orphan lists by a later free, from ever being emptied, but not past the bound of heap_lock_acquire_bounded. It is
+//  taken once for each page, by the first free into it. The page can have left the heap since its heap was read:
+//  another thread orphaned it, a running heap took it, which needs only the orphan lock, and flagged it full again. It
+//  is then a page of that heap in use by its thread, while the heap it came from is still orphaned, so the heap of the
+//  page is checked again with the lock held, under which no page leaves an orphaned heap. Returns DONE if orphaned.
+//  KEPT if the page stays with the heap, as it was queued to the pending list of the heap before it was full, and BUSY
+//  if the lock was not taken. The blocks left in the list of the heap are then freed again later, see
+//  heap_orphaned_flush_left. LEFT if the page is no longer full or no longer a page of the heap, orphaned by another
+//  thread or taken back by its heap since the full flag was read. ADOPTED if a thread adopted the heap since the
+//  orphaned state was read, which can release it to be orphaned again before the push, or if another pass is on the
+//  heap
 static int
 page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link, uint32_t count) {
 	test_orphan_full_delay();
-	uintptr_t unlocked = 0;
-	if (atomic_load_explicit(&global_heap_lock, memory_order_relaxed) ||
-	    !atomic_compare_exchange_strong_explicit(&global_heap_lock, &unlocked, get_thread_id(), memory_order_acquire,
-	                                             memory_order_relaxed))
-		return 0;
-	int orphaned = 0;
+	// Without the lock the page can still leave the heap. It only returns once a thread adopted the heap
+	if (UNEXPECTED(!heap_lock_acquire_bounded()))
+		return (page->heap != heap) ? PAGE_ORPHAN_FULL_LEFT : PAGE_ORPHAN_FULL_BUSY;
+	int orphaned = PAGE_ORPHAN_FULL_KEPT;
+	// Read before the heap of the page: a pass ends without the lock, and changed the heap of the pages before
+	uint32_t state = atomic_load_explicit(&heap->orphaned, memory_order_acquire);
 	if (UNEXPECTED(page->heap != heap)) {
-		orphaned = -1;
-	} else if (atomic_load_explicit(&heap->orphaned, memory_order_relaxed) && !heap->first_class) {
+		orphaned = PAGE_ORPHAN_FULL_LEFT;
+	} else if (state != HEAP_ORPHANED) {
+		orphaned = PAGE_ORPHAN_FULL_ADOPTED;
+	} else if (!heap->first_class) {
 		unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 		uint64_t list = page_block_to_thread_free_list(page, page_block_offset(page, head), count) | THREAD_FREE_QUEUED;
 		*tail_link = 0;
-		while ((token & THREAD_FREE_FULL) && !(token & THREAD_FREE_QUEUED) && !orphaned)
-			orphaned = atomic_compare_exchange_weak_explicit(&page->thread_free, &token, list, memory_order_acq_rel,
-			                                                 memory_order_relaxed);
+		while ((token & THREAD_FREE_FULL) && !(token & THREAD_FREE_QUEUED) && !orphaned) {
+			if (atomic_compare_exchange_weak_explicit(&page->thread_free, &token, list, memory_order_acq_rel,
+			                                          memory_order_relaxed))
+				orphaned = PAGE_ORPHAN_FULL_DONE;
+		}
 		if (!(token & THREAD_FREE_FULL))
-			orphaned = -1;
-		if (orphaned > 0) {
+			orphaned = PAGE_ORPHAN_FULL_LEFT;
+		if (orphaned == PAGE_ORPHAN_FULL_DONE) {
 			page->heap = &global_heap_orphan;
 #if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
 			heap->stats.committed_size -= page->commit_size;
@@ -5718,8 +5914,154 @@ page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link,
 			page_orphan_lock_release();
 		}
 	}
-	atomic_store_explicit(&global_heap_lock, 0, memory_order_release);
+	heap_lock_release();
 	return orphaned;
+}
+
+//! Free the blocks in the heap level thread free lists of an orphaned heap again, as the threads that pushed them would
+//  now that the heap is orphaned: the first block of each full page hands the page to the orphan lists. Run by the
+//  orphan pass once the heap is flagged orphaned and by the threads pushing a block to the lists after that, see
+//  heap_put_thread_free_block. A thread adopting the heap meanwhile takes the blocks left in the lists, each list is
+//  taken at once, and a block of a page that stays with the heap goes back to its list. Does nothing on a thread
+//  holding the heap lock, which cannot hand over a page
+static NOINLINE uint32_t
+heap_orphaned_flush_list(heap_t* heap, uint32_t page_type) {
+	uint32_t taken = 0;
+	if (!atomic_load_explicit(&heap->thread_free[page_type], memory_order_seq_cst))
+		return taken;
+	block_t* block = (block_t*)atomic_exchange_explicit(&heap->thread_free[page_type], 0, memory_order_acquire);
+	while (block) {
+		page_t* page = block_get_page(block);
+		block_t* first = block;
+		block_t* last = block;
+		uint32_t count = 1;
+		block = block->next;
+		while (block && (block_get_page(block) == page)) {
+			last = block;
+			block = block->next;
+			++count;
+		}
+		taken += count;
+		page_put_thread_free_chain(page, first, &last->next, count);
+	}
+#if ENABLE_LEAK_DETECTION
+	atomic_fetch_sub_explicit(&heap->thread_free_count, taken, memory_order_relaxed);
+#endif
+	return taken;
+}
+
+static void
+heap_orphaned_flush_thread_free(heap_t* heap) {
+	if (UNEXPECTED(heap_lock_is_held()))
+		return;
+	for (uint32_t itype = 0; itype < 4; ++itype)
+		(void)heap_orphaned_flush_list(heap, itype);
+}
+
+//! Free the blocks a free pushed to the list of a heap orphaned meanwhile again, given the head of the list before the
+//  push. The list is taken whole, so the free that pushed the first block of it sees to the others: that was before the
+//  pass flagged the heap, which then takes the list, or that free does what this one would. Blocks pushed while the
+//  pass was on the heap can be millions, too many for each free to go through
+static NOINLINE void
+heap_orphaned_push_flush(heap_t* heap, uint32_t page_type, uintptr_t prev_head) {
+	if (prev_head)
+		return;
+	if (heap_lock_is_held()) {
+		heap_blocks_left_set();
+		return;
+	}
+	uint32_t taken = heap_orphaned_flush_list(heap, page_type);
+	(void)sizeof(taken);
+	test_free_flushed(taken);
+}
+
+//! Free the blocks again that frees left in the lists of orphaned heaps as the heap lock was held for too long, and
+//  hand over the pages they queued to orphaned heaps, see heap_push_pending_page. A heap release waits for the lock, it
+//  can be the last call into the allocator. The calls collecting unused memory end up here too and only try it, but for
+//  the frees they do again, the first of which waits as any free does, and leave the rest to the next call if another
+//  thread holds it. The flag is cleared before the lists are read, a free setting it meanwhile has its blocks found now
+//  or by the next call. The heaps are taken from the queue a few at a time with the lock held and flushed without it.
+//  Meanwhile threads adopt heaps, which moves the ones below up in the queue, and take their blocks themselves. A heap
+//  with pages queued goes through the orphan pass again
+static NOINLINE void
+heap_orphaned_flush_left(int wait) {
+	heap_t* left[32];
+	heap_t* queued[32];
+	uint32_t walked = 0;
+	uint32_t adopted = 0;
+	uint32_t left_count;
+	uint32_t queued_count;
+	int first = 1;
+	do {
+		if (wait) {
+			heap_lock_acquire();
+		} else if (!heap_lock_try_acquire()) {
+			heap_blocks_left_set();
+			return;
+		}
+		if (first)
+			(void)atomic_exchange_explicit(&global_heap_blocks_left, 0, memory_order_acquire);
+		else
+			walked -= ((global_heap_adopted - adopted) < walked) ? (global_heap_adopted - adopted) : walked;
+		first = 0;
+		adopted = global_heap_adopted;
+		left_count = 0;
+		queued_count = 0;
+		uint32_t index = 0;
+		for (heap_t* heap = global_heap_queue; heap && ((left_count + queued_count) < 32); heap = heap->next, ++index) {
+			if ((index < walked) || (atomic_load_explicit(&heap->orphaned, memory_order_acquire) != HEAP_ORPHANED))
+				continue;
+			if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed)) {
+				atomic_store_explicit(&heap->orphaned, HEAP_ORPHANING, memory_order_relaxed);
+				queued[queued_count++] = heap;
+			} else if (heap_has_thread_free(heap)) {
+				left[left_count++] = heap;
+			}
+		}
+		walked = index;
+		heap_lock_release();
+		for (uint32_t iheap = 0; iheap < left_count; ++iheap)
+			heap_orphaned_flush_thread_free(left[iheap]);
+		if (queued_count)
+			heap_orphan_batch(queued, queued_count);
+	} while ((left_count + queued_count) == 32);
+}
+
+//! Hand the pages of released heaps the orphan pass took from the queue to the orphan lists. The heap lock is not held,
+//  as this collects the blocks other threads freed into the heaps since, millions if a thread exited and another freed
+//  what it had allocated, and every thread start and exit waits for the lock. The heaps stay in the queue, where the
+//  HEAP_ORPHANING state keeps other threads from adopting them. The pass ends with one store and never takes the lock,
+//  as the calls collecting unused memory run it and must not wait for the lock. Then the blocks other threads pushed to
+//  their thread free lists after they were collected are freed again. A page a free queued to its heap while the pages
+//  were handed over stayed with the heap. It is taken from the pending list and handed over after them, or left to
+//  heap_orphaned_flush_left if it came later still
+static NOINLINE void
+heap_orphan_batch(heap_t** heap, uint32_t count) {
+	page_t* orphan_free = 0;
+	for (uint32_t iheap = 0; iheap < count; ++iheap) {
+		heap[iheap]->orphaning = 1;
+		if (atomic_load_explicit(&heap[iheap]->page_pending, memory_order_relaxed))
+			heap_collect_pending_pages(heap[iheap]);
+		heap_collect_thread_free(heap[iheap]);
+		test_orphan_pass_hold();
+		heap_orphan_pages(heap[iheap]);
+		if (UNEXPECTED(atomic_load_explicit(&heap[iheap]->page_pending, memory_order_relaxed) != 0)) {
+			heap_collect_pending_pages(heap[iheap]);
+			heap_orphan_pages(heap[iheap]);
+		}
+		orphan_free = heap_orphan_free_pages(heap[iheap], orphan_free);
+	}
+	test_orphan_flag_hold();
+	for (uint32_t iheap = 0; iheap < count; ++iheap) {
+		heap[iheap]->orphaning = 0;
+		atomic_store_explicit(&heap[iheap]->orphaned, HEAP_ORPHANED, memory_order_seq_cst);
+	}
+	for (uint32_t iheap = 0; iheap < count; ++iheap) {
+		heap_orphaned_flush_thread_free(heap[iheap]);
+		if (UNEXPECTED(atomic_load_explicit(&heap[iheap]->page_pending, memory_order_seq_cst) != 0))
+			heap_blocks_left_set();
+	}
+	page_orphan_empty_add(orphan_free);
 }
 
 //! Make an orphan page taken from the orphan list of its size class an available page of the heap. The queued flag
@@ -8705,7 +9047,8 @@ rpmalloc_thread_statistics(rpmalloc_thread_statistics_t* stats) {
 
 //! The per heap counters are summed over the heaps in use while their threads may update them, a best effort snapshot.
 //  The leak detection walks the heap lists, which threads change under the heap lock, so it is read in the lock and
-//  printed after
+//  printed after. Its count is off while an orphan pass moves the blocks of released heaps, which does not hold the
+//  lock
 void
 rpmalloc_dump_statistics(void* file) {
 #if ENABLE_STATISTICS

@@ -436,10 +436,11 @@ rpmalloc_global_statistics(rpmalloc_global_statistics_t* stats);
 //! Dump all statistics in human readable format to file (should be a FILE*), does nothing unless ENABLE_STATISTICS=1.
 //  With leak detection it reads the spans of every heap while holding the heap lock, so every call taking the lock
 //  waits meanwhile: threads starting or exiting, first class heaps acquired, released or made the heap of a thread,
-//  rpmalloc_reap_idle_heaps, and a first class heap with its own memory interface or page name mapping a span or a
-//  huge block. Do not call it concurrently with rpmalloc_heap_free_all, which unmaps spans the dump reads. The size
-//  class table sums the counters of the heaps in use, its PeakAlloc column the peak of each heap: it can exceed the
-//  most blocks of the class live at once, as for two heaps each peaking at 1000 blocks at different times it is 2000
+//  rpmalloc_reap_idle_heaps, a first class heap with its own memory interface or page name mapping a span or a huge
+//  block, and for a few milliseconds a free of a block of an exited thread. Do not call it concurrently with
+//  rpmalloc_heap_free_all, which unmaps spans the dump reads. The size class table sums the counters of the heaps in
+//  use, its PeakAlloc column the peak of each heap: it can exceed the most blocks of the class live at once, as for two
+//  heaps each peaking at 1000 blocks at different times it is 2000
 RPMALLOC_EXPORT void
 rpmalloc_dump_statistics(void* file);
 
