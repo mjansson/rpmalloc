@@ -145,12 +145,14 @@ rpreallocf_move(void* ptr, size_t size) {
 // The reallocf of the BSDs and Apple platforms, a reallocation that frees the block and returns null when it fails, so
 // a caller assigning the result to its only pointer to the block does not leak it. A null block is an allocation, and
 // a size of zero reallocates as realloc does, keeping a block that fits, so the block is only freed on a failure. A
-// block that fits is returned as rprealloc returns it
+// block that fits is returned as rprealloc returns it: a page with blocks realigned past their block start takes the
+// heap path, which measures the space from the pointer to the end of its block
 extern inline void* RPMALLOC_CDECL
 rpreallocf(void* ptr, size_t size) {
 	if (EXPECTED(ptr != 0)) {
 		page_t* page = block_get_page(ptr);
-		if (EXPECTED((page->page_type <= PAGE_LARGE) && ((size_t)page->block_size >= size)))
+		if (EXPECTED((page->page_type <= PAGE_LARGE) && ((size_t)page->block_size >= size) &&
+		             !atomic_load_explicit(&page->has_realigned, memory_order_relaxed)))
 			return ptr;
 	}
 	return rpreallocf_move(ptr, size);
