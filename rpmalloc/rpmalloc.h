@@ -350,10 +350,10 @@ RPMALLOC_EXPORT void
 rpmalloc_thread_initialize(void);
 
 //! Finalize allocator for calling thread, releasing its heap for reuse by other threads. Done automatically at
-//  thread exit, except for the thread that made the first initialization of the process and a later thread given its
-//  thread pointer, which are taken as the main thread and keep their heap at exit even if they are not the main
-//  thread of the process, also after rpmalloc_finalize. Another thread initializing the allocator again after
-//  rpmalloc_finalize releases its heap at exit
+//  thread exit, except on Windows for the thread that made the first initialization of the process, unless rpmalloc is
+//  built as a DLL. It is taken as the main thread and keeps its heap at exit even if it is not the main thread of the
+//  process, also after rpmalloc_finalize. Another thread initializing the allocator again after rpmalloc_finalize
+//  releases its heap at exit
 RPMALLOC_EXPORT void
 rpmalloc_thread_finalize(void);
 

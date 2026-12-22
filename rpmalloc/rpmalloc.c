@@ -1172,9 +1172,6 @@ static atomic_int global_rpmalloc_init_state;
 static rpmalloc_interface_t global_memory_interface_copy;
 #define global_memory_interface ((const rpmalloc_interface_t*)&global_memory_interface_copy)
 static rpmalloc_config_t global_config = {.enable_thp = ENABLE_THP};
-//! Thread of the first initialization of the process, taken as the main thread by the thread destructor. Kept across a
-//  finalize, so another thread initializing the allocator again releases its heap at exit
-static uintptr_t global_main_thread_id;
 //! Set when the module is unloaded or the process exits, the thread destructor is not registered again
 static int global_module_detached;
 
@@ -1457,6 +1454,15 @@ typedef struct thread_context_t {
 #define CHAIN_EXIT_FINALIZED 2
 
 static _Thread_local thread_context_t global_thread TLS_MODEL = {&global_heap_fallback, 0, 0, 0, 0, 0, 0};
+
+#if PLATFORM_WINDOWS
+//! Set on the thread of the first initialization of the process, taken as the main thread by the thread destructor. Kept
+//  across a finalize, so another thread initializing the allocator again releases its heap at exit. A thread local
+//  flag, as both the thread pointer and the system thread ID are given to later threads once the thread exited
+static _Thread_local int global_thread_is_main TLS_MODEL;
+//! Set once a thread was taken as the main thread, by the thread initializing the allocator
+static int global_main_thread_taken;
+#endif
 
 static heap_t*
 heap_allocate(int first_class);
@@ -7129,15 +7135,20 @@ heap_idle_attach(heap_t* heap) {
 	global_thread.heap = heap;
 }
 
-//! Does nothing on the main thread, assuming a forced (_exit) or unclean shutdown without rpmalloc_finalize. On Apple,
-//  dyld frees thread local storage in a key destructor that usually runs first, and touching it then allocates it again
-//  holding the fallback heap, so the heap is released from the value, the heap of the exiting thread. If this key runs
-//  first, having reused an index below the key dyld created for the image, thread local storage still holds the heap
-//  and is reset, or later destructors on the thread would use the released heap while another thread adopts it
+//! Release the heap of an exiting thread. Windows also runs this for the thread exiting the process, after it
+//  terminated the other threads, which can have held a lock of the allocator, so there it does nothing on the main
+//  thread. Other systems run it only for a thread exiting while the process goes on, the main thread calling
+//  pthread_exit included. On Apple, dyld frees thread local storage in a key destructor that usually runs first, and
+//  touching it then allocates it again holding the fallback heap, so the heap is released from the value, the heap of
+//  the exiting thread. If this key runs first, having reused an index below the key dyld created for the image, thread
+//  local storage still holds the heap and is reset, or later destructors on the thread would use the released heap
+//  while another thread adopts it
 static void
 rpmalloc_thread_destructor(void* value) {
-	if (get_thread_id() == global_main_thread_id)
+#if PLATFORM_WINDOWS
+	if (global_thread_is_main)
 		return;
+#endif
 #if defined(__APPLE__)
 	if (value && (value != global_heap_default)) {
 		if (atomic_load_explicit(&((heap_t*)value)->idle_state, memory_order_relaxed) != HEAP_STATE_ACTIVE) {
@@ -7610,8 +7621,12 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 		pthread_key_created = (pthread_key_create(&pthread_key, rpmalloc_thread_destructor) == 0);
 #endif
 
-	if (!global_main_thread_id)
-		global_main_thread_id = get_thread_id();
+#if PLATFORM_WINDOWS
+	if (!global_main_thread_taken) {
+		global_main_thread_taken = 1;
+		global_thread_is_main = 1;
+	}
+#endif
 	global_heap_orphan.owner_thread = ORPHAN_HEAP_OWNER;
 
 	atomic_store_explicit(&global_rpmalloc_init_state, RPMALLOC_INIT_DONE, memory_order_release);
