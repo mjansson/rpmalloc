@@ -3205,8 +3205,9 @@ heap_retired_hold_thread(void* argp) {
 static int
 test_heap_retired_collect_try(void) {
 	// While a heap is retired the thread collect and trim calls only try the heap lock, skipping their sweep while
-	// another thread holds it: with the sweep of a heap release held under the lock, they all return while it is
-	// still held, and once the lock is free a collect sweeps the heap again
+	// another thread holds it: with the sweep of a heap release held under the lock, they all return while it is still
+	// held, and once the lock is free a collect sweeps the heap again. A trim waits for a few milliseconds, for the
+	// memory of exited threads
 #if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__) && !RPMALLOC_TEST_OVERRIDE && RPMALLOC_TEST_YIELD_POINTS
 	test_initialize_unmapped();
 	atomic_store(&heap_config_region_count, 0);
@@ -3237,7 +3238,8 @@ test_heap_retired_collect_try(void) {
 	for (int icall = 0; held && (icall < 1000); ++icall) {
 		rpmalloc_thread_collect();
 		rpmalloc_thread_collect_unused();
-		rpmalloc_thread_trim();
+		if (icall < 50)
+			rpmalloc_thread_trim();
 	}
 	int still_held = (atomic_load(&rpmalloc_test_sweep_hold) == 2);
 	atomic_store(&rpmalloc_test_sweep_hold, 0);
@@ -7384,14 +7386,74 @@ test_share_burst_thread(void* arg) {
 }
 
 static int
-test_share_burst(void) {
+test_share_run(void (*fn)(void*), void* arg) {
 	thread_arg targ;
-	targ.fn = test_share_burst_thread;
-	targ.arg = 0;
+	targ.fn = fn;
+	targ.arg = arg;
 	uintptr_t thread = thread_run(&targ);
 	if (!thread)
 		return test_fail("Failed to start thread in page share test");
 	return thread_join(thread) ? -1 : 0;
+}
+
+static int
+test_share_burst(void) {
+	return test_share_run(test_share_burst_thread, 0);
+}
+
+//! Statistics when the thread of a large burst had freed its blocks, before it exits
+static rpmalloc_global_statistics_t test_share_freed;
+
+// 320MiB of 100000 byte blocks in 4MiB pages, freed by one thread
+static void
+test_share_large_burst_thread(void* arg) {
+	(void)sizeof(arg);
+	enum { BLOCKS = 3355 };
+	static void* block[BLOCKS];
+	int failed = 0;
+	for (size_t iblock = 0; iblock < BLOCKS; ++iblock) {
+		block[iblock] = rpmalloc(100000);
+		failed |= !block[iblock];
+	}
+	for (size_t iblock = 0; iblock < BLOCKS; ++iblock)
+		rpfree(block[iblock]);
+	rpmalloc_global_statistics(&test_share_freed);
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)failed);
+}
+
+static void
+test_share_free_thread(void* arg) {
+	(void)sizeof(arg);
+	int failed = test_share_free();
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)failed);
+}
+
+static void
+test_share_trim_thread(void* arg) {
+	// The thread has no heap, the shared pages and cached huge blocks belong to none
+	if ((uintptr_t)arg == 1)
+		rpmalloc_thread_trim();
+	else if (arg)
+		rpmalloc_thread_collect_unused();
+	else
+		rpmalloc_thread_collect();
+	thread_exit((uintptr_t)rpmalloc_is_thread_initialized());
+}
+#endif
+
+#if !RPMALLOC_TEST_OVERRIDE && !defined(PAGE_SHARE_USED_PERCENT) && !defined(PAGE_SHARE_MIN_SIZE) && \
+    !defined(PAGE_SHARE_MAX_SIZE) && (!defined(PAGE_SHARE_DELAY_MS) || PAGE_SHARE_DELAY_MS)
+static uint64_t
+test_share_time_ms(void) {
+#if defined(_WIN32)
+	return (uint64_t)GetTickCount64();
+#else
+	struct timespec time_spec;
+	clock_gettime(CLOCK_MONOTONIC, &time_spec);
+	return ((uint64_t)time_spec.tv_sec * 1000ULL) + ((uint64_t)time_spec.tv_nsec / 1000000ULL);
+#endif
 }
 #endif
 
@@ -7454,6 +7516,168 @@ test_page_share(void) {
 	rpmalloc_global_statistics(&after);
 	if ((after.decommitted - before.decommitted) < (16 * mib))
 		return test_fail("Collect did not decommit the free pages thread heaps gave up after the share delay");
+
+	// So does a thread taking pages for its allocations, without giving up pages of its own, a reap with no idle heap
+	// to reap, and the collects by a thread without a heap. A trim by such a thread decommits them right away
+	for (int imode = 0; imode < 5; ++imode) {
+		// Reaps the heaps left idle before, for the reap below to find none
+		if (imode == 1)
+			rpmalloc_reap_idle_heaps(0, 0);
+		if (test_share_burst())
+			return -1;
+		if (imode != 3)
+			thread_sleep(share_delay_ms + 500);
+		rpmalloc_global_statistics(&before);
+		if (imode == 0) {
+			// Some of the small pages a thread takes only
+			static void* page_block[12 * (65536 / 1000)];
+			for (size_t iblock = 0; iblock < (12 * (65536 / 1000)); ++iblock)
+				page_block[iblock] = rpmalloc(1000);
+			for (size_t iblock = 0; iblock < (12 * (65536 / 1000)); ++iblock)
+				rpfree(page_block[iblock]);
+		} else if (imode == 1) {
+			rpmalloc_reap_idle_heaps(0, 0);
+		} else if (test_share_run(test_share_trim_thread, (void*)(uintptr_t)(imode - 2))) {
+			return test_fail("Collect or trim gave a thread a heap");
+		}
+		rpmalloc_global_statistics(&after);
+		if ((after.decommitted - before.decommitted) < (16 * mib))
+			return test_fail(!imode        ? "Page refill did not decommit the expired shared pages" :
+			                 (imode == 1) ? "Reap did not decommit the expired shared pages" :
+			                 (imode == 3) ? "Trim without a heap did not decommit the shared pages" :
+			                                "Collect without a heap did not decommit the expired shared pages");
+	}
+
+	// A collect decommits the pages it frees itself rather than sharing them, here all freed by another thread
+	for (int iunused = 0; iunused < 2; ++iunused) {
+		if (test_share_alloc() || test_share_run(test_share_free_thread, 0))
+			return -1;
+		rpmalloc_global_statistics(&before);
+		if (iunused)
+			rpmalloc_thread_collect_unused();
+		else
+			rpmalloc_thread_collect();
+		rpmalloc_global_statistics(&after);
+		if ((after.decommitted - before.decommitted) < (24 * mib))
+			return test_fail("Collect did not decommit the pages it freed");
+	}
+
+	// The shared pages are bounded: of 320MiB a thread frees, with little else in use, 64MiB stay for other threads
+	rpmalloc_thread_trim();
+	rpmalloc_global_statistics(&before);
+	if (test_share_run(test_share_large_burst_thread, 0))
+		return test_fail("Allocation failed");
+	rpmalloc_global_statistics(&after);
+	if ((after.decommitted - before.decommitted) < (192 * mib))
+		return test_fail("Free pages thread heaps gave up not bounded");
+	// By the frees themselves, the thread could go on without giving up a page or exiting
+	if ((test_share_freed.decommitted - before.decommitted) < (128 * mib))
+		return test_fail("Free pages a thread heap gave up not bounded while it frees");
+
+	// One allocation decommits a part of the expired pages, and leaves the others to the ones after it
+	thread_sleep(share_delay_ms + 500);
+	rpmalloc_global_statistics(&before);
+	static void* refill_block[4096];
+	size_t refill_count = 0;
+	do {
+		refill_block[refill_count] = rpmalloc(1000);
+		if (!refill_block[refill_count++])
+			return test_fail("Allocation failed");
+		rpmalloc_global_statistics(&after);
+	} while ((after.decommitted == before.decommitted) && (refill_count < 4096));
+	size_t swept = after.decommitted - before.decommitted;
+	while (((after.decommitted - before.decommitted) < (40 * mib)) && (refill_count < 4096)) {
+		refill_block[refill_count] = rpmalloc(1000);
+		if (!refill_block[refill_count++])
+			return test_fail("Allocation failed");
+		rpmalloc_global_statistics(&after);
+	}
+	size_t swept_all = after.decommitted - before.decommitted;
+	for (size_t iblock = 0; iblock < refill_count; ++iblock)
+		rpfree(refill_block[iblock]);
+	if (!swept || (swept > (32 * mib)))
+		return test_fail(swept ? "One allocation decommitted all expired shared pages" :
+		                         "Page refill did not decommit the expired shared pages");
+	if (swept_all < (40 * mib))
+		return test_fail("Allocations did not go on decommitting the expired shared pages");
+
+	// So does one free, giving up pages at the hard limit
+	rpmalloc_thread_trim();
+	if (test_share_alloc())
+		return -1;
+	if (test_share_run(test_share_large_burst_thread, 0))
+		return test_fail("Allocation failed");
+	thread_sleep(share_delay_ms + 500);
+	size_t swept_free = 0;
+	rpmalloc_global_statistics(&before);
+	size_t freed_start = before.decommitted;
+	for (size_t iblock = 0; iblock < PAGE_SHARE_BLOCKS; ++iblock) {
+		rpfree(test_share_block[iblock]);
+		rpmalloc_global_statistics(&after);
+		if ((after.decommitted - before.decommitted) > swept_free)
+			swept_free = after.decommitted - before.decommitted;
+		before = after;
+	}
+	if ((after.decommitted - freed_start) < (16 * mib))
+		return test_fail("Frees giving up pages did not decommit the expired shared pages");
+	if (swept_free > (40 * mib))
+		return test_fail("One free decommitted all expired shared pages");
+#if !defined(PAGE_SHARE_USED_PERCENT) && !defined(PAGE_SHARE_MIN_SIZE) && !defined(PAGE_SHARE_MAX_SIZE)
+	// With 640MiB in use a fifth of that stays, 128MiB, until a collect of the thread that freed it lowers the bound
+	if (sizeof(void*) == 8) {
+		enum { USED_BLOCKS = 6710 };
+		static void* used[USED_BLOCKS];
+		for (int iunused = 0; iunused < 2; ++iunused) {
+			rpmalloc_thread_trim();
+			rpmalloc_global_statistics(&before);
+			size_t active = before.active;
+			for (size_t iblock = 0; iblock < USED_BLOCKS; ++iblock) {
+				used[iblock] = rpmalloc(100000);
+				if (!used[iblock])
+					return test_fail("Allocation failed");
+			}
+			rpmalloc_global_statistics(&before);
+			uint64_t burst_ms = test_share_time_ms();
+			if (test_share_run(test_share_large_burst_thread, 0))
+				return test_fail("Allocation failed");
+			burst_ms = test_share_time_ms() - burst_ms;
+			rpmalloc_global_statistics(&after);
+			size_t decommitted = after.decommitted - before.decommitted;
+			// On a stalled machine the pages can be shared for so long that they are decommitted for that
+			if ((decommitted < (160 * mib)) ||
+			    ((decommitted > (224 * mib)) && (burst_ms < (uint64_t)(share_delay_ms / 2))))
+				return test_fail("Free pages thread heaps gave up not bounded by the memory in use");
+			// The policy keeps the frees from sharing the pages, which would trim the shared pages too
+			rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_OFF);
+			for (size_t iblock = 0; iblock < USED_BLOCKS; ++iblock)
+				rpfree(used[iblock]);
+			if (iunused)
+				rpmalloc_thread_collect_unused();
+			else
+				rpmalloc_thread_collect();
+			rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_DEFAULT);
+			rpmalloc_global_statistics(&after);
+			// The 64MiB of the lowered bound, and what the heap of the exited thread kept for the next thread, 52MiB
+			if (after.active > (active + (160 * mib)))
+				return test_fail("Collect did not lower the memory of the shared pages with the memory in use");
+		}
+
+		// The oldest pages go first, of any type: 32MiB of small pages, shared a while before large ones to the bound
+		rpmalloc_thread_trim();
+		if (test_share_burst())
+			return -1;
+		thread_sleep(20);
+		if (test_share_run(test_share_large_burst_thread, 0))
+			return test_fail("Allocation failed");
+		rpmalloc_global_statistics(&before);
+		if (test_share_burst())
+			return -1;
+		rpmalloc_global_statistics(&after);
+		if ((after.committed - before.committed) < (24 * mib))
+			return test_fail("Shared pages kept while pages shared later were decommitted");
+	}
+#endif
+	rpmalloc_thread_trim();
 	rpmalloc_finalize();
 	printf("Page share tests passed\n");
 #endif
@@ -12489,6 +12713,14 @@ extern atomic_uint rpmalloc_test_heap_lock_wait_ms;
 extern atomic_uint rpmalloc_test_heap_lock_given_up;
 extern atomic_uint rpmalloc_test_heap_lock_waited_out;
 
+static void
+orphan_step_free_flush(void* arg) {
+	rpfree(arg);
+	// Flushes the thread free chain without a collect, which gives up on the heap lock as well
+	rpmalloc_thread_idle_begin();
+	rpmalloc_thread_idle_end();
+}
+
 //! Frees into a full page of an orphaned heap wait for a thread holding the heap lock, here one releasing its heap.
 //  Left in the list of the heap, a block kept the page from being emptied once the other blocks were freed, here to be
 //  used for another size class. With bounded the first free gives up on the lock, and the ones after it do not wait at
@@ -12522,11 +12754,13 @@ orphan_full_lock(int bounded) {
 		thread_sleep(1);
 	int held = (atomic_load(&rpmalloc_test_heap_lock_hold) == 2);
 	const unsigned int freed = bounded ? 3 : 1;
+	unsigned int waited_out = 0;
 	if (bounded) {
 		for (unsigned int i = 0; i < freed; ++i)
-			orphan_worker_run(&free_other, orphan_step_free, produced.block[i]);
+			orphan_worker_run(&free_other, orphan_step_free_flush, produced.block[i]);
 		// Nor does a collect wait, which would free the blocks again
 		orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+		waited_out = atomic_load(&rpmalloc_test_heap_lock_waited_out);
 		held &= (atomic_load(&rpmalloc_test_heap_lock_hold) == 2);
 	} else {
 		orphan_worker_step(&free_other, orphan_step_free, produced.block[0]);
@@ -12538,10 +12772,12 @@ orphan_full_lock(int bounded) {
 	atomic_store(&rpmalloc_test_heap_lock_wait_ms, wait_ms);
 	if (!held)
 		return test_fail(bounded ? "Free waited for a thread holding the heap lock" : "Heap release not held");
-	if (atomic_load(&rpmalloc_test_heap_lock_given_up) != (bounded ? freed : 0))
+	// The collects give up on it too
+	unsigned int given_up = atomic_load(&rpmalloc_test_heap_lock_given_up);
+	if (bounded ? (given_up < freed) : (given_up != 0))
 		return test_fail(bounded ? "Free did not give up on the heap lock" : "Free did not wait for the heap lock");
-	if (atomic_load(&rpmalloc_test_heap_lock_waited_out) != (bounded ? 1U : 0U))
-		return test_fail("Each free waited for the heap lock after one gave up");
+	if (waited_out != (bounded ? 1U : 0U))
+		return test_fail("Each free, or a collect, waited for the heap lock after one free gave up");
 	produced.count -= freed;
 	memmove(produced.block, produced.block + freed, produced.count * sizeof(void*));
 	orphan_worker_run(&free_other, orphan_step_free_all, &produced);
@@ -12647,6 +12883,387 @@ test_orphan_left_many(void) {
 #endif
 
 #if RPMALLOC_TEST_YIELD_POINTS
+#if !RPMALLOC_TEST_OVERRIDE
+static void
+orphan_step_share_alloc(void* arg) {
+	(void)sizeof(arg);
+	(void)!test_share_alloc();
+}
+
+static void
+orphan_step_share_free(void* arg) {
+	(void)sizeof(arg);
+	(void)!test_share_free();
+	// Flushes the last blocks chained, without a collect
+	rpmalloc_thread_idle_begin();
+	rpmalloc_thread_idle_end();
+}
+#endif
+
+#if !RPMALLOC_TEST_OVERRIDE
+static void
+orphan_step_alloc_large(void* arg) {
+	void** block = arg;
+	for (int iblock = 0; iblock < 6710; ++iblock)
+		block[iblock] = rpmalloc(100000);
+}
+
+static void
+orphan_step_free_large(void* arg) {
+	// The policy keeps the frees from sharing the pages, which would trim the shared pages too
+	rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_OFF);
+	void** block = arg;
+	for (int iblock = 0; iblock < 6710; ++iblock)
+		rpfree(block[iblock]);
+}
+#endif
+
+static int
+test_share_release(void) {
+	// The memory in use bounds the shared pages, also when it goes down as a thread exits: 640MiB in use let 128MiB of
+	// the pages another thread gave up stay, and 64MiB once the thread using them exited
+#if !RPMALLOC_TEST_OVERRIDE && !defined(PAGE_SHARE_DELAY_MS) && !defined(PAGE_SHARE_USED_PERCENT) && \
+    !defined(PAGE_SHARE_MIN_SIZE) && !defined(PAGE_SHARE_MAX_SIZE)
+	const size_t mib = 1024 * 1024;
+	test_initialize_unmapped();
+	if (rpmalloc_config()->disable_decommit || (rpmalloc_config()->page_size > 65536) || (sizeof(void*) < 8)) {
+		rpmalloc_finalize();
+		return 0;
+	}
+	static void* block[6710];
+	static orphan_worker_t worker;
+	orphan_worker_start(&worker);
+	orphan_worker_run(&worker, orphan_step_alloc_large, block);
+	if (test_share_run(test_share_large_burst_thread, 0))
+		return test_fail("Allocation failed");
+	rpmalloc_global_statistics_t after;
+	orphan_worker_run(&worker, orphan_step_free_large, block);
+	orphan_worker_stop(&worker);
+	rpmalloc_global_statistics(&after);
+	rpmalloc_finalize();
+	// The heap gives up its memory, as another released heap is queued for the next thread, with 52MiB
+	if (after.active > (150 * mib))
+		return test_fail("Thread exit did not lower the memory of the shared pages with the memory in use");
+	printf("Page share release tests passed\n");
+#endif
+	return 0;
+}
+
+#if !RPMALLOC_TEST_OVERRIDE
+extern atomic_uint rpmalloc_test_heap_lock_hold;
+extern atomic_uint rpmalloc_test_orphan_pass_hold;
+
+static void
+orphan_step_trim(void* arg) {
+	(void)sizeof(arg);
+	rpmalloc_thread_trim();
+}
+
+//! A collect finds the heap lock held by another thread and skips the heaps of exited threads. The next collect right
+//  after hands them over, although only one collect a second does otherwise
+static int
+orphan_collect_skipped(void) {
+	const size_t mib = 1024 * 1024;
+	const unsigned int delay_ms = 500;
+	test_initialize_unmapped();
+	orphan_delay_begin(delay_ms);
+	static orphan_worker_t producer, free_other, holder;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&holder);
+	orphan_worker_start(&producer);
+	orphan_worker_run(&producer, orphan_step_share_alloc, 0);
+	orphan_worker_stop(&producer);
+	orphan_worker_run(&free_other, orphan_step_share_free, 0);
+	thread_sleep((int)delay_ms + 100);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	atomic_store(&rpmalloc_test_heap_lock_hold, 1);
+	atomic_store(&holder.quit, 1);
+	while (atomic_load(&rpmalloc_test_heap_lock_hold) != 2)
+		thread_yield();
+	rpmalloc_thread_collect();
+	// The thread holding the lock exits, and does not hand over the heaps itself with this delay
+	atomic_store(&rpmalloc_test_orphan_delay_ms, 60000);
+	atomic_store(&rpmalloc_test_heap_lock_hold, 0);
+	thread_join(holder.thread);
+	atomic_store(&rpmalloc_test_orphan_delay_ms, delay_ms);
+	rpmalloc_thread_collect();
+	rpmalloc_global_statistics(&after);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (before.mapped && ((after.decommitted - before.decommitted) < (24 * mib)))
+		return test_fail("Collect after one that found the heap lock held did not decommit the orphan pages");
+	return 0;
+}
+
+//! A thread exits and hands over a few of the heaps of threads that exited before. A collect right after hands over the
+//  others
+static int
+orphan_collect_after_exit(void) {
+	const size_t mib = 1024 * 1024;
+	const unsigned int delay_ms = 400;
+	test_initialize_unmapped();
+	orphan_delay_begin(delay_ms);
+	static orphan_worker_t before_worker[5], producer, free_other, last;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&last);
+	for (int iworker = 0; iworker < 5; ++iworker)
+		orphan_worker_start(&before_worker[iworker]);
+	orphan_worker_start(&producer);
+	orphan_worker_run(&producer, orphan_step_share_alloc, 0);
+	for (int iworker = 0; iworker < 5; ++iworker)
+		orphan_worker_stop(&before_worker[iworker]);
+	orphan_worker_stop(&producer);
+	orphan_worker_run(&free_other, orphan_step_share_free, 0);
+	thread_sleep((int)delay_ms + 100);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	orphan_worker_stop(&last);
+	rpmalloc_thread_collect();
+	rpmalloc_global_statistics(&after);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (before.mapped && ((after.decommitted - before.decommitted) < (24 * mib)))
+		return test_fail("Collect after a thread exit did not decommit the pages of threads that exited before");
+	return 0;
+}
+
+static void
+orphan_step_small(void* arg) {
+	(void)sizeof(arg);
+	rpfree(rpmalloc(100));
+}
+
+//! The blocks of an exited thread are freed by another thread. A thread that starts takes the heap of the exited one,
+//  the last released, uses little of it and exits, as others would after it, so the heap is never released for long.
+//  Its exit collects the blocks
+static int
+orphan_collect_reused(void) {
+	const size_t mib = 1024 * 1024;
+	test_initialize_unmapped();
+	orphan_delay_begin(60000);
+	static orphan_worker_t producer, free_other, small;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&producer);
+	orphan_worker_run(&producer, orphan_step_share_alloc, 0);
+	orphan_worker_run(&producer, orphan_step_small, 0);
+	orphan_worker_stop(&producer);
+	orphan_worker_run(&free_other, orphan_step_share_free, 0);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	orphan_worker_start(&small);
+	orphan_worker_run(&small, orphan_step_small, 0);
+	orphan_worker_stop(&small);
+	// The pages are free for any thread now, or decommitted if the heaps do not share them
+	orphan_worker_run(&free_other, orphan_step_share_alloc, 0);
+	rpmalloc_global_statistics(&after);
+	orphan_worker_run(&free_other, orphan_step_share_free, 0);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if ((after.committed - before.committed) > ((after.decommitted - before.decommitted) + (16 * mib)))
+		return test_fail("Memory of an exited thread kept by threads that take its heap and exit");
+	return 0;
+}
+
+//! Another thread holds the heap lock for a moment as a trim hands over the heaps of exited threads. The trim waits for
+//  it
+static int
+orphan_trim_wait(void) {
+	const size_t mib = 1024 * 1024;
+	test_initialize_unmapped();
+	orphan_delay_begin(60000);
+	static orphan_worker_t producer, free_other, holder, trimmer;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&trimmer);
+	orphan_worker_start(&holder);
+	orphan_worker_start(&producer);
+	orphan_worker_run(&producer, orphan_step_share_alloc, 0);
+	orphan_worker_stop(&producer);
+	orphan_worker_run(&free_other, orphan_step_share_free, 0);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	unsigned int wait_ms = atomic_exchange(&rpmalloc_test_heap_lock_wait_ms, 8000);
+	atomic_store(&rpmalloc_test_heap_lock_hold, 1);
+	atomic_store(&holder.quit, 1);
+	while (atomic_load(&rpmalloc_test_heap_lock_hold) != 2)
+		thread_yield();
+	orphan_worker_step(&trimmer, orphan_step_trim, 0);
+	thread_sleep(100);
+	atomic_store(&rpmalloc_test_heap_lock_hold, 0);
+	orphan_worker_wait(&trimmer);
+	thread_join(holder.thread);
+	atomic_store(&rpmalloc_test_heap_lock_wait_ms, wait_ms);
+	rpmalloc_global_statistics(&after);
+	orphan_worker_stop(&trimmer);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (before.mapped && ((after.decommitted - before.decommitted) < (24 * mib)))
+		return test_fail("Trim gave up on the heap lock held for a moment");
+	return 0;
+}
+
+//! Threads exit while a trim hands over the heaps of threads that exited before. It leaves the new ones, or it would
+//  not end while threads exit as fast
+static int
+orphan_trim_bound(void) {
+	enum { EXITED = 4 };
+	test_initialize_unmapped();
+	orphan_delay_begin(60000);
+	static orphan_worker_t before_worker[EXITED], after_worker[EXITED], trimmer;
+	orphan_worker_start(&trimmer);
+	for (int iworker = 0; iworker < EXITED; ++iworker) {
+		orphan_worker_start(&before_worker[iworker]);
+		orphan_worker_start(&after_worker[iworker]);
+	}
+	for (int iworker = 0; iworker < EXITED; ++iworker)
+		orphan_worker_stop(&before_worker[iworker]);
+	atomic_store(&rpmalloc_test_orphan_pass_walked, 0);
+	atomic_store(&rpmalloc_test_orphan_pass_hold, 1);
+	orphan_worker_step(&trimmer, orphan_step_trim, 0);
+	while ((atomic_load(&rpmalloc_test_orphan_pass_hold) != 2) &&
+	       (atomic_load(&trimmer.done) != atomic_load(&trimmer.start)))
+		thread_sleep(1);
+	// Later than the trim for a clock advancing every 16ms too
+	thread_sleep(50);
+	for (int iworker = 0; iworker < EXITED; ++iworker)
+		orphan_worker_stop(&after_worker[iworker]);
+	atomic_store(&rpmalloc_test_orphan_pass_hold, 0);
+	orphan_worker_wait(&trimmer);
+	unsigned int walked = atomic_load(&rpmalloc_test_orphan_pass_walked);
+	orphan_worker_stop(&trimmer);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (walked < EXITED)
+		return test_fail("Trim did not hand over the heaps of the exited threads");
+	// It can look at the first of the new ones
+	if (walked > (EXITED + 1))
+		return test_fail("Trim went on with the heaps of threads that exited after it started");
+	return 0;
+}
+
+#if defined(__linux__)
+//! With decommit disabled a trim releases the physical memory of the pages of exited threads
+static int
+orphan_trim_purge(void) {
+	const size_t mib = 1024 * 1024;
+	rpmalloc_config_t config;
+	memset(&config, 0, sizeof(config));
+	config.unmap_on_finalize = 1;
+	config.disable_decommit = 1;
+	rpmalloc_initialize_config(0, &config);
+	orphan_delay_begin(60000);
+	static orphan_worker_t producer, free_other;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&producer);
+	orphan_worker_run(&producer, orphan_step_share_alloc, 0);
+	orphan_worker_stop(&producer);
+	orphan_worker_run(&free_other, orphan_step_share_free, 0);
+	size_t before = test_resident_size();
+	rpmalloc_thread_trim();
+	size_t after = test_resident_size();
+	// The pages are used again, zeroed where that is asked for
+	int failed = 0;
+	for (size_t iblock = 0; iblock < PAGE_SHARE_BLOCKS; ++iblock) {
+		unsigned char* block = rpcalloc(1, 1000);
+		failed |= !block || block[0] || block[500] || block[999];
+		test_share_block[iblock] = block;
+	}
+	for (size_t iblock = 0; iblock < PAGE_SHARE_BLOCKS; ++iblock)
+		rpfree(test_share_block[iblock]);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	test_initialize_unmapped();
+	rpmalloc_finalize();
+	if (failed)
+		return test_fail("Block in a page of an exited thread released by a trim not zeroed");
+	if (before && ((before < after) || ((before - after) < (24 * mib))))
+		return test_fail("Trim did not release the pages of exited threads with decommit disabled");
+	return 0;
+}
+#endif
+#endif
+
+static int
+test_orphan_collect(void) {
+	// The orphan pages emptied by freeing the blocks of exited threads belong to no heap. A program that only collects,
+	// reaps or trims from then on has them decommitted too, with or without a heap of the thread. Also if no thread
+	// exits later: the exits here are within the orphan delay of each other, so none of them handed over the pages, and
+	// there are more of them than an exit takes at once. A trim takes them before the delay is over as well
+#if !RPMALLOC_TEST_OVERRIDE
+	const size_t mib = 1024 * 1024;
+	for (int itest = 0; itest < 13; ++itest) {
+		// The last is a trim shortly after a sweep of the orphan pages
+		const int imode = (itest < 12) ? (itest % 6) : 2;
+		const int late = (itest >= 6) && (itest < 12);
+		test_initialize_unmapped();
+		if (rpmalloc_config()->disable_decommit) {
+			rpmalloc_finalize();
+			printf("Orphan page collect test skipped\n");
+			return 0;
+		}
+		orphan_delay_begin(late ? ((imode == 2) ? 60000 : 200) : 0);
+		static orphan_worker_t before_worker[5], producer, free_other;
+		orphan_worker_start(&free_other);
+		for (int iworker = 0; iworker < 5; ++iworker)
+			orphan_worker_start(&before_worker[iworker]);
+		orphan_worker_start(&producer);
+		orphan_worker_run(&producer, orphan_step_share_alloc, 0);
+		for (int iworker = 0; iworker < 5; ++iworker)
+			orphan_worker_stop(&before_worker[iworker]);
+		orphan_worker_stop(&producer);
+		orphan_worker_run(&free_other, orphan_step_share_free, 0);
+		if (late && (imode != 2))
+			thread_sleep(300);
+		if (itest == 12)
+			atomic_store(&rpmalloc_test_orphan_delay_ms, 60000);
+		rpmalloc_global_statistics_t before;
+		rpmalloc_global_statistics_t after;
+		rpmalloc_global_statistics(&before);
+		if (imode == 0)
+			rpmalloc_thread_collect();
+		else if (imode == 1)
+			rpmalloc_reap_idle_heaps(0, 0);
+		else if (imode == 2)
+			rpmalloc_thread_trim();
+		else if (imode == 3)
+			orphan_worker_run(&free_other, orphan_step_collect, 0);
+		else if (imode == 4)
+			rpmalloc_thread_collect_unused();
+		else
+			orphan_worker_run(&free_other, orphan_step_collect_unused, 0);
+		rpmalloc_global_statistics(&after);
+		orphan_worker_stop(&free_other);
+		orphan_delay_end();
+		rpmalloc_finalize();
+		if (before.mapped && ((after.decommitted - before.decommitted) < (24 * mib)))
+			return test_fail(!imode       ? "Collect did not decommit the emptied pages of exited threads" :
+			                 (imode == 1) ? "Reap did not decommit the emptied pages of exited threads" :
+			                 (imode == 2) ? "Trim did not decommit the emptied pages of exited threads" :
+			                 (imode == 3) ? "Collect with a heap did not decommit the pages of exited threads" :
+			                 (imode == 4) ? "Collect of unused memory did not decommit the pages of exited threads" :
+			                                "Collect of unused memory with a heap did not decommit the orphan pages");
+	}
+	if (orphan_collect_skipped() || orphan_collect_after_exit() || orphan_collect_reused() || orphan_trim_bound() ||
+	    orphan_trim_wait())
+		return -1;
+#if defined(__linux__)
+	if (orphan_trim_purge())
+		return -1;
+#endif
+	printf("Orphan page collect tests passed\n");
+#endif
+	return 0;
+}
+
 static int
 test_orphan_race(void) {
 	// The concurrent pending page test with the orphan delay at zero. Each heap release orphans the heaps released
@@ -12788,6 +13405,10 @@ test_run(int argc, char** argv) {
 #endif
 #endif
 #if RPMALLOC_TEST_YIELD_POINTS
+	if (test_share_release())
+		return -1;
+	if (test_orphan_collect())
+		return -1;
 	if (test_orphan_race())
 		return -1;
 #endif

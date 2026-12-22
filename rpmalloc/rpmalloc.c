@@ -887,6 +887,9 @@ struct page_t {
 			uint32_t decommit_keeps : 1;
 			//! Set while the huge block span is in the global huge span list, see span_huge_global_add
 			uint32_t is_global_tracked : 1;
+			//! Set while the committed size of the page is counted in global_page_memory, from the first commit of the
+			//  page by a thread heap until it is decommitted
+			uint32_t commit_counted : 1;
 			//! Set when the page gave up its memory for the growth of another page, until it is decommitted for another
 			//  reason or is shared as a free page, see page_commit_extend
 			uint32_t gave_up_memory : 1;
@@ -1057,7 +1060,8 @@ struct heap_t {
 			//! Set when the heap was released without being trimmed, the thread adopting it trims it first
 			uint16_t release_trim;
 			//! Set while the orphan pass hands the pages of the released heap to the orphan lists, or a sweep collects
-			//  a retired configured heap under the heap lock. The pages they free are then not decommitted
+			//  a retired configured heap under the heap lock, or a collect call collects the heap. The pages they free
+			//  are then neither decommitted nor shared, the caller deals with all of them after
 			uint16_t orphaning;
 			//! Size classes of the medium-large and of the large page type, a bit each counted from the first of the
 			//  type, that took the unused page of another class of late, see heap_retire_unused_page. Kept here for the
@@ -1365,6 +1369,27 @@ static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
 //  faulting it in again, and one thread reuses what another gave up. Zero decommits the pages right away instead
 #define PAGE_SHARE_DELAY_MS 1000
 #endif
+#if !ENABLE_DECOMMIT
+// The shared pages are pages the thread heaps would decommit
+#undef PAGE_SHARE_DELAY_MS
+#define PAGE_SHARE_DELAY_MS 0
+#endif
+#ifndef PAGE_SHARE_USED_PERCENT
+//! Most memory the shared free pages hold, in percent of the memory committed in the other pages of thread heaps, but
+//  at least PAGE_SHARE_MIN_SIZE and at most PAGE_SHARE_MAX_SIZE bytes. Nothing decommits the shared pages of a
+//  program that stops freeing and taking pages, so this bounds what a program that freed most of its memory keeps
+#define PAGE_SHARE_USED_PERCENT 20
+#endif
+#ifndef PAGE_SHARE_MIN_SIZE
+#define PAGE_SHARE_MIN_SIZE (64 * 1024 * 1024)
+#endif
+#ifndef PAGE_SHARE_MAX_SIZE
+#define PAGE_SHARE_MAX_SIZE (1024 * 1024 * 1024)
+#endif
+#ifndef PAGE_SHARE_SWEEP_SIZE
+//! Bytes of unused shared pages one allocation or free decommits before it leaves the rest to the next
+#define PAGE_SHARE_SWEEP_SIZE (16 * 1024 * 1024)
+#endif
 
 //! Free page count of each page type at which taking a new page of another type decommits free pages of the type,
 //  and which times PAGE_DECOMMIT_LIMIT_FACTOR bounds the free committed pages within a decommit window. All ones for
@@ -1589,6 +1614,9 @@ typedef struct thread_context_t {
 	//! Heap left idle by rpmalloc_thread_idle_begin. The thread heap is the fallback heap meanwhile, so an
 	//  allocation takes the thread initialize path, which takes this heap back
 	heap_t* idle_heap;
+	//! Pages of small blocks the thread took for a size class, for heap_get_page_generic to look at the shared pages at
+	//  some of them only
+	uint32_t small_page_count;
 } thread_context_t;
 
 //! Bytes of blocks a free chain holds before it is pushed, bounding what a thread stopping at no flush point (a
@@ -1607,7 +1635,7 @@ typedef struct thread_context_t {
 //  exit push may not run again
 #define CHAIN_EXIT_FINALIZED 2
 
-static _Thread_local thread_context_t global_thread TLS_MODEL = {&global_heap_fallback, 0, 0, 0, 0, 0, 0};
+static _Thread_local thread_context_t global_thread TLS_MODEL = {&global_heap_fallback, 0, 0, 0, 0, 0, 0, 0};
 
 #if PLATFORM_WINDOWS
 //! Set on the thread of the first initialization of the process, taken as the main thread by the thread destructor. Kept
@@ -1652,6 +1680,9 @@ heap_orphan_free_pages(heap_t* heap, page_t* chain);
 
 static void
 page_orphan_empty_add(page_t* page);
+
+static void
+page_trim_memory(page_t* page);
 
 static void
 page_orphan_sweep(uint64_t now);
@@ -2417,6 +2448,18 @@ page_commit_part_size(size_t page_size, uint32_t commit_shift) {
 	return (part < page_size) ? part : page_size;
 }
 
+#if PAGE_SHARE_DELAY_MS
+//! Bytes committed in the pages of thread heaps, shared and orphan pages included, and in the shared free pages,
+//  which bound the shared free pages, see page_shared_trim. Changed as pages commit, decommit and are shared
+typedef struct page_memory_t {
+	atomic_size_t committed;
+	atomic_size_t shared;
+	//! A cache line of its own, every thread committing, decommitting or sharing a page writes it
+	char padding[RPMALLOC_CACHE_LINE_SIZE - 2 * sizeof(atomic_size_t)];
+} page_memory_t;
+static RPMALLOC_CACHE_ALIGNED page_memory_t global_page_memory;
+#endif
+
 static NOINLINE int
 heap_retire_unused_page(heap_t* heap, page_type_t page_type, uint32_t size_class, int decommit);
 
@@ -2456,6 +2499,15 @@ page_commit_extend(page_t* page, size_t end) {
 		return 1;
 	_rpmalloc_heap_stat_add(page->heap, committed_size, commit_end - commit_size);
 	page->commit_size = (uint32_t)commit_end;
+#if PAGE_SHARE_DELAY_MS
+	// The pages of first class heaps are not shared, and are unmapped without being decommitted. A thread taking a
+	// released first class heap counts its pages whole once they commit more
+	if (page->commit_counted || !page->heap->first_class) {
+		atomic_fetch_add_explicit(&global_page_memory.committed,
+		                          page->commit_counted ? (commit_end - commit_size) : commit_end, memory_order_relaxed);
+		page->commit_counted = 1;
+	}
+#endif
 	return 0;
 }
 #endif
@@ -2542,6 +2594,12 @@ page_set_decommitted(page_t* page, const rpmalloc_interface_t* memory_interface)
 #if RPMALLOC_HEAP_STATISTICS && ENABLE_DECOMMIT
 	if (page->heap && (page->heap != &global_heap_orphan))
 		_rpmalloc_heap_stat_sub(page->heap, committed_size, page->commit_size);
+#endif
+#if PAGE_SHARE_DELAY_MS
+	if (page->commit_counted) {
+		atomic_fetch_sub_explicit(&global_page_memory.committed, page->commit_size, memory_order_relaxed);
+		page->commit_counted = 0;
+	}
 #endif
 	page->commit_size = 0;
 	page->is_decommitted = 1;
@@ -4107,17 +4165,26 @@ heap_lock_is_held(void) {
 static inline int
 heap_lock_try_acquire(void);
 
-//! Take the heap lock unless the calling thread holds it, waiting for up to HEAP_LOCK_WAIT_MS. The sweep of a retired
-//  heap and the statistics dump can hold the lock far longer than the other lock sections, which a free must not wait
-//  for. After a free gave up the others only try, or a thread freeing many blocks would wait for each. Returns non-zero
-//  if it was taken
+//! Only try to take the heap lock, for a call that is repeated anyway
+#define HEAP_LOCK_TRY 0
+//! Wait for the heap lock for a moment
+#define HEAP_LOCK_WAIT 1
+//! Wait for the heap lock for a moment unless a free gave up on it before, or a thread freeing many blocks would wait
+//  for each of them
+#define HEAP_LOCK_WAIT_FREE 2
+
+//! Take the heap lock unless the calling thread holds it, waiting for up to HEAP_LOCK_WAIT_MS if the mode is to wait.
+//  The sweep of a retired heap and the statistics dump can hold the lock far longer than the other lock sections, which
+//  neither a free nor a trim must wait for. Returns non-zero if it was taken
 static int
-heap_lock_acquire_bounded(void) {
+heap_lock_acquire_bounded(int mode) {
 	uint32_t spin = 0;
 	uint64_t start = 0;
 	int given_up = heap_lock_is_held() || test_heap_lock_busy();
 	while (!given_up && !heap_lock_try_acquire()) {
-		given_up = (atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed) != 0);
+		given_up = (mode == HEAP_LOCK_TRY);
+		if (mode == HEAP_LOCK_WAIT_FREE)
+			given_up = (atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed) != 0);
 		if (given_up)
 			break;
 		wait_spin(&spin);
@@ -4775,6 +4842,60 @@ heap_retired_collect(void) {
 }
 #endif
 
+//! Take the oldest heaps from the queue of released heaps for an orphan pass, by flagging them, if they were released
+//  at least the delay ago and at most HEAP_ORPHAN_BATCH of them. The heap lock is held. Returns the number of heaps
+//  taken
+static uint32_t
+heap_orphan_take(heap_t** orphan, uint64_t now, uint64_t delay_ms) {
+	uint32_t orphan_count = 0;
+	heap_t* queued = global_heap_orphan_next;
+	if (queued && ((now < global_heap_orphan_next_ms) || ((now - global_heap_orphan_next_ms) < delay_ms)))
+		queued = 0;
+	if (queued) {
+		for (heap_t* above = global_heap_queue; above != global_heap_orphan_linked; above = above->next) {
+			rpmalloc_assert(above->next, "Linked heap not in the queue of released heaps");
+			above->next->prev = above;
+		}
+		global_heap_orphan_linked = global_heap_queue;
+	}
+	while (queued && (orphan_count < HEAP_ORPHAN_BATCH)) {
+		test_orphan_pass_walked();
+		if ((now < queued->release_ms) || ((now - queued->release_ms) < delay_ms))
+			break;
+		rpmalloc_assert(!queued->first_class, "First class heap in the queue of released thread heaps");
+		rpmalloc_assert(!atomic_load_explicit(&queued->orphaned, memory_order_relaxed), "Queued heap orphaned twice");
+		atomic_store_explicit(&queued->orphaned, HEAP_ORPHANING, memory_order_relaxed);
+		orphan[orphan_count++] = queued;
+		// The prev pointer of the top heap is not kept
+		queued = (queued != global_heap_queue) ? queued->prev : 0;
+	}
+	if (orphan_count) {
+		global_heap_orphan_next = queued;
+		if (queued)
+			global_heap_orphan_next_ms = queued->release_ms;
+	}
+	return orphan_count;
+}
+
+//! Run the orphan pass over every heap released at least the delay before the given time, for a program whose threads
+// exited and none exits later. Heaps released since are left, so the call ends however fast threads exit. The heap lock
+// is taken once for each batch of heaps, in the given mode, HEAP_LOCK_*. Returns zero if it was not taken, with the
+// batches before done
+static NOINLINE int
+heap_orphan_released(uint64_t now, uint64_t delay_ms, int lock_mode) {
+	heap_t* orphan[HEAP_ORPHAN_BATCH];
+	uint32_t orphan_count;
+	do {
+		if (!heap_lock_acquire_bounded(lock_mode))
+			return 0;
+		orphan_count = heap_orphan_take(orphan, now, delay_ms);
+		heap_lock_release();
+		if (orphan_count)
+			heap_orphan_batch(orphan, orphan_count);
+	} while (orphan_count == HEAP_ORPHAN_BATCH);
+	return 1;
+}
+
 //! Release a heap at the given monotonic time in ms, read before the heap lock. Empty is set for a first class heap
 //  holding no live block. A configured heap frees its entry, as a released heap maps no span and the spans it holds
 //  carry their memory interface. It is retired while it holds spans, mapped with its own memory interface or page
@@ -4868,34 +4989,8 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 		}
 		heap_queued_update(1U, 1);
 	}
-	uint32_t orphan_count = 0;
 	heap_t* orphan[HEAP_ORPHAN_BATCH];
-	heap_t* queued = global_heap_orphan_next;
-	if (queued && ((now - global_heap_orphan_next_ms) < heap_orphan_delay_ms()))
-		queued = 0;
-	if (queued) {
-		for (heap_t* above = global_heap_queue; above != global_heap_orphan_linked; above = above->next) {
-			rpmalloc_assert(above->next, "Linked heap not in the queue of released heaps");
-			above->next->prev = above;
-		}
-		global_heap_orphan_linked = global_heap_queue;
-	}
-	while (queued && (orphan_count < HEAP_ORPHAN_BATCH)) {
-		test_orphan_pass_walked();
-		if ((now - queued->release_ms) < heap_orphan_delay_ms())
-			break;
-		rpmalloc_assert(!queued->first_class, "First class heap in the queue of released thread heaps");
-		rpmalloc_assert(!atomic_load_explicit(&queued->orphaned, memory_order_relaxed), "Queued heap orphaned twice");
-		atomic_store_explicit(&queued->orphaned, HEAP_ORPHANING, memory_order_relaxed);
-		orphan[orphan_count++] = queued;
-		// The prev pointer of the top heap is not kept
-		queued = (queued != global_heap_queue) ? queued->prev : 0;
-	}
-	if (orphan_count) {
-		global_heap_orphan_next = queued;
-		if (queued)
-			global_heap_orphan_next_ms = queued->release_ms;
-	}
+	uint32_t orphan_count = heap_orphan_take(orphan, now, heap_orphan_delay_ms());
 	heap_lock_release();
 	if (orphan_count)
 		heap_orphan_batch(orphan, orphan_count);
@@ -5078,7 +5173,7 @@ heap_page_free_share(heap_t* heap, uint32_t page_type, uint32_t page_retain_coun
 static void
 heap_page_free_share_head(heap_t* heap, uint32_t page_type, uint32_t count, uint64_t now);
 static NOINLINE void
-page_shared_sweep(uint64_t now);
+page_shared_sweep(uint64_t now, size_t limit);
 #endif
 
 //! End the decommit window of a page type. The low water mark of the free committed page count is the number of
@@ -5098,7 +5193,7 @@ heap_page_free_window_end(heap_t* heap, uint32_t page_type, uint64_t now) {
 			heap_page_free_decommit(heap, page_type, heap->page_free_commit_count[page_type] - (low - retain));
 	}
 #if PAGE_SHARE_DELAY_MS
-	page_shared_sweep(now);
+	page_shared_sweep(now, (size_t)PAGE_SHARE_SWEEP_SIZE);
 #endif
 	uint32_t count = heap->page_free_commit_count[page_type];
 	heap->page_free_overflow_ms[page_type] = (count > retain) ? heap_window_ms(now) : 0;
@@ -5144,7 +5239,7 @@ heap_page_free_overflow(heap_t* heap, uint32_t page_type) {
 #if PAGE_SHARE_DELAY_MS
 		if (heap_can_share(heap)) {
 			heap_page_free_share_head(heap, page_type, batch, now);
-			page_shared_sweep(now);
+			page_shared_sweep(now, (size_t)PAGE_SHARE_SWEEP_SIZE);
 			return;
 		}
 #endif
@@ -5296,6 +5391,9 @@ page_orphan_list_pop(atomic_uintptr_t* list) {
 static atomic_uintptr_t global_page_orphan_empty[4];
 //! Time (monotonic ms) of the last sweep of the orphan lists
 static atomic_ullong global_page_orphan_sweep_ms;
+//! Time (monotonic ms) of the last collect of the memory of exited threads. Apart from the sweeps, as a thread exit
+//  sweeps too but hands over a few heaps only, and would keep the collects from handing over the others
+static atomic_ullong global_page_orphan_collect_ms;
 
 //! Memory a page without a block in use takes, its committed part, or for a page mapped committed the most of it blocks
 //  were initialized in, which stays resident
@@ -5316,20 +5414,11 @@ page_reset_initialized(page_t* page) {
 }
 
 //! Move the orphan pages whose used blocks have all been freed into their thread free list to the empty orphan pages
-//  of their page type and decommit them, at most once per orphan delay. A page of a size class no running thread
-//  takes pages of would otherwise stay resident, while an empty orphan page serves any size class of its page type.
-//  No thread holds a block of a swept page, so no free races its reset. The given time can be older than the last
-//  sweep, as a reap takes it once for all the heaps it reaps. Every call first frees the blocks left in the lists of
-//  orphaned heaps again
+//  of their page type and decommit them. A page of a size class no running thread takes pages of would otherwise stay
+//  resident, while an empty orphan page serves any size class of its page type. No thread holds a block of a swept
+//  page, so no free races its reset
 static void
-page_orphan_sweep(uint64_t now) {
-	if (UNEXPECTED(atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed)))
-		heap_orphaned_flush_left(0);
-	unsigned long long last = atomic_load_explicit(&global_page_orphan_sweep_ms, memory_order_relaxed);
-	if ((now < last) || ((now - last) < heap_orphan_delay_ms()) ||
-	    !atomic_compare_exchange_strong_explicit(&global_page_orphan_sweep_ms, &last, now, memory_order_relaxed,
-	                                             memory_order_relaxed))
-		return;
+page_orphan_sweep_lists(void) {
 	page_t* empty = 0;
 	page_orphan_lock_acquire();
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
@@ -5357,6 +5446,65 @@ page_orphan_sweep(uint64_t now) {
 		page->is_zero = 0;
 	}
 	page_orphan_empty_add(empty);
+}
+
+//! Release the physical memory of the empty orphan pages that stay committed, with decommit disabled, for a trim. The
+//  pages are in no list meanwhile, a thread needing one maps new memory
+static void
+page_orphan_empty_trim(void) {
+	page_t* chain = 0;
+	page_orphan_lock_acquire();
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		page_t* page = (page_t*)atomic_load_explicit(&global_page_orphan_empty[itype], memory_order_relaxed);
+		while (page) {
+			page_t* next = page->next;
+			if (!page->is_decommitted) {
+				page_orphan_list_unlink(&global_page_orphan_empty[itype], page);
+				page->next = chain;
+				chain = page;
+			}
+			page = next;
+		}
+	}
+	page_orphan_lock_release();
+	for (page_t* page = chain; page; page = page->next)
+		page_trim_memory(page);
+	page_orphan_empty_add(chain);
+}
+
+//! Check if a sweep of the orphan pages is due by the given time of the last one, at most once per orphan delay, and
+//  claim it. The current time can be older than the last sweep, as a reap takes it once for all the heaps it reaps.
+//  Every call first frees the blocks left in the lists of orphaned heaps again
+static int
+page_orphan_sweep_due(atomic_ullong* last_ms, uint64_t now) {
+	if (UNEXPECTED(atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed)))
+		heap_orphaned_flush_left(0);
+	unsigned long long last = atomic_load_explicit(last_ms, memory_order_relaxed);
+	return (now >= last) && ((now - last) >= heap_orphan_delay_ms()) &&
+	       atomic_compare_exchange_strong_explicit(last_ms, &last, now, memory_order_relaxed, memory_order_relaxed);
+}
+
+static void
+page_orphan_sweep(uint64_t now) {
+	if (page_orphan_sweep_due(&global_page_orphan_sweep_ms, now))
+		page_orphan_sweep_lists();
+}
+
+//! Decommit the memory of exited threads that no block is left in, for the calls collecting memory: hand the pages of
+//  every heap released long enough ago to the orphan lists, as only a later thread exit does otherwise, then sweep them
+static void
+page_orphan_collect(uint64_t now) {
+	if (page_orphan_sweep_due(&global_page_orphan_collect_ms, now)) {
+		uint64_t delay = heap_orphan_delay_ms();
+		if (!heap_orphan_released(now, delay, HEAP_LOCK_TRY)) {
+			// The heaps were not all looked at, let the next call do it rather than one a second later
+			unsigned long long swept = now;
+			unsigned long long due = (now > delay) ? (now - delay) : 0;
+			atomic_compare_exchange_strong_explicit(&global_page_orphan_collect_ms, &swept, due, memory_order_relaxed,
+			                                        memory_order_relaxed);
+		}
+		page_orphan_sweep_lists();
+	}
 }
 
 //! Decommit a chain of free pages, linked through the page next pointer, and add them to the empty orphan pages of
@@ -5432,11 +5580,98 @@ page_shared_stamp(uint64_t now) {
 	return stamp ? stamp : 1;
 }
 
+//! Time in ms since the page was shared. A page another thread shared after the time was read is of age zero: the
+//  difference of the 32-bit times is then just below zero, and one within a minute below zero is taken as that rather
+//  than as 49 days
+static inline uint32_t
+page_shared_age(const page_t* page, uint32_t now_stamp) {
+	uint32_t age = now_stamp - page->block_initialized;
+	return (age > (0xFFFFFFFFU - 60000U)) ? 0 : age;
+}
+
+//! End the shared list of the page type at the given page, whose following pages were taken, or empty it with a null
+//  page. List lock held
+static inline void
+page_shared_set_tail(uint32_t page_type, page_t* page) {
+	page_shared_list_t* list = &global_page_shared[page_type];
+	list->tail = page;
+	if (page)
+		page->next = 0;
+	else
+		list->head = 0;
+	page_shared_hint_set(page_type, list->head ? 1U : 0U);
+}
+
+static void
+page_shared_decommit(page_t* chain);
+
+//! Decommit the oldest shared pages of any type while the shared pages hold more memory than the bound, see
+//  PAGE_SHARE_USED_PERCENT. The bound follows the memory in use down as a program frees it, so of a program freeing
+//  everything and then waiting only the minimum stays committed. Pages are taken down to an eighth below the bound, at
+//  most 8MiB, so a program sharing pages at the bound decommits a batch at a time rather than on every push. The list
+//  locks are taken in the order of the types, no other path holds more than one. Of pages shared at the same time the
+//  largest are taken, which decommits the memory in the fewest calls
+static NOINLINE void
+page_shared_trim(void) {
+	size_t shared = atomic_load_explicit(&global_page_memory.shared, memory_order_relaxed);
+	if (shared <= (size_t)PAGE_SHARE_MIN_SIZE)
+		return;
+	size_t committed = atomic_load_explicit(&global_page_memory.committed, memory_order_relaxed);
+	size_t bound = (((committed > shared) ? (committed - shared) : 0) / 100) * PAGE_SHARE_USED_PERCENT;
+	// The minimum counts if it is set above the maximum
+	if (bound > (size_t)PAGE_SHARE_MAX_SIZE)
+		bound = (size_t)PAGE_SHARE_MAX_SIZE;
+	if (bound < (size_t)PAGE_SHARE_MIN_SIZE)
+		bound = (size_t)PAGE_SHARE_MIN_SIZE;
+	if (shared <= bound)
+		return;
+	size_t slack = bound / 8;
+	bound -= (slack < (size_t)(8 * 1024 * 1024)) ? slack : (size_t)(8 * 1024 * 1024);
+	uint32_t now_stamp = page_shared_stamp(monotonic_time_ms());
+	page_t* excess = 0;
+	page_t* tail[4];
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		page_shared_lock(&global_page_shared[itype]);
+		tail[itype] = global_page_shared[itype].tail;
+	}
+	// Another thread can have trimmed the pages while this one waited for the locks
+	shared = atomic_load_explicit(&global_page_memory.shared, memory_order_relaxed);
+	while (shared > bound) {
+		uint32_t oldest_type = 4;
+		uint32_t oldest_age = 0;
+		for (uint32_t itype = 0; itype < 4; ++itype) {
+			uint32_t age = tail[itype] ? page_shared_age(tail[itype], now_stamp) : 0;
+			if (tail[itype] && (age >= oldest_age)) {
+				oldest_type = itype;
+				oldest_age = age;
+			}
+		}
+		if (oldest_type == 4)
+			break;
+		page_t* page = tail[oldest_type];
+		tail[oldest_type] = page->prev;
+		shared = atomic_fetch_sub_explicit(&global_page_memory.shared, page->commit_size, memory_order_relaxed) -
+		         page->commit_size;
+		page->next = excess;
+		excess = page;
+	}
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		page_shared_set_tail(itype, tail[itype]);
+		page_shared_unlock(&global_page_shared[itype]);
+	}
+	if (excess)
+		page_shared_decommit(excess);
+}
+
 //! Push a chain of pages, linked through their next and prev pointers, to the front of the shared list of the type
 static void
 page_shared_push(uint32_t page_type, page_t* first, page_t* last) {
 	page_shared_list_t* list = &global_page_shared[page_type];
 	first->prev = 0;
+	size_t commit_size = last->commit_size;
+	for (page_t* page = first; page != last; page = page->next)
+		commit_size += page->commit_size;
+	atomic_fetch_add_explicit(&global_page_memory.shared, commit_size, memory_order_relaxed);
 	page_shared_lock(list);
 	last->next = list->head;
 	if (list->head)
@@ -5446,6 +5681,7 @@ page_shared_push(uint32_t page_type, page_t* first, page_t* last) {
 	list->head = first;
 	page_shared_hint_set(page_type, 1);
 	page_shared_unlock(list);
+	page_shared_trim();
 }
 
 //! Take a committed free page out of the heap for the shared pages, counting it out of the free committed pages of
@@ -5457,9 +5693,13 @@ heap_page_unshare_prepare(heap_t* heap, uint32_t page_type, page_t* page, page_t
 	heap->stats.committed_size -= page->commit_size;
 #endif
 	page->heap = &global_heap_orphan;
+	// A page committed by a first class heap, before a thread took the heap, is counted from here
+	if (UNEXPECTED(!page->commit_counted)) {
+		atomic_fetch_add_explicit(&global_page_memory.committed, page->commit_size, memory_order_relaxed);
+		page->commit_counted = 1;
+	}
 	page->gave_up_memory = 0;
 	page->block_initialized = stamp;
-	page->orphan_list = 0;
 	page->prev = prev;
 }
 
@@ -5479,7 +5719,7 @@ heap_page_free_share(heap_t* heap, uint32_t page_type, uint32_t page_retain_coun
 	page_t* first = page;
 	page_t* last = 0;
 	uint32_t stamp = page_shared_stamp(now);
-	while (page && !page->is_decommitted) {
+	while (page && !page->is_decommitted && page_can_decommit(page)) {
 		heap_page_unshare_prepare(heap, page_type, page, last, stamp);
 		last = page;
 		page = page->next;
@@ -5505,7 +5745,7 @@ heap_page_free_share_head(heap_t* heap, uint32_t page_type, uint32_t count, uint
 	page_t* last = 0;
 	uint32_t taken = 0;
 	uint32_t stamp = page_shared_stamp(now);
-	while (page && !page->is_decommitted && (taken < count)) {
+	while (page && !page->is_decommitted && (taken < count) && page_can_decommit(page)) {
 		heap_page_unshare_prepare(heap, page_type, page, last, stamp);
 		last = page;
 		++taken;
@@ -5564,47 +5804,63 @@ page_shared_decommit(page_t* chain) {
 	}
 }
 
-//! Decommit the shared pages unused for at least the given time in ms, every shared page with zero. A page shared by
-//  another thread after the given time was read is younger than any time and only taken with zero
-static void
-page_shared_decommit_unused(uint64_t now, uint32_t unused_ms) {
+//! Decommit the shared pages unused for at least the given time in ms, every shared page with zero, until they took the
+//  given bytes. Returns non-zero if it stopped there
+static int
+page_shared_decommit_unused(uint64_t now, uint32_t unused_ms, size_t limit) {
 	uint32_t now_stamp = page_shared_stamp(now);
 	page_t* expired = 0;
+	size_t expired_size = 0;
 	for (uint32_t itype = 0; itype < 4; ++itype) {
 		if (!atomic_load_explicit(&global_page_shared_hint[itype], memory_order_relaxed))
 			continue;
 		page_shared_list_t* list = &global_page_shared[itype];
 		page_shared_lock(list);
 		page_t* page = list->tail;
-		while (page && (!unused_ms || ((int32_t)(now_stamp - page->block_initialized) >= (int32_t)unused_ms))) {
+		while (page && (expired_size < limit) && (page_shared_age(page, now_stamp) >= unused_ms)) {
 			page_t* prev = page->prev;
+			atomic_fetch_sub_explicit(&global_page_memory.shared, page->commit_size, memory_order_relaxed);
+			expired_size += page->commit_size;
 			page->next = expired;
 			expired = page;
 			page = prev;
 		}
-		list->tail = page;
-		if (page)
-			page->next = 0;
-		else
-			list->head = 0;
-		page_shared_hint_set(itype, list->head ? 1U : 0U);
+		page_shared_set_tail(itype, page);
 		page_shared_unlock(list);
 	}
 	if (expired)
 		page_shared_decommit(expired);
+	return (expired_size >= limit);
 }
 
 //! Decommit the shared pages unused for PAGE_SHARE_DELAY_MS, at most once every quarter of it. Run by the decommit
-//  windows of all thread heaps, and by the collects and releases of heaps, so the shared pages are decommitted also
-//  once the threads stop freeing pages
+//  windows and page refills of all heaps, and by the collects, reaps and releases of heaps, so the shared pages are
+//  decommitted also once the threads stop freeing pages. A sweep that decommits the limit given in bytes leaves the
+//  rest to the next call, for one allocation or free not to pay for all of it. The given time can be older than the
+//  last sweep, as a reap takes it once for all the heaps it reaps
 static NOINLINE void
-page_shared_sweep(uint64_t now) {
+page_shared_sweep(uint64_t now, size_t limit) {
 	unsigned long long last = atomic_load_explicit(&global_page_shared_sweep_ms, memory_order_relaxed);
-	if (((now - last) < ((PAGE_SHARE_DELAY_MS + 3) / 4)) ||
+	if ((now < last) || ((now - last) < ((PAGE_SHARE_DELAY_MS + 3) / 4)) ||
 	    !atomic_compare_exchange_strong_explicit(&global_page_shared_sweep_ms, &last, now, memory_order_relaxed,
 	                                             memory_order_relaxed))
 		return;
-	page_shared_decommit_unused(now, PAGE_SHARE_DELAY_MS);
+	if (page_shared_decommit_unused(now, PAGE_SHARE_DELAY_MS, limit)) {
+		unsigned long long swept = now;
+		atomic_compare_exchange_strong_explicit(&global_page_shared_sweep_ms, &swept, last, memory_order_relaxed,
+		                                        memory_order_relaxed);
+	}
+}
+
+//! Sweep the shared pages from the page refill path, reading the clock only while a page is shared
+static inline void
+page_shared_sweep_refill(void) {
+	unsigned int shared = 0;
+	for (uint32_t itype = 0; itype < 4; ++itype)
+		shared |= atomic_load_explicit(&global_page_shared_hint[itype], memory_order_relaxed);
+	if (EXPECTED(shared == 0))
+		return;
+	page_shared_sweep(monotonic_time_ms(), (size_t)PAGE_SHARE_SWEEP_SIZE);
 }
 
 static void
@@ -5635,6 +5891,10 @@ heap_take_shared_page(heap_t* heap, uint32_t page_type, uint32_t size_class) {
 	page_shared_unlock(list);
 	if (!page)
 		return 0;
+	size_t commit_size = 0;
+	for (page_t* taken = page; taken; taken = taken->next)
+		commit_size += taken->commit_size;
+	atomic_fetch_sub_explicit(&global_page_memory.shared, commit_size, memory_order_relaxed);
 	page_t* extra = page->next;
 	while (extra) {
 		page_t* next = extra->next;
@@ -5880,7 +6140,7 @@ static int
 page_orphan_full(page_t* page, heap_t* heap, block_t* head, block_t** tail_link, uint32_t count) {
 	test_orphan_full_delay();
 	// Without the lock the page can still leave the heap. It only returns once a thread adopted the heap
-	if (UNEXPECTED(!heap_lock_acquire_bounded()))
+	if (UNEXPECTED(!heap_lock_acquire_bounded(HEAP_LOCK_WAIT_FREE)))
 		return (page->heap != heap) ? PAGE_ORPHAN_FULL_LEFT : PAGE_ORPHAN_FULL_BUSY;
 	int orphaned = PAGE_ORPHAN_FULL_KEPT;
 	// Read before the heap of the page: a pass ends without the lock, and changed the heap of the pages before
@@ -6161,11 +6421,15 @@ heap_release_trim(heap_t* heap) {
 	huge_cache_collect(now);
 #endif
 #if PAGE_SHARE_DELAY_MS
-	page_shared_sweep(now);
+	page_shared_sweep(now, SIZE_MAX);
 #endif
 	HEAP_USE_ENTER(heap);
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
+	// The heap can be one an exited thread filled, and the blocks freed since wait for a refill. Threads that start and
+	// exit without one, each taking the heap last released, would keep it from the orphan pass and so all its memory
+	if (!heap->first_class && UNEXPECTED(heap_has_thread_free(heap)))
+		heap_collect_thread_free(heap);
 	int empty = heap->first_class ? !heap_has_live_blocks(heap) : 0;
 	unsigned int queued_mask = heap->first_class ? 3U : 1U;
 	int queued = (atomic_load_explicit(&global_heap_queued, memory_order_relaxed) & queued_mask) != 0;
@@ -6185,6 +6449,10 @@ heap_release_trim(heap_t* heap) {
 	}
 	HEAP_USE_LEAVE(heap);
 	heap_release(heap, now, empty);
+#if PAGE_SHARE_DELAY_MS
+	// The pages decommitted by the release lowered the bound of the shared pages
+	page_shared_trim();
+#endif
 }
 
 #if ENABLE_CACHE_COLORING
@@ -6528,6 +6796,11 @@ heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 		thread_free_chain_flush(&global_thread);
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect_idle();
+#endif
+#if PAGE_SHARE_DELAY_MS
+	// Reading the clock shows for the small pages, which can be taken every few allocations
+	if ((page_type != PAGE_SMALL) || !(++global_thread.small_page_count & 7))
+		page_shared_sweep_refill();
 #endif
 
 	if (UNEXPECTED(atomic_load_explicit(&heap->page_pending, memory_order_relaxed) != 0)) {
@@ -8331,6 +8604,39 @@ statistics_pending_deferred_blocks(void) {
 	}
 	return deferred;
 }
+
+#if ENABLE_ASSERTS && PAGE_SHARE_DELAY_MS
+//! Committed size of the pages of a span counted in global_page_memory
+static size_t
+span_counted_size(span_t* span) {
+	size_t size = 0;
+	for (uint32_t ipage = span_first_page(span); ipage < span->page_initialized; ++ipage) {
+		page_t* page = span_get_page(span, ipage);
+		size += page->commit_counted ? page->commit_size : 0;
+	}
+	return size;
+}
+
+//! Committed size of all pages counted in global_page_memory, to check the counter
+static size_t
+page_memory_counted_size(void) {
+	heap_t* lists[HEAP_LIST_COUNT] = {global_heap_used, global_heap_queue, global_heap_queue_first_class,
+	                                  global_heap_queue_first_class_empty, global_heap_pristine};
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	lists[HEAP_LIST_COUNT - 1] = global_heap_configured;
+#endif
+	size_t size = 0;
+	for (int ilist = 0; ilist < HEAP_LIST_COUNT; ++ilist) {
+		for (heap_t* heap = lists[ilist]; heap; heap = heap->next) {
+			for (uint32_t itype = 0; itype < 4; ++itype)
+				size += heap->span_partial[itype] ? span_counted_size(heap->span_partial[itype]) : 0;
+			for (span_t* span = heap->span_full; span; span = span->next)
+				size += span_counted_size(span);
+		}
+	}
+	return size;
+}
+#endif
 #endif
 
 //! The huge block cache is flushed, it must not hold memory across a reinitialization that can change the page size.
@@ -8351,6 +8657,11 @@ rpmalloc_finalize(void) {
 	rpmalloc_assert(statistics_outstanding_blocks() <= statistics_pending_deferred_blocks(), "Memory leak detected");
 	rpmalloc_assert(atomic_load_explicit(&global_statistics.huge_alloc, memory_order_relaxed) == 0,
 	                "Memory leak detected");
+#if PAGE_SHARE_DELAY_MS
+	rpmalloc_assert(page_memory_counted_size() ==
+	                    atomic_load_explicit(&global_page_memory.committed, memory_order_relaxed),
+	                "Committed page memory out of sync");
+#endif
 #endif
 
 	if (global_config.unmap_on_finalize) {
@@ -8362,11 +8673,22 @@ rpmalloc_finalize(void) {
 		for (uint32_t itype = 0; itype < 4; ++itype)
 			atomic_store_explicit(&global_page_orphan_empty[itype], 0, memory_order_relaxed);
 #if PAGE_SHARE_DELAY_MS
+#if ENABLE_ASSERTS
+		size_t shared = 0;
+		for (uint32_t itype = 0; itype < 4; ++itype) {
+			for (page_t* page = global_page_shared[itype].head; page; page = page->next)
+				shared += page->commit_size;
+		}
+		rpmalloc_assert(shared == atomic_load_explicit(&global_page_memory.shared, memory_order_relaxed),
+		                "Shared page memory out of sync");
+#endif
 		for (uint32_t itype = 0; itype < 4; ++itype) {
 			global_page_shared[itype].head = 0;
 			global_page_shared[itype].tail = 0;
 			atomic_store_explicit(&global_page_shared_hint[itype], 0, memory_order_relaxed);
 		}
+		atomic_store_explicit(&global_page_memory.committed, 0, memory_order_relaxed);
+		atomic_store_explicit(&global_page_memory.shared, 0, memory_order_relaxed);
 #endif
 #if ENABLE_STATISTICS
 		memset(global_heap_orphan.size_use, 0, sizeof(global_heap_orphan.size_use));
@@ -8724,6 +9046,26 @@ page_trim_memory(page_t* page) {
 	page->block_initialized = 0;
 }
 
+//! Unmap every cached huge block mapping, decommit every shared free page and release the memory of exited threads no
+//  block is left in, which no heap holds. A program calls it once when it wants the memory back, so it takes every heap
+//  released before the call, however short ago
+static void
+shared_memory_trim(void) {
+#if HUGE_CACHE_SLOT_COUNT
+	huge_cache_flush();
+#endif
+	uint64_t now = monotonic_time_ms();
+#if PAGE_SHARE_DELAY_MS
+	page_shared_decommit_unused(now, 0, SIZE_MAX);
+#endif
+	// First, as it waits for the heap lock for a moment, which the other only tries to take
+	heap_orphan_released(now, 0, HEAP_LOCK_WAIT);
+	if (UNEXPECTED(atomic_load_explicit(&global_heap_blocks_left, memory_order_relaxed)))
+		heap_orphaned_flush_left(0);
+	page_orphan_sweep_lists();
+	page_orphan_empty_trim();
+}
+
 //! Release the memory of every free page of the heap, whatever the decommit configuration, retain counts and
 //  decommit windows, after collecting the blocks other threads freed and retiring the pages left without used blocks.
 //  The pages of spans committing on demand are decommitted in batches first, one call per run of contiguous pages,
@@ -8778,12 +9120,7 @@ heap_trim(heap_t* heap) {
 		heap->page_free_overflow_ms[itype] = 0;
 		heap->page_free_low[itype] = heap->page_free_commit_count[itype];
 	}
-#if HUGE_CACHE_SLOT_COUNT
-	huge_cache_flush();
-#endif
-#if PAGE_SHARE_DELAY_MS
-	page_shared_decommit_unused(monotonic_time_ms(), 0);
-#endif
+	shared_memory_trim();
 }
 
 //! An invalid policy or the policy the heap has changes nothing. A running decommit window ends without
@@ -8816,17 +9153,21 @@ heap_set_decommit_policy(heap_t* heap, int policy) {
 //  every free page for the medium-large and large ones, as a retained one holds the memory of up to the largest block
 static void
 heap_collect_unused(heap_t* heap, uint64_t now) {
+	(void)sizeof(now);
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect(now);
 #endif
 #if PAGE_SHARE_DELAY_MS
-	page_shared_sweep(now);
+	page_shared_sweep(now, SIZE_MAX);
 #endif
+	// The pages the collect frees are decommitted below, all in one go, not given up to other threads while it runs
+	heap->orphaning = 1;
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
 	heap_collect_thread_free(heap);
 	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
 		heap_collect_size_class(heap, iclass);
+	heap->orphaning = 0;
 	for (uint32_t itype = 0; itype < 4; ++itype) {
 		if (global_page_free_overflow[itype] == 0xFFFFFFFFU)
 			continue;
@@ -8836,7 +9177,9 @@ heap_collect_unused(heap_t* heap, uint64_t now) {
 			heap_page_free_decommit(heap, itype, retain);
 		heap->page_free_low[itype] = heap->page_free_commit_count[itype];
 	}
-	page_orphan_sweep(now);
+#if PAGE_SHARE_DELAY_MS
+	page_shared_trim();
+#endif
 }
 
 //! Collect the blocks other threads freed into the full pages of the heap, so the pages they emptied are free, and
@@ -8844,18 +9187,19 @@ heap_collect_unused(heap_t* heap, uint64_t now) {
 //  leaves the local free lists and the last available page of each size class to the next allocations
 static void
 heap_collect(heap_t* heap, uint64_t now) {
+	(void)sizeof(now);
 #if HUGE_CACHE_SLOT_COUNT
 	huge_cache_collect(now);
 #endif
 #if PAGE_SHARE_DELAY_MS
-	page_shared_sweep(now);
+	page_shared_sweep(now, SIZE_MAX);
 #endif
-#if !HUGE_CACHE_SLOT_COUNT && !PAGE_SHARE_DELAY_MS
-	(void)sizeof(now);
-#endif
+	// See heap_collect_unused
+	heap->orphaning = 1;
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
 	heap_collect_thread_free(heap);
+	heap->orphaning = 0;
 	for (uint32_t itype = 0; itype < 4; ++itype) {
 		if (global_page_free_overflow[itype] == 0xFFFFFFFFU)
 			continue;
@@ -8863,6 +9207,24 @@ heap_collect(heap_t* heap, uint64_t now) {
 		if (heap->page_free_commit_count[itype] > global_page_free_retain[itype])
 			heap_page_free_decommit(heap, itype, global_page_free_retain[itype]);
 	}
+#if PAGE_SHARE_DELAY_MS
+	// The decommitted pages lowered the bound of the shared pages
+	page_shared_trim();
+#endif
+}
+
+//! Unmap the cached huge block mappings and decommit the shared free pages left unused past their delay, and the orphan
+//  pages whose blocks were all freed. They belong to no heap, a collect of any thread and a reap finding no heap to
+//  reap do this too, as they can be the only calls a program makes while it is idle
+static void
+shared_memory_collect(uint64_t now) {
+#if HUGE_CACHE_SLOT_COUNT
+	huge_cache_collect(now);
+#endif
+#if PAGE_SHARE_DELAY_MS
+	page_shared_sweep(now, SIZE_MAX);
+#endif
+	page_orphan_collect(now);
 }
 
 //! The free chain is pushed before the heap check, a thread with the fallback heap can hold one. A retired configured
@@ -8875,9 +9237,13 @@ rpmalloc_thread_collect(void) {
 		heap_retired_collect();
 #endif
 	heap_t* heap = get_thread_heap();
-	if (heap == global_heap_default)
+	uint64_t now = monotonic_time_ms();
+	if (heap == global_heap_default) {
+		shared_memory_collect(now);
 		return;
-	heap_collect(heap, monotonic_time_ms());
+	}
+	heap_collect(heap, now);
+	page_orphan_collect(now);
 }
 
 extern void
@@ -8888,9 +9254,13 @@ rpmalloc_thread_collect_unused(void) {
 		heap_retired_collect();
 #endif
 	heap_t* heap = get_thread_heap();
-	if (heap == global_heap_default)
+	uint64_t now = monotonic_time_ms();
+	if (heap == global_heap_default) {
+		shared_memory_collect(now);
 		return;
-	heap_collect_unused(heap, monotonic_time_ms());
+	}
+	heap_collect_unused(heap, now);
+	page_orphan_collect(now);
 }
 
 void
@@ -8913,8 +9283,10 @@ rpmalloc_thread_trim(void) {
 		heap_retired_collect();
 #endif
 	heap_t* heap = get_thread_heap();
-	if (heap == global_heap_default)
+	if (heap == global_heap_default) {
+		shared_memory_trim();
 		return;
+	}
 	heap_trim(heap);
 }
 
@@ -8951,7 +9323,8 @@ heap_reap_pending(heap_t* heap) {
 //  its thread must take it back before releasing it, waiting for the reap of its own heap only. A heap reaped or
 //  found with nothing to reap within min_idle_ms is skipped before the scan of its pages, as a caller reaping in
 //  steps walks the heaps again. The reap sets idle_activity too, the pages it retires are activity of the heap, not
-//  of its thread: a thread woken without work keeps its idle time
+//  of its thread: a thread woken without work keeps its idle time. The memory no heap holds is collected by every
+//  call, also once the idle heaps have nothing left to reap
 extern size_t
 rpmalloc_reap_idle_heaps(unsigned int min_idle_ms, unsigned int max_heaps) {
 	thread_free_chain_flush(&global_thread);
@@ -9000,6 +9373,7 @@ rpmalloc_reap_idle_heaps(unsigned int min_idle_ms, unsigned int max_heaps) {
 		heap = next;
 	}
 	heap_lock_release();
+	shared_memory_collect(now);
 	return count;
 }
 
