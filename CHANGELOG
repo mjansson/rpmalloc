@@ -152,7 +152,8 @@ without glibc use the local-dynamic TLS model (override with TLS_MODEL).
 
 Performance. The malloc, free, calloc, realloc and usable size entry points and the allocation slow
 path and cross-thread free functions are cache line aligned with GCC and Clang, which removes speed
-swings of up to 15% caused by code placement. Page fields the owning thread writes no longer share a
+swings of up to 15% caused by code placement. Apple clang no longer takes free and delete for cold
+code and splits up their fast path. Page fields the owning thread writes no longer share a
 cache line with the cross-thread free list, and heap fields other threads access fill a line of
 their own. The heap structure is 2KiB without statistics, two heaps per 4KiB mapping, and a thread
 start and exit take the heap lock once each. realloc returns a block that still fits without a call,

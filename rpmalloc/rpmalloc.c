@@ -660,15 +660,35 @@ test_sweep_hold(void) {
 //  test where long is 32 bits (Windows, 32-bit targets)
 #define EXPECTED(x) __builtin_expect(!!(x), 1)
 #define UNEXPECTED(x) __builtin_expect(!!(x), 0)
+//! Keep the machine outliner of clang on ARM64 from moving instructions the entry points have in common into functions
+//  they then call. Apple clang runs it on functions optimized for size, which it does to any function it takes for
+//  cold: the free and delete functions were, see rpfree, and a small block malloc and free pair took nearly twice the
+//  cycles. Compilers without the attribute for it leave functions with an explicit section alone, here the section they
+//  are in anyway
+#if defined(__has_attribute)
+#if __has_attribute(nooutline)
+#define NO_OUTLINE __attribute__((nooutline))
+#endif
+#endif
+#if !defined(NO_OUTLINE)
+#if defined(__APPLE__) && defined(__aarch64__)
+#define NO_OUTLINE __attribute__((section("__TEXT,__text,regular,pure_instructions")))
+#else
+#define NO_OUTLINE
+#endif
+#endif
 //! Cache line alignment of the entry points and the out of line allocation slow path and cross-thread free functions.
 //  Moved across fetch block boundaries by unrelated code changes, they swung the speed of tight allocation loops by up
-//  to 12% and of cross-thread frees by 15%
-#define ENTRY_ALIGNED __attribute__((aligned(64)))
+//  to 12% and of cross-thread frees by 15%. The static functions are not kept from the outliner: ThinLTO cannot inline
+//  a function into other files if it calls a static function with an explicit section
+#define CODE_ALIGNED __attribute__((aligned(64)))
+#define ENTRY_ALIGNED CODE_ALIGNED NO_OUTLINE
 
 #else
 
 #define EXPECTED(x) x
 #define UNEXPECTED(x) x
+#define CODE_ALIGNED
 #define ENTRY_ALIGNED
 
 #endif
@@ -2568,7 +2588,7 @@ page_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 //  possible, see page_orphan_full. A page another thread orphaned since the full flag was read is no longer full,
 //  and the block goes to its thread free list instead, the orphan heap collects no list. The fence pairs with the
 //  owner, which wrote the heap of a page it took from the orphan lists before it flagged the page full
-static NOINLINE ENTRY_ALIGNED void
+static NOINLINE CODE_ALIGNED void
 heap_put_thread_free_block(page_t* page, block_t* block) {
 	test_full_free_delay();
 	atomic_thread_fence(memory_order_acquire);
@@ -2648,7 +2668,7 @@ page_put_thread_free_block_retry(page_t* page, block_t* block, uint32_t block_of
 //! Push a block to the thread free list of a page owned by another heap, or to the heap level list once the owner
 //  has flagged the page full. The uncontended case is a single CAS, the retry loop is out of line so this path needs
 //  no stack frame or callee saved registers
-static NOINLINE ENTRY_ALIGNED void
+static NOINLINE CODE_ALIGNED void
 page_put_thread_free_block(page_t* page, block_t* block) {
 	unsigned long long prev_thread_free = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	if (UNEXPECTED(prev_thread_free & THREAD_FREE_FULL)) {
@@ -2709,7 +2729,7 @@ heap_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 //! Push a chain of count blocks into a page owned by another heap with one CAS, to the page thread free list or to
 //  the heap level list once the owner has flagged the page full. tail_link is the next pointer of the last chained
 //  block, which takes the list head
-static NOINLINE ENTRY_ALIGNED void
+static NOINLINE CODE_ALIGNED void
 page_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uint32_t count) {
 	unsigned long long prev_thread_free = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
 	uint32_t head_offset = page_block_offset(page, head);
@@ -2734,7 +2754,7 @@ page_put_thread_free_chain(page_t* page, block_t* head, block_t** tail_link, uin
 
 //! Push the calling thread's free chain to its page. The chain page is kept, a following free into it begins a new
 //  chain
-static NOINLINE ENTRY_ALIGNED void
+static NOINLINE CODE_ALIGNED void
 thread_free_chain_flush(thread_context_t* thread) {
 	uint32_t count = thread->chain_count;
 	if (!count)
@@ -2851,7 +2871,7 @@ page_push_local_free_to_heap(page_t* page) {
 //  half the memory page size (global_config.page_size) also links the following blocks starting in the same memory
 //  page into its local free list. Blocks are initialized in address order with the committed part of the page ahead
 //  of them, and a small page commits all of its memory with its first block, so the blocks it links are committed
-static NOINLINE ENTRY_ALIGNED void*
+static NOINLINE CODE_ALIGNED void*
 page_initialize_blocks(page_t* page) {
 	rpmalloc_assert(page->block_initialized < page->block_count, "Block initialization internal failure");
 #if ENABLE_DECOMMIT
@@ -3724,7 +3744,7 @@ span_deallocate_huge(span_t* span) {
 //  pushes any chain and the block at once and makes the page the chain page, adding only that store to the plain
 //  push, as random cross-thread frees rarely hit the same page twice in a row. The chain limit check reads the block
 //  size from the page line the free has already read
-static NOINLINE ENTRY_ALIGNED void
+static NOINLINE CODE_ALIGNED void
 SPAN_DEALLOCATE_BLOCK(page_t* page, void* block) {
 	if (UNEXPECTED(page->page_type == PAGE_HUGE)) {
 		span_deallocate_huge(page_get_span(page));
@@ -6109,7 +6129,7 @@ heap_collect_pending_pages(heap_t* heap) {
 //  full, to collect frees without leaving it. A page is flagged full in its thread free token only while that holds no
 //  block, else it stays available and the retry adopts the blocks. The block is counted on the page heap, which differs
 //  from heap when a thread without a heap is given one, so the allocation and its free count on the same heap
-static NOINLINE ENTRY_ALIGNED RPMALLOC_ALLOCATOR void*
+static NOINLINE CODE_ALIGNED RPMALLOC_ALLOCATOR void*
 heap_allocate_block_small_to_large(heap_t* heap, uint32_t size_class, size_t zero_size) {
 	page_t* page;
 	uint32_t retain = PAGE_FULL_RETAIN;
@@ -6297,7 +6317,7 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 
 //! Allocate a block above the tiny sizes. A block from the heap local free list belongs to the heap, so it is
 //  counted on the heap
-static RPMALLOC_ALLOCATOR NOINLINE ENTRY_ALIGNED void*
+static RPMALLOC_ALLOCATOR NOINLINE CODE_ALIGNED void*
 heap_allocate_block_generic(heap_t* heap, size_t size, size_t zero_size) {
 	uint32_t size_class = get_size_class(size);
 	if (EXPECTED(size_class < SIZE_CLASS_COUNT)) {
@@ -7004,7 +7024,9 @@ rpzalloc(size_t size) {
 
 extern inline ENTRY_ALIGNED void
 rpfree(void* ptr) {
-	if (UNEXPECTED(ptr == 0))
+	// Not marked as unexpected: in a function this small Apple clang then takes the rest for cold, here and in free and
+	// every delete it is inlined in, optimizes it for size and places it apart from the allocation functions
+	if (ptr == 0)
 		return;
 	block_deallocate(ptr);
 }
@@ -8596,7 +8618,7 @@ rpmalloc_heap_release(rpmalloc_heap_t* heap) {
 	}
 }
 
-RPMALLOC_ALLOCATOR void*
+RPMALLOC_ALLOCATOR ENTRY_ALIGNED void*
 rpmalloc_heap_alloc(rpmalloc_heap_t* heap, size_t size) {
 	HEAP_USE_ENTER(heap);
 	void* block = heap_allocate_block(heap, size, 0);
@@ -8662,7 +8684,7 @@ rpmalloc_heap_aligned_realloc(rpmalloc_heap_t* heap, void* ptr, size_t alignment
 
 //! A first class heap without an owner thread is owned by the caller. The heap of a thread is owned by that thread
 //  only, so for it, as for a null heap, the free checks ownership against the calling thread heap
-void
+ENTRY_ALIGNED void
 rpmalloc_heap_free(rpmalloc_heap_t* heap, void* ptr) {
 	if (UNEXPECTED(ptr == 0))
 		return;
