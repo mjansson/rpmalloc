@@ -783,6 +783,15 @@ struct page_t {
 			uint32_t decommit_keeps : 1;
 			//! Set while the huge block span is in the global huge span list, see span_huge_global_add
 			uint32_t is_global_tracked : 1;
+			//! Set when the page gave up its memory for the growth of another page, until it is decommitted for another
+			//  reason or is shared as a free page, see page_commit_extend
+			uint32_t gave_up_memory : 1;
+			//! Most memory blocks were initialized in, for a page mapped committed, before the page took its size class
+			uint32_t touched_size;
+			//! Length the heap free list of the size class was found not to have, and its head then, while the page was
+			//  checked for having no block in use, see heap_available_page_unused
+			uint32_t in_use_count;
+			block_t* in_use_head;
 		};
 		char owner_line[64];
 	};
@@ -936,10 +945,14 @@ struct heap_t {
 			//! Activity count when idle_ms was taken
 			uint32_t idle_activity;
 			//! Set when the heap was released without being trimmed, the thread adopting it trims it first
-			uint32_t release_trim;
+			uint16_t release_trim;
 			//! Set while the orphan pass hands the pages of the released heap to the orphan lists, or a sweep collects
 			//  a retired configured heap, under the heap lock. The pages they free are then not decommitted
-			uint32_t orphaning;
+			uint16_t orphaning;
+			//! Size classes of the medium-large and of the large page type, a bit each counted from the first of the
+			//  type, that took the unused page of another class of late, see heap_retire_unused_page. Kept here for the
+			//  space, written rarely
+			uint16_t unused_class_taker[2];
 #if ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS
 			//! Mark of the thread using the first class heap in a heap function or a free into its pages, zero if
 			//  none, see heap_use_enter
@@ -1032,6 +1045,7 @@ _Static_assert(((SMALL_PAGE_SIZE >> SPAN_SLOT_SHIFT) == 1) &&
                    ((MEDIUM_LARGE_PAGE_SIZE >> SPAN_SLOT_SHIFT) == (1 << (2 + (2 * PAGE_MEDIUM_LARGE)))) &&
                    ((LARGE_PAGE_SIZE >> SPAN_SLOT_SHIFT) == (1 << (2 + (2 * PAGE_LARGE)))),
                "Slot count per page does not match page_set_key");
+_Static_assert((MEDIUM_LARGE_SIZE_CLASS_COUNT <= 16) && (LARGE_SIZE_CLASS_COUNT <= 16), "Too many classes for a mask");
 _Static_assert(sizeof(heap_t) <= 4096, "Invalid heap size");
 #if !ENABLE_STATISTICS && !RPMALLOC_HEAP_STATISTICS
 // Two heaps are carved from a heap block of a 4KiB page
@@ -1204,6 +1218,12 @@ static const size_class_t global_size_class[SIZE_CLASS_COUNT] = {
 #ifndef PAGE_FULL_RETAIN
 //! Number of pages without free blocks a refill moves to the back of the available list before marking pages full
 #define PAGE_FULL_RETAIN 2
+#endif
+
+#ifndef PAGE_UNUSED_RETAIN
+//! Memory, in pages of the medium-large and of the large page type, a heap keeps in the last available pages of size
+//  classes without a block in use when it commits memory for another class, see heap_retire_unused_page
+#define PAGE_UNUSED_RETAIN 1
 #endif
 
 #ifndef PAGE_DECOMMIT_DELAY_MS
@@ -2248,11 +2268,20 @@ page_commit_part_size(size_t page_size, uint32_t commit_shift) {
 	return (part < page_size) ? part : page_size;
 }
 
+static NOINLINE int
+heap_retire_unused_page(heap_t* heap, page_type_t page_type, uint32_t size_class, int decommit);
+
+static void
+heap_page_free_decommit_head_batch(heap_t* heap, uint32_t page_type, uint32_t count);
+
 #if ENABLE_DECOMMIT
 //! Commit the memory of a page committing on demand up to at least the given offset from the page start, in whole
 //  parts and at least doubling the committed size. Returns non-zero on failure. The page, in the available list, may
 //  have no used block: it counts one across the commit, so a collect from the commit, as by the map fail callback of
-//  the default commit, does not retire it under the allocation
+//  the default commit, does not retire it under the allocation. A medium-large or large page growing first has the
+//  heap give up the memory of a page it keeps unused for another size class, as taking a new page does. A page that
+//  gave up its memory this way before does not when it grows again: a program going around the same sizes would
+//  otherwise decommit and fault in a page on every round
 static NOINLINE int
 page_commit_extend(page_t* page, size_t end) {
 	size_t page_size = page_get_size(page);
@@ -2264,6 +2293,13 @@ page_commit_extend(page_t* page, size_t end) {
 	if (commit_end > page_size)
 		commit_end = page_size;
 	++page->block_used;
+	if ((page->page_type >= PAGE_MEDIUM_LARGE) && !page->gave_up_memory &&
+	    (heap_decommit_policy(page->heap) != RPMALLOC_DECOMMIT_OFF) &&
+	    heap_retire_unused_page(page->heap, (page_type_t)page->page_type, page->size_class, 1)) {
+		page_t* retired = page->heap->page_free[page->page_type];
+		heap_page_free_decommit_head_batch(page->heap, page->page_type, 1);
+		retired->gave_up_memory = retired->is_decommitted;
+	}
 	int failed = span_memory_interface(page_get_span(page))
 	                 ->memory_commit(pointer_offset(page_memory_start(page), commit_size), commit_end - commit_size);
 	--page->block_used;
@@ -2360,6 +2396,7 @@ page_set_decommitted(page_t* page, const rpmalloc_interface_t* memory_interface)
 #endif
 	page->commit_size = 0;
 	page->is_decommitted = 1;
+	page->gave_up_memory = 0;
 	page->decommit_keeps = (memory_interface->memory_decommit != os_mdecommit);
 }
 
@@ -2419,7 +2456,8 @@ heap_page_free(heap_t* heap, page_t* page);
 //! Retire an available page without used blocks to the free pages of the heap. A queued page is retired when the heap
 //  takes it from the pending list instead. The last available page of a size class is kept in place: retiring it
 //  would make the next allocation of the class take the generic path and reinitialize the page, which alternating
-//  allocations and frees would repeat on every pair
+//  allocations and frees would repeat on every pair. A heap that needs a page for another size class of a medium-large
+//  or large page type retires it then, see heap_retire_unused_page
 static void
 page_available_to_free(page_t* page) {
 	rpmalloc_assert(page->is_full == 0, "Page full flag internal failure");
@@ -2845,6 +2883,8 @@ page_push_local_free_to_heap(page_t* page) {
 	page->heap->local_free[page->size_class] = page->local_free;
 	page->block_used = page->block_initialized;
 	page->local_free = 0;
+	// The list can begin with the block it did when the page was last found in use, and hold more blocks
+	page->in_use_head = 0;
 }
 
 //! Initialize the next block of the page, returns null if committing its memory failed. A small page of blocks below
@@ -5026,6 +5066,24 @@ static atomic_uintptr_t global_page_orphan_empty[4];
 //! Time (monotonic ms) of the last sweep of the orphan lists
 static atomic_ullong global_page_orphan_sweep_ms;
 
+//! Memory a page without a block in use takes, its committed part, or for a page mapped committed the most of it blocks
+//  were initialized in, which stays resident
+static inline size_t
+page_unused_size(const page_t* page) {
+	if (page->commit_on_demand)
+		return page->commit_size;
+	size_t initialized_size = (size_t)page->block_initialized * page->block_size;
+	return (initialized_size > page->touched_size) ? initialized_size : page->touched_size;
+}
+
+//! Forget the blocks of a page left without used ones, keeping count of the memory they were written in
+static void
+page_reset_initialized(page_t* page) {
+	if (!page->commit_on_demand)
+		page->touched_size = (uint32_t)page_unused_size(page);
+	page->block_initialized = 0;
+}
+
 //! Move the orphan pages whose used blocks have all been freed into their thread free list to the empty orphan pages
 //  of their page type and decommit them, at most once per orphan delay. A page of a size class no running thread
 //  takes pages of would otherwise stay resident, while an empty orphan page serves any size class of its page type.
@@ -5058,7 +5116,7 @@ page_orphan_sweep(uint64_t now) {
 	for (page_t* page = empty; page; page = page->next) {
 		atomic_store_explicit(&page->thread_free, 0, memory_order_relaxed);
 		page->block_used = 0;
-		page->block_initialized = 0;
+		page_reset_initialized(page);
 		page->local_free = 0;
 		page->is_full = 0;
 		page->is_free = 1;
@@ -5165,6 +5223,7 @@ heap_page_unshare_prepare(heap_t* heap, uint32_t page_type, page_t* page, page_t
 	heap->stats.committed_size -= page->commit_size;
 #endif
 	page->heap = &global_heap_orphan;
+	page->gave_up_memory = 0;
 	page->block_initialized = stamp;
 	page->orphan_list = 0;
 	page->prev = prev;
@@ -5373,6 +5432,7 @@ heap_orphan_free_pages(heap_t* heap, page_t* chain) {
 			if (!page->is_decommitted)
 				heap->stats.committed_size -= page->commit_size;
 #endif
+			page->gave_up_memory = 0;
 			page->heap = &global_heap_orphan;
 			page->next = chain;
 			chain = page;
@@ -5768,6 +5828,8 @@ page_set_cache_color(page_t* page) {
 
 static inline void
 heap_make_free_page_available(heap_t* heap, uint32_t size_class, page_t* page) {
+	if (UNEXPECTED(!page->commit_on_demand))
+		page->touched_size = (uint32_t)page_unused_size(page);
 	page->size_class = (uint16_t)size_class;
 	page->block_size = global_size_class[size_class].block_size;
 	page->block_count = global_size_class[size_class].block_count;
@@ -5965,15 +6027,105 @@ heap_collect_thread_free(heap_t* heap) {
 	}
 }
 
+static void
+heap_collect_size_class(heap_t* heap, uint32_t size_class);
+
+//! Check if the last available page of a size class holds no block in use: the blocks it counts as used are all in the
+//  heap local free list of the class, which holds blocks of a single page, or were freed into it by other threads. A
+//  queued page is retired from the pending list instead. Walks the list, of at most the blocks of a page, unless the
+//  page was found in use with the same list and count before
+static int
+heap_available_page_unused(heap_t* heap, uint32_t size_class) {
+	page_t* page = heap->page_available[size_class];
+	if (!page || page->next)
+		return 0;
+	unsigned long long token = atomic_load_explicit(&page->thread_free, memory_order_relaxed);
+	if (token & THREAD_FREE_QUEUED)
+		return 0;
+	// The blocks counted as used that must be in the heap free list
+	uint32_t used_count = page->block_used - (uint32_t)((token >> 32ULL) & THREAD_FREE_COUNT_MASK);
+	block_t* head = heap->local_free[size_class];
+	if (!head || (block_get_page(head) != page))
+		return (used_count == 0);
+	if ((page->in_use_head == head) && (page->in_use_count == used_count))
+		return 0;
+	uint32_t free_count = 0;
+	for (block_t* block = head; block && (free_count <= used_count); block = block->next)
+		++free_count;
+	if (free_count == used_count)
+		return 1;
+	page->in_use_head = head;
+	page->in_use_count = used_count;
+	return 0;
+}
+
+//! Retire an unused page kept as the last available page of another size class of the page type, before the heap
+//  commits memory in a page of the given class. A program using one block size after another, as one processing buffers
+//  of a size at a time, would otherwise keep a page for every class, up to 192MiB in large pages. Done once the unused
+//  pages take more than PAGE_UNUSED_RETAIN pages of memory. A page commits its memory as its blocks are first used, so
+//  the size classes of a program allocating and freeing a few blocks at a time of many sizes keep their pages, which
+//  have little committed, instead of taking them from each other over and over. The page with the least committed is
+//  picked for the given class to take, as it can end up holding one long lived block and keep its memory for as long,
+//  and the one with the most if the caller decommits it. A class that took a page of late is in use, and keeps its page
+//  while there is one of another class. Classes in use would otherwise take each other's page over and over, on every
+//  allocation, while the page of a class no longer used is left unused. Once every page is of such a class they all
+//  count as not used again. Taking a free page does not count: a class using a block now and then would keep its page
+//  with little committed, and full pages end up with one long lived block each. The small and medium-small page types
+//  keep theirs, their pages are small. Returns nonzero if a page was retired, the head of the free pages of the type
+static NOINLINE int
+heap_retire_unused_page(heap_t* heap, page_type_t page_type, uint32_t size_class, int decommit) {
+	const int large = (page_type == PAGE_LARGE);
+	const uint32_t first_class =
+	    SMALL_SIZE_CLASS_COUNT + MEDIUM_SMALL_SIZE_CLASS_COUNT + (large ? MEDIUM_LARGE_SIZE_CLASS_COUNT : 0);
+	const uint32_t class_count = large ? LARGE_SIZE_CLASS_COUNT : MEDIUM_LARGE_SIZE_CLASS_COUNT;
+	const size_t retain_size = (size_t)PAGE_UNUSED_RETAIN * (large ? LARGE_PAGE_SIZE : MEDIUM_LARGE_PAGE_SIZE);
+	// Most often the pages would not take that much even if all were unused
+	size_t kept_size = 0;
+	for (uint32_t iclass = first_class; iclass < (first_class + class_count); ++iclass) {
+		page_t* page = heap->page_available[iclass];
+		if (page && !page->next && (iclass != size_class))
+			kept_size += page_unused_size(page);
+	}
+	if (EXPECTED(kept_size <= retain_size))
+		return 0;
+	uint32_t takers = heap->unused_class_taker[large];
+	size_t unused_size = 0;
+	// Of the classes that took no page of late, and of those that did. A page to decommit is not taken over, there all
+	// count as the first
+	uint32_t retire_class[2] = {0, 0};
+	size_t retire_size[2] = {0, 0};
+	for (uint32_t iclass = first_class; iclass < (first_class + class_count); ++iclass) {
+		if ((iclass == size_class) || !heap_available_page_unused(heap, iclass))
+			continue;
+		size_t class_size = page_unused_size(heap->page_available[iclass]);
+		uint32_t taker = decommit ? 0 : ((takers >> (iclass - first_class)) & 1);
+		unused_size += class_size;
+		if (!retire_class[taker] ||
+		    (decommit ? (class_size > retire_size[taker]) : (class_size < retire_size[taker]))) {
+			retire_class[taker] = iclass;
+			retire_size[taker] = class_size;
+		}
+	}
+	if (unused_size <= retain_size)
+		return 0;
+	if (!retire_class[0])
+		takers = 0;
+	if (!decommit)
+		heap->unused_class_taker[large] = (uint16_t)(takers | (1U << (size_class - first_class)));
+	heap_collect_size_class(heap, retire_class[0] ? retire_class[0] : retire_class[1]);
+	return 1;
+}
+
 //! Refill path of a size class without an available page, taken regularly by any allocating thread: it flushes the
 //  thread free chain and unmaps idle cached huge mappings. Pages other threads freed every used block of and blocks
 //  they freed into full pages are collected here, not on every allocation slow path: their lists share the cache
 //  line other threads write, and the larger size classes, whose blocks are initialized one at a time, take the slow
 //  path on every allocation. Blocks of every page type are collected, so a heap that stopped allocating a page type
-//  still reclaims and decommits those pages. The heap then takes, in this order, its own committed free page, a shared
-//  free page another thread heap gave up, still committed, its own decommitted free page, a partly used orphan page,
-//  whose free blocks would otherwise stay unused, an empty orphan page and a new page from its spans. Its own free
-//  pages come before the orphan pages, which take the orphan lock and pull in page structures other threads wrote
+//  still reclaims and decommits those pages. The heap then takes, in this order, its own committed free page, an unused
+//  page it kept for another size class of a medium-large or large page type, a shared free page another thread heap
+//  gave up, still committed, its own decommitted free page, a partly used orphan page, whose free blocks would
+//  otherwise stay unused, an empty orphan page and a new page from its spans. Its own free pages come before the
+//  orphan pages, which take the orphan lock and pull in page structures other threads wrote
 static page_t*
 heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 	page_type_t page_type = get_page_type(size_class);
@@ -5998,6 +6150,10 @@ heap_get_page_generic(heap_t* heap, uint32_t size_class) {
 	}
 
 	page_t* page = heap->page_free[page_type];
+	if ((page_type >= PAGE_MEDIUM_LARGE) && (!page || page->is_decommitted)) {
+		heap_retire_unused_page(heap, page_type, size_class, 0);
+		page = heap->page_free[page_type];
+	}
 #if PAGE_SHARE_DELAY_MS
 	if ((!page || page->is_decommitted) &&
 	    atomic_load_explicit(&global_page_shared_hint[page_type], memory_order_relaxed) && heap_can_share(heap)) {
@@ -6791,7 +6947,7 @@ heap_reset_span_pages(heap_t* heap, span_t* span, heap_reset_list_t* list) {
 		rpmalloc_assert(page->heap == heap, "Page of a first class heap span owned by another heap");
 		(void)sizeof(heap);
 		page->block_used = 0;
-		page->block_initialized = 0;
+		page_reset_initialized(page);
 		page->local_free = 0;
 		page->is_full = 0;
 		page->is_free = 1;
@@ -8079,6 +8235,8 @@ page_trim_memory(page_t* page) {
 	page->is_purged = 1;
 #endif
 	page->is_zero = 0;
+	page->touched_size = 0;
+	page->block_initialized = 0;
 }
 
 //! Release the memory of every free page of the heap, whatever the decommit configuration, retain counts and
@@ -8105,6 +8263,7 @@ heap_trim(heap_t* heap) {
 			page_t* next = page->next;
 			int was_decommitted = (page->is_decommitted != 0);
 			page_trim_memory(page);
+			page->gave_up_memory = 0;
 			page->next = 0;
 			if (page->is_decommitted) {
 				if (!was_decommitted)
