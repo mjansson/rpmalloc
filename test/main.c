@@ -10099,6 +10099,9 @@ static void
 race_consumer_thread(void* arg) {
 	unsigned int consumer = (unsigned int)(uintptr_t)arg;
 	while (1) {
+		// The producers have exited when stop is set. Read before the scan, so the scan that ends the thread finds their
+		// last batches: read after it, a thread preempted in between left them unfreed, failing the leak check
+		int stop = atomic_load(&race_stop);
 		int idle = 1;
 		for (unsigned int iproducer = 0; iproducer < RACE_PRODUCERS; ++iproducer) {
 			race_ring_t* ring = &race_ring[iproducer][consumer];
@@ -10115,7 +10118,7 @@ race_consumer_thread(void* arg) {
 			idle = 0;
 		}
 		if (idle) {
-			if (atomic_load(&race_stop))
+			if (stop)
 				break;
 			thread_yield();
 		}
