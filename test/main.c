@@ -10181,6 +10181,8 @@ test_remote_free_race(void) {
 extern atomic_uint rpmalloc_test_orphan_delay_ms;
 // Test builds hold the next push of a block freed into a full page for this many milliseconds
 extern atomic_uint rpmalloc_test_full_free_delay_ms;
+// Test builds hold the next thread about to orphan a full page for this many milliseconds, once it read the page heap
+extern atomic_uint rpmalloc_test_orphan_full_delay_ms;
 static unsigned int orphan_delay_saved;
 #endif
 
@@ -10880,17 +10882,18 @@ orphan_step_free_chain_held(void* arg) {
 	rpmalloc_thread_collect();
 }
 
-enum { ORPHAN_WINDOW_TAKEN, ORPHAN_WINDOW_LATE, ORPHAN_WINDOW_CHAIN };
+enum { ORPHAN_WINDOW_TAKEN, ORPHAN_WINDOW_LATE, ORPHAN_WINDOW_OWNED, ORPHAN_WINDOW_CHAIN };
 
 //! A thread freeing a block into a full page of an orphaned heap is held after it found the page full. In that window
 //  another thread frees a block of the page, which orphans the page, and a thread takes the page from the orphan
 //  list. The held block must be freed into the page, or the heap list of the heap that took it, and the thread must
-//  allocate it again. With late, the taking thread fills the page again before the held block is freed. With chain,
-//  the held thread flushes a chain of the page and the orphan pass of the heap collects the block it pushed before
-//  and hands the page to the orphan list in the window
+//  allocate it again. With late, the taking thread fills the page again before the held block is freed. With owned it
+//  does so too, and the held thread is held after it read the heap of the page, about to orphan it: the page must stay
+//  a page of the heap that took it. With chain, the held thread flushes a chain of the page and the orphan pass of the
+//  heap collects the block it pushed before and hands the page to the orphan list in the window
 static int
 orphan_full_window(int mode) {
-	int late = (mode == ORPHAN_WINDOW_LATE);
+	int late = (mode == ORPHAN_WINDOW_LATE) || (mode == ORPHAN_WINDOW_OWNED);
 	test_initialize_unmapped();
 	orphan_delay_begin(0);
 	static orphan_worker_t hold, producer, free_held, free_other, taker;
@@ -10921,7 +10924,9 @@ orphan_full_window(int mode) {
 		orphan_worker_stop(&hold);
 	} else {
 		orphan_worker_stop(&hold);
-		atomic_store(&rpmalloc_test_full_free_delay_ms, 400);
+		atomic_store((mode == ORPHAN_WINDOW_OWNED) ? &rpmalloc_test_orphan_full_delay_ms :
+		                                             &rpmalloc_test_full_free_delay_ms,
+		             400);
 		orphan_worker_step(&free_held, orphan_step_free, produced.block[0]);
 		thread_sleep(100);
 		orphan_worker_run(&free_other, orphan_step_free, produced.block[1]);
@@ -10935,7 +10940,14 @@ orphan_full_window(int mode) {
 		if ((taken.count != 2) || (pending_page(taken.block[0]) != page))
 			return test_fail("Orphaned full page not taken by another thread");
 	}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* taker_heap = late ? rpmalloc_get_heap_for_ptr(taken.block[0]) : 0;
+#endif
 	orphan_worker_wait(&free_held);
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (late && (rpmalloc_get_heap_for_ptr(taken.block[0]) != taker_heap))
+		return test_fail("Full page of a running heap taken from it by a free that read its former heap");
+#endif
 	taken.alloc = late ? n : (n + 1);
 	orphan_worker_run(&taker, orphan_step_alloc, &taken);
 	if (!orphan_alloc_has(&taken, produced.block[1]))
@@ -10972,10 +10984,98 @@ orphan_full_window(int mode) {
 	return 0;
 }
 
+static void
+orphan_step_free_three(void* arg) {
+	void** block = arg;
+	for (unsigned int i = 0; i < 3; ++i)
+		rpfree(block[i]);
+}
+
+static void
+orphan_step_flush_held(void* arg) {
+	(void)sizeof(arg);
+	atomic_store(&rpmalloc_test_orphan_full_delay_ms, 400);
+	rpmalloc_thread_collect();
+}
+
+//! The window of orphan_full_window with owned, for a thread flushing a chain of blocks. The chain must be started
+//  while the heap of the page is in use, or the first free orphans the page, so the page passes through a second heap:
+//  the thread frees three blocks of the full page, the first goes to the list of the heap and the others are chained,
+//  the heap is orphaned, which collects the first, and another thread takes the page, fills it and exits. Its flush is
+//  then held before it orphans the page of that heap, while the page is orphaned by another free, taken and filled
+static int
+orphan_full_window_chain_owned(void) {
+	test_initialize_unmapped();
+	orphan_delay_begin(0);
+	static orphan_worker_t free_held, free_other, taker, middle, producer;
+	static orphan_alloc_t produced, filled, taken;
+	orphan_worker_start(&free_held);
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&taker);
+	orphan_worker_start(&middle);
+	orphan_worker_start(&producer);
+	produced.size = PENDING_SIZE;
+	produced.count = 0;
+	produced.alloc = 0;
+	produced.fill = 0xcd;
+	orphan_worker_run(&producer, orphan_step_alloc, &produced);
+	unsigned int n = produced.count - 1;
+	uintptr_t page = pending_page(produced.block[0]);
+	static void* chain[3];
+	memcpy(chain, produced.block, sizeof(chain));
+	orphan_worker_run(&free_held, orphan_step_free_three, chain);
+	orphan_worker_stop(&producer);
+	filled.size = PENDING_SIZE;
+	filled.count = 0;
+	filled.alloc = 2;
+	filled.fill = 0x33;
+	orphan_worker_run(&middle, orphan_step_alloc, &filled);
+	if ((filled.count != 2) || (filled.block[0] != chain[0]))
+		return test_fail("Orphaned page not taken by another thread");
+	orphan_worker_stop(&middle);
+	orphan_worker_step(&free_held, orphan_step_flush_held, 0);
+	thread_sleep(100);
+	orphan_worker_run(&free_other, orphan_step_free, produced.block[3]);
+	taken.size = PENDING_SIZE;
+	taken.count = 0;
+	taken.alloc = 2;
+	taken.fill = 0x77;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	if ((taken.count != 2) || (pending_page(taken.block[0]) != page))
+		return test_fail("Orphaned full page not taken by another thread");
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpmalloc_heap_t* taker_heap = rpmalloc_get_heap_for_ptr(taken.block[0]);
+#endif
+	orphan_worker_wait(&free_held);
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (rpmalloc_get_heap_for_ptr(taken.block[0]) != taker_heap)
+		return test_fail("Full page of a running heap taken from it by a flush that read its former heap");
+#endif
+	taken.alloc = 2 * n;
+	orphan_worker_run(&taker, orphan_step_alloc, &taken);
+	if (!orphan_alloc_has(&taken, chain[1]) || !orphan_alloc_has(&taken, chain[2]))
+		return test_fail("Chain flushed to a page while it was orphaned not allocated again");
+	if (orphan_alloc_check(&produced, 4) || orphan_alloc_check(&filled, 0) || orphan_alloc_check(&taken, 0))
+		return test_fail("Block content changed while live");
+	orphan_worker_run(&taker, orphan_step_free_all, &taken);
+	for (unsigned int i = 4; i < produced.count; ++i)
+		rpfree(produced.block[i]);
+	for (unsigned int i = 0; i < filled.count; ++i)
+		rpfree(filled.block[i]);
+	rpmalloc_thread_collect();
+	orphan_worker_stop(&taker);
+	orphan_worker_stop(&free_other);
+	orphan_worker_stop(&free_held);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	return 0;
+}
+
 static int
 test_orphan_full_window(void) {
 	if (orphan_full_window(ORPHAN_WINDOW_TAKEN) || orphan_full_window(ORPHAN_WINDOW_LATE) ||
-	    orphan_full_window(ORPHAN_WINDOW_CHAIN))
+	    orphan_full_window(ORPHAN_WINDOW_OWNED) || orphan_full_window(ORPHAN_WINDOW_CHAIN) ||
+	    orphan_full_window_chain_owned())
 		return -1;
 	printf("Orphan full page window tests passed\n");
 	return 0;
