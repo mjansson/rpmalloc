@@ -7068,10 +7068,8 @@ test_commit_fail_decommit(void* address, size_t size) {
 
 #if !defined(_WIN32)
 // Memory interface keeping the content of the pages it decommits, as an advisory decommit does
-static size_t test_keep_maps;
-
 static void*
-test_keep_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+test_keep_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
 	size_t map_size = size + alignment;
 	void* ptr = mmap(0, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (ptr == MAP_FAILED)
@@ -7079,8 +7077,17 @@ test_keep_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size
 	uintptr_t unalign = alignment ? ((uintptr_t)ptr & (uintptr_t)(alignment - 1)) : 0;
 	*offset = unalign ? (alignment - unalign) : 0;
 	*mapped_size = map_size;
-	++test_keep_maps;
 	return pointer_offset(ptr, *offset);
+}
+
+static size_t test_keep_maps;
+
+static void*
+test_keep_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	void* ptr = test_keep_mmap(size, alignment, offset, mapped_size);
+	if (ptr)
+		++test_keep_maps;
+	return ptr;
 }
 
 static void
@@ -14051,6 +14058,1222 @@ test_page_decommit_other_type(void) {
 extern int
 test_malloc(int print_log);
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if !defined(_WIN32) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) && \
+    (!defined(ENABLE_FORK_HANDLER) || ENABLE_FORK_HANDLER)
+#define TEST_FORK 1
+#include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
+
+//! The address and thread sanitizers do not support threads started in the child of a multithreaded program
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define TEST_FORK_THREADS 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define TEST_FORK_THREADS 0
+#endif
+#endif
+#ifndef TEST_FORK_THREADS
+#define TEST_FORK_THREADS 1
+#endif
+
+static atomic_int fork_stop;
+static atomic_int fork_failed;
+
+static int
+fork_cycle_blocks(size_t size, int count) {
+	void* block[256];
+	int failed = 0;
+	if (count > 256)
+		count = 256;
+	for (int iblock = 0; iblock < count; ++iblock) {
+		block[iblock] = rpmalloc(size);
+		if (block[iblock])
+			memset(block[iblock], iblock + 1, 64);
+		else
+			failed = 1;
+	}
+	for (int iblock = 0; iblock < count; ++iblock) {
+		if (block[iblock] && (*(unsigned char*)block[iblock] != (unsigned char)(iblock + 1)))
+			failed = 1;
+		rpfree(block[iblock]);
+	}
+	return failed;
+}
+
+static void
+fork_child_thread(void* arg) {
+	(void)sizeof(arg);
+	thread_exit(
+	    (uintptr_t)(fork_cycle_blocks(1000, 64) || fork_cycle_blocks(200, 256) || fork_cycle_blocks(4000, 256)));
+}
+
+//! Allocate every kind of block, and in threads started at the same time, which take the released heaps
+static int
+fork_child_allocate(void* arg) {
+	(void)sizeof(arg);
+	int failed = fork_cycle_blocks(100, 64) || fork_cycle_blocks(32000, 64) || fork_cycle_blocks(200000, 64) ||
+	             fork_cycle_blocks(3 * 1024 * 1024, 40);
+#if TEST_FORK_THREADS
+	uintptr_t thread[4];
+	thread_arg targ;
+	targ.fn = fork_child_thread;
+	targ.arg = 0;
+	for (int ithread = 0; ithread < 4; ++ithread)
+		thread[ithread] = thread_run(&targ);
+	for (int ithread = 0; ithread < 4; ++ithread) {
+		if (!thread[ithread] || thread_join(thread[ithread]))
+			failed = 1;
+	}
+#endif
+	return failed;
+}
+
+//! Set in the child of a fork, where another thread can have held the lock of stdout at the fork
+static int fork_in_child;
+
+//! Run the function in the child of a fork. Returns 0 if it did, 1 if it failed, and 2 if the child did not exit within
+//  20 seconds, as one waiting for a lock no thread in it holds
+static int
+fork_run(int (*fn)(void*), void* arg) {
+	if (!fork_in_child)
+		fflush(stdout);
+	pid_t pid = fork();
+	if (pid < 0)
+		return 1;
+	if (!pid) {
+		fork_in_child = 1;
+		_exit(fn(arg) ? 1 : 0);
+	}
+	int status = 0;
+	for (int iwait = 0; iwait < 20000; ++iwait) {
+		if (waitpid(pid, &status, WNOHANG) == pid)
+			return !(WIFEXITED(status) && !WEXITSTATUS(status));
+		thread_sleep(1);
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, &status, 0);
+	return 2;
+}
+
+static int fork_early_allocate;
+
+//! Child handler that runs before the one of the allocator, as one of a library registered first does
+static void
+fork_early_child(void) {
+	if (fork_early_allocate && (fork_cycle_blocks(1000, 64) || fork_cycle_blocks(32000, 64) ||
+	                            fork_cycle_blocks(200000, 64) || fork_cycle_blocks(3 * 1024 * 1024, 20)))
+		_exit(1);
+}
+
+//! A fork in a fork handler works with glibc since 2.36. Before that and in musl it waits for a lock the fork the
+//  handler runs for holds, and macOS aborts it
+#define TEST_FORK_NESTED 0
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 36)
+#undef TEST_FORK_NESTED
+#define TEST_FORK_NESTED 1
+#endif
+#endif
+
+static int fork_early_nested;
+
+//! A handler of another library that forks itself, before the fork it runs for
+static void
+fork_early_prepare(void) {
+	if (!fork_early_nested)
+		return;
+	fork_early_nested = 0;
+	// The signal ends the test if the fork hangs
+	alarm(60);
+	pid_t pid = fork();
+	if (!pid) {
+		alarm(60);
+		_exit(0);
+	}
+	int status = 0;
+	if (pid > 0)
+		waitpid(pid, &status, 0);
+	alarm(0);
+}
+
+__attribute__((constructor(101))) static void
+fork_early_register(void) {
+	pthread_atfork(fork_early_prepare, 0, fork_early_child);
+}
+
+//! Threads taking and giving up pages of several types, mapping huge blocks, and starting threads
+static void
+fork_load_thread(void* arg) {
+	uintptr_t mode = (uintptr_t)arg;
+	while (!atomic_load(&fork_stop)) {
+		int failed = 0;
+		if (mode == 2) {
+			failed = fork_cycle_blocks(3 * 1024 * 1024, 40);
+		} else if (mode == 3) {
+			thread_arg targ;
+			targ.fn = fork_child_thread;
+			targ.arg = 0;
+			uintptr_t thread = thread_run(&targ);
+			failed = !thread || thread_join(thread);
+		} else {
+			enum { BLOCKS = 4096 };
+			void** block = rpmalloc(BLOCKS * sizeof(void*));
+			for (int iblock = 0; block && (iblock < BLOCKS); ++iblock)
+				block[iblock] = rpmalloc(mode ? 32000 : 4000);
+			for (int iblock = 0; block && (iblock < BLOCKS); ++iblock)
+				rpfree(block[iblock]);
+			rpfree(block);
+		}
+		if (failed)
+			atomic_store(&fork_failed, 1);
+	}
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+static int
+test_fork_load(void) {
+	// Forks at random points of threads taking the locks of the allocator, with the heap of the forking thread in use
+	// or idle, which it is again after the fork
+	rpmalloc_initialize(0);
+	uintptr_t load[4];
+	thread_arg load_arg[4];
+	atomic_store(&fork_stop, 0);
+	atomic_store(&fork_failed, 0);
+#if defined(__ANDROID__)
+	// The C library of older releases can fail to start a thread in the child while the parent starts one
+	enum { LOAD_THREADS = 3 };
+#else
+	enum { LOAD_THREADS = 4 };
+#endif
+	for (uintptr_t iload = 0; iload < LOAD_THREADS; ++iload) {
+		load_arg[iload].fn = fork_load_thread;
+		load_arg[iload].arg = (void*)iload;
+		load[iload] = thread_run(&load_arg[iload]);
+	}
+	int result = 0;
+	for (int ifork = 0; (ifork < 100) && !result; ++ifork) {
+		rpfree(rpmalloc(100));
+		if (ifork & 1)
+			rpmalloc_thread_idle_begin();
+#if defined(__linux__)
+		// Elsewhere the memory of the child is not of one moment, and only usable once the allocator dropped its lists
+		fork_early_allocate = ((ifork & 2) != 0);
+#endif
+		result = fork_run(fork_child_allocate, 0);
+		rpmalloc_thread_idle_end();
+	}
+	fork_early_allocate = 0;
+	atomic_store(&fork_stop, 1);
+	for (int iload = 0; iload < LOAD_THREADS; ++iload)
+		thread_join(load[iload]);
+	rpmalloc_finalize();
+	if (result == 2)
+		return test_fail("Child of a fork in a multithreaded process hangs");
+	if (result || atomic_load(&fork_failed))
+		return test_fail("Allocation failed around a fork");
+	return 0;
+}
+
+//! Use the allocator with a heap only for a moment at a time
+static void
+fork_brief_thread(void* arg) {
+	(void)sizeof(arg);
+	while (!atomic_load(&fork_stop)) {
+		if (fork_cycle_blocks(200, 256) || fork_cycle_blocks(4000, 256))
+			atomic_store(&fork_failed, 1);
+		rpmalloc_thread_finalize();
+		for (int iyield = 0; iyield < 100; ++iyield)
+			thread_yield();
+	}
+	thread_exit(0);
+}
+
+static int
+fork_child_brief(void* arg) {
+	int failed = 0;
+	for (int iround = 0; iround < 2; ++iround)
+		failed |= fork_cycle_blocks(200, 256) || fork_cycle_blocks(4000, 256) || fork_cycle_blocks(32000, 256);
+	return failed || fork_child_allocate(arg);
+}
+
+static int
+test_fork_brief(void) {
+	// The other thread holds no heap at most forks, it can take and release one while the memory is copied
+	rpmalloc_initialize(0);
+	int result = fork_child_brief(0);
+	atomic_store(&fork_stop, 0);
+	atomic_store(&fork_failed, 0);
+	thread_arg targ;
+	targ.fn = fork_brief_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	for (int ifork = 0; (ifork < 150) && !result; ++ifork)
+		result = fork_run(fork_child_brief, 0);
+	atomic_store(&fork_stop, 1);
+	thread_join(thread);
+	rpmalloc_finalize();
+	if (result || atomic_load(&fork_failed))
+		return test_fail("Child of a fork of a program with a thread without a heap failed");
+	return 0;
+}
+
+enum { FORK_RING_SIZE = 4096 };
+static _Atomic(void*) fork_ring[FORK_RING_SIZE];
+
+//! Free the blocks of the ring, never taking a heap
+static void
+fork_consumer_thread(void* arg) {
+	(void)sizeof(arg);
+	while (!atomic_load(&fork_stop)) {
+		for (int iblock = 0; iblock < FORK_RING_SIZE; ++iblock) {
+			void* block = atomic_exchange(&fork_ring[iblock], 0);
+			if (block)
+				rpfree(block);
+		}
+	}
+	thread_exit(0);
+}
+
+static int
+fork_child_consumer_finalize(void* arg) {
+	int failed = fork_child_brief(arg);
+	for (int iblock = 0; iblock < FORK_RING_SIZE; ++iblock)
+		rpfree(atomic_exchange(&fork_ring[iblock], 0));
+	rpmalloc_finalize();
+	return failed;
+}
+
+static int
+test_fork_consumer(void) {
+	// The other thread only frees the blocks of the forking thread, into the lists of its heap, and has no heap
+	static const size_t size[8] = {32, 200, 1000, 4000, 16000, 32000, 60000, 100};
+	rpmalloc_initialize(0);
+	atomic_store(&fork_stop, 0);
+	thread_arg targ;
+	targ.fn = fork_consumer_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	int result = 0;
+	unsigned int random = 1;
+	for (int ifork = 0; (ifork < 40) && !result; ++ifork) {
+		for (int iblock = 0; iblock < 10000; ++iblock) {
+			random = random * 1103515245U + 12345U;
+			unsigned int slot = (random >> 16) % FORK_RING_SIZE;
+			void* block = rpmalloc(size[(random >> 8) & 7]);
+			if (!block)
+				return test_fail("Allocation failed");
+			*(volatile unsigned char*)block = 1;
+			block = atomic_exchange(&fork_ring[slot], block);
+			if (block)
+				rpfree(block);
+		}
+		// Every other child finalizes, with the blocks the consumer had freed and not handed over yet lost
+		result = fork_run((ifork & 1) ? fork_child_consumer_finalize : fork_child_brief, 0);
+	}
+	atomic_store(&fork_stop, 1);
+	thread_join(thread);
+	for (int iblock = 0; iblock < FORK_RING_SIZE; ++iblock)
+		rpfree(atomic_exchange(&fork_ring[iblock], 0));
+	rpmalloc_finalize();
+	return result ? test_fail("Child of a fork of a program with a thread that only frees failed") : 0;
+}
+
+static int
+fork_child_nested(void* arg) {
+	// The child forks again, with and without a thread of its own
+	int failed = fork_child_brief(arg) || (fork_run(fork_child_brief, arg) != 0);
+#if TEST_FORK_THREADS
+	thread_arg targ;
+	targ.fn = fork_brief_thread;
+	targ.arg = 0;
+	atomic_store(&fork_stop, 0);
+	uintptr_t thread = thread_run(&targ);
+	for (int ifork = 0; ifork < 4; ++ifork)
+		failed |= (fork_run(fork_child_brief, arg) != 0);
+	atomic_store(&fork_stop, 1);
+	thread_join(thread);
+#endif
+	return failed;
+}
+
+static void
+fork_forking_thread(void* arg) {
+	int result = 0;
+	for (int ifork = 0; (ifork < 12) && !result; ++ifork)
+		result = fork_cycle_blocks(1000, 256) || fork_run(ifork % 4 ? fork_child_brief : fork_child_nested, arg);
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)(result != 0));
+}
+
+static int
+test_fork_concurrent(void) {
+	// Several threads fork at once, and some of the children again
+	rpmalloc_initialize(0);
+	rpfree(rpmalloc(100));
+	uintptr_t thread[4];
+	thread_arg targ;
+	targ.fn = fork_forking_thread;
+	targ.arg = 0;
+	for (int ithread = 0; ithread < 4; ++ithread)
+		thread[ithread] = thread_run(&targ);
+	int failed = 0;
+	for (int ithread = 0; ithread < 4; ++ithread)
+		failed |= (thread_join(thread[ithread]) != 0);
+	rpmalloc_finalize();
+	return failed ? test_fail("Child of a fork by one of several forking threads failed") : 0;
+}
+
+#if !RPMALLOC_TEST_OVERRIDE && defined(__linux__)
+static void
+fork_initialize_thread(void* arg) {
+	(void)sizeof(arg);
+	while (!atomic_load(&fork_stop)) {
+		rpmalloc_initialize(0);
+		rpmalloc_finalize();
+	}
+	thread_exit(0);
+}
+
+static int
+test_fork_initialize(void) {
+	// The initialization another thread was running at the fork never ends in the child. Finalizing during a fork is
+	// only safe where the memory of the child is of one moment
+	atomic_store(&fork_stop, 0);
+	thread_arg targ;
+	targ.fn = fork_initialize_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	int result = 0;
+	for (int ifork = 0; (ifork < 60) && !result; ++ifork)
+		result = fork_run(fork_child_brief, 0);
+	atomic_store(&fork_stop, 1);
+	thread_join(thread);
+	if (result)
+		return test_fail((result == 2) ? "Child of a fork during an initialization hangs" : "Child of a fork failed");
+	return 0;
+}
+#endif
+
+#if !RPMALLOC_TEST_OVERRIDE
+static atomic_int fork_map_slow;
+static atomic_int fork_map_entered;
+
+//! Map with the first map of a heap block after fork_map_slow was set taking a while
+static void*
+fork_slow_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	int slow = 1;
+	if ((size < (1024 * 1024)) && atomic_compare_exchange_strong(&fork_map_slow, &slow, 0)) {
+		atomic_store(&fork_map_entered, 1);
+		thread_sleep(300);
+	}
+	return test_keep_mmap(size, alignment, offset, mapped_size);
+}
+
+static void
+fork_hold_thread(void* arg) {
+	(void)sizeof(arg);
+	rpfree(rpmalloc(100));
+	while (!atomic_load(&fork_stop))
+		thread_sleep(1);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+//! Initialize with a memory interface, null for the default one, unmapping the heaps of the initialization before
+static void
+fork_initialize(rpmalloc_interface_t* memory_interface) {
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	rpmalloc_initialize_config(memory_interface, &config);
+}
+
+static void
+fork_finalize(void) {
+	rpmalloc_finalize();
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+}
+
+static int
+test_fork_heap_create(void) {
+	// A fork while another thread maps a heap block, which the threads starting in the child would wait for
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = fork_slow_map;
+	memory_interface.memory_unmap = test_keep_unmap;
+	fork_initialize(&memory_interface);
+	enum { HOLDERS = 40 };
+	uintptr_t holder[HOLDERS];
+	thread_arg hold_arg;
+	hold_arg.fn = fork_hold_thread;
+	hold_arg.arg = 0;
+	atomic_store(&fork_stop, 0);
+	atomic_store(&fork_map_entered, 0);
+	atomic_store(&fork_map_slow, 1);
+	int holder_count = 0;
+	while ((holder_count < HOLDERS) && !atomic_load(&fork_map_entered)) {
+		holder[holder_count++] = thread_run(&hold_arg);
+		thread_sleep(5);
+	}
+	int entered = atomic_load(&fork_map_entered);
+	int result = fork_run(fork_child_allocate, 0);
+	atomic_store(&fork_stop, 1);
+	for (int iholder = 0; iholder < holder_count; ++iholder)
+		thread_join(holder[iholder]);
+	fork_finalize();
+	if (!entered)
+		return test_fail("No heap block mapped in fork test");
+	if (result)
+		return test_fail((result == 2) ? "Child of a fork during a heap creation hangs" : "Child of a fork failed");
+	return 0;
+}
+
+static atomic_int fork_decommit_hold;
+
+//! Decommit held by the test: with the hold set to 1 the first call sets it to 2 and waits until the test clears it
+static int
+fork_hold_decommit(void* address, size_t size) {
+	(void)sizeof(address);
+	(void)sizeof(size);
+	int hold = 1;
+	if (atomic_compare_exchange_strong(&fork_decommit_hold, &hold, 2)) {
+		for (int iwait = 0; (iwait < 10000) && atomic_load(&fork_decommit_hold); ++iwait)
+			thread_sleep(1);
+	}
+	return 0;
+}
+
+static void
+fork_reap_thread(void* arg) {
+	(void)sizeof(arg);
+	rpmalloc_reap_idle_heaps(0, 0);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+static int
+fork_child_idle(void* arg) {
+	int failed = fork_child_allocate(arg);
+	rpmalloc_thread_idle_end();
+	rpmalloc_thread_idle_begin();
+	rpmalloc_reap_idle_heaps(0, 0);
+	return failed || fork_child_allocate(arg);
+}
+
+static int
+test_fork_idle_reap(void) {
+	// A fork by a thread that left its heap idle while another thread reaps the heap, which the child would wait for
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = test_keep_mmap;
+	memory_interface.memory_unmap = test_keep_unmap;
+	memory_interface.memory_commit = test_keep_commit;
+	memory_interface.memory_decommit = fork_hold_decommit;
+	fork_initialize(&memory_interface);
+	if (rpmalloc_config()->disable_decommit) {
+		fork_finalize();
+		return 0;
+	}
+	atomic_store(&fork_decommit_hold, 0);
+	enum { BLOCKS = 2048 };
+	static void* block[BLOCKS];
+	for (int iblock = 0; iblock < BLOCKS; ++iblock)
+		block[iblock] = rpmalloc(1000);
+	for (int iblock = 0; iblock < BLOCKS; ++iblock)
+		rpfree(block[iblock]);
+	rpmalloc_thread_idle_begin();
+	atomic_store(&fork_decommit_hold, 1);
+	thread_arg targ;
+	targ.fn = fork_reap_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	for (int iwait = 0; (atomic_load(&fork_decommit_hold) != 2) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = (atomic_load(&fork_decommit_hold) == 2);
+	int result = held ? fork_run(fork_child_idle, 0) : 0;
+	fork_early_allocate = 1;
+	if (held && !result)
+		result = fork_run(fork_child_idle, 0);
+#if TEST_FORK_NESTED
+	fork_early_nested = 1;
+	if (held && !result)
+		result = fork_run(fork_child_idle, 0);
+	fork_early_nested = 0;
+#endif
+	fork_early_allocate = 0;
+	atomic_store(&fork_decommit_hold, 0);
+	thread_join(thread);
+	rpmalloc_thread_idle_end();
+	fork_finalize();
+	if (!held)
+		return test_fail("Reap of an idle heap not held in fork test");
+	if (result)
+		return test_fail((result == 2) ? "Child of a fork during a reap of its heap hangs" : "Child of a fork failed");
+	return 0;
+}
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+//! Free all blocks of a heap of several spans at once, or release a heap with huge blocks
+static void
+fork_heap_thread(void* arg) {
+	while (!atomic_load(&fork_stop)) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		if (arg) {
+			void* block[16];
+			for (int iblock = 0; iblock < 16; ++iblock)
+				block[iblock] = rpmalloc_heap_alloc(heap, 9 * 1024 * 1024);
+			rpmalloc_heap_release(heap);
+			for (int iblock = 0; iblock < 16; ++iblock)
+				rpfree(block[iblock]);
+		} else {
+			for (int iblock = 0; iblock < 12000; ++iblock)
+				(void)!rpmalloc_heap_alloc(heap, 60000);
+			rpmalloc_heap_free_all(heap);
+			rpmalloc_heap_release(heap);
+		}
+	}
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+#endif
+
+static int
+fork_child_finalize(void* arg) {
+	int failed = fork_child_allocate(arg);
+	rpmalloc_finalize();
+	rpmalloc_initialize(0);
+	failed |= fork_child_allocate(arg);
+	rpmalloc_finalize();
+	return failed;
+}
+
+static int
+test_fork_finalize(void) {
+	// The child finalizes, unmapping the heaps, while the threads using the other heaps were changing their spans
+	fork_initialize(0);
+	rpfree(rpmalloc(100));
+	atomic_store(&fork_stop, 0);
+	atomic_store(&fork_failed, 0);
+	uintptr_t thread[3];
+	thread_arg targ[3];
+	for (uintptr_t ithread = 0; ithread < 3; ++ithread) {
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		targ[ithread].fn = fork_heap_thread;
+		targ[ithread].arg = (void*)(ithread / 2);
+#else
+		targ[ithread].fn = fork_load_thread;
+		targ[ithread].arg = (void*)ithread;
+#endif
+		thread[ithread] = thread_run(&targ[ithread]);
+	}
+	int result = 0;
+	for (int ifork = 0; (ifork < 40) && !result; ++ifork)
+		result = fork_run(fork_child_finalize, 0);
+	atomic_store(&fork_stop, 1);
+	for (int ithread = 0; ithread < 3; ++ithread)
+		thread_join(thread[ithread]);
+	fork_finalize();
+	return result ? test_fail("Child of a fork failed to finalize") : 0;
+}
+
+#if RPMALLOC_TEST_YIELD_POINTS
+extern atomic_uint rpmalloc_test_fork_locks_lost;
+extern atomic_uint rpmalloc_test_fork_heaps_dropped;
+
+enum { FORK_STATE_BLOCKS = 8192, FORK_STATE_THREADS = 4, FORK_STATE_HUGE = 8 };
+
+typedef struct fork_state_t {
+	void* block[FORK_STATE_THREADS][FORK_STATE_BLOCKS];
+	void* huge[FORK_STATE_THREADS][FORK_STATE_HUGE];
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	//! Heap in use between the other two in the list of heaps in use, and one above it
+	rpmalloc_heap_t* heap;
+	rpmalloc_heap_t* heap_above;
+	void* heap_block[2];
+	void* released_block;
+	void* retired_block;
+#endif
+} fork_state_t;
+static fork_state_t fork_state;
+
+static size_t
+fork_state_size(size_t iblock) {
+	return (iblock & 63) ? (500 + (iblock & 7) * 500) : 40000;
+}
+
+//! Allocate blocks and free most of them, leaving partly used pages and huge blocks for the orphan pass, free pages for
+//  the shared pages and mappings for the huge block cache
+static void
+fork_state_thread(void* arg) {
+	uintptr_t index = (uintptr_t)arg;
+	void** block = fork_state.block[index];
+	for (size_t iblock = 0; iblock < FORK_STATE_BLOCKS; ++iblock) {
+		block[iblock] = rpmalloc(fork_state_size(iblock));
+		memset(block[iblock], (int)(iblock & 0xFF), 64);
+	}
+	for (size_t iblock = 0; iblock < FORK_STATE_BLOCKS; ++iblock) {
+		if ((iblock < (FORK_STATE_BLOCKS / 2)) || (iblock & 7)) {
+			rpfree(block[iblock]);
+			block[iblock] = 0;
+		}
+	}
+	for (int ihuge = 0; ihuge < FORK_STATE_HUGE; ++ihuge)
+		fork_state.huge[index][ihuge] = rpmalloc(20 * 1024 * 1024 + (size_t)ihuge * 65536);
+	for (int ihuge = 0; ihuge < FORK_STATE_HUGE; ihuge += 2) {
+		rpfree(fork_state.huge[index][ihuge]);
+		fork_state.huge[index][ihuge] = 0;
+	}
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+//! Free every block of the state in the order that unlinks list entries from the middle, allocate, and finalize, which
+//  walks every list, then start over
+static int
+fork_child_state(void* arg) {
+	int failed = fork_child_allocate(arg);
+	for (int ithread = 0; ithread < FORK_STATE_THREADS; ++ithread) {
+		for (int ihuge = 1; ihuge < FORK_STATE_HUGE; ihuge += 4)
+			rpfree(fork_state.huge[ithread][ihuge]);
+		for (size_t iblock = 0; iblock < FORK_STATE_BLOCKS; ++iblock) {
+			unsigned char* block = fork_state.block[ithread][iblock];
+			failed |= block && ((block[0] != (iblock & 0xFF)) || (block[63] != (iblock & 0xFF)));
+			rpfree(block);
+		}
+	}
+	failed |= fork_child_allocate(arg);
+	for (int ithread = 0; ithread < FORK_STATE_THREADS; ++ithread) {
+		for (int ihuge = 3; ihuge < FORK_STATE_HUGE; ihuge += 4)
+			rpfree(fork_state.huge[ithread][ihuge]);
+	}
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	rpfree(fork_state.released_block);
+	rpfree(fork_state.retired_block);
+	rpmalloc_heap_free(fork_state.heap, fork_state.heap_block[0]);
+	rpmalloc_heap_free_all(fork_state.heap);
+	rpmalloc_heap_release(fork_state.heap);
+	rpmalloc_heap_release(fork_state.heap_above);
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	failed |= !heap || !rpmalloc_heap_alloc(heap, 1000);
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+#endif
+	rpmalloc_thread_collect_unused();
+	rpmalloc_reap_idle_heaps(0, 0);
+	rpmalloc_thread_trim();
+	rpmalloc_finalize();
+	rpmalloc_initialize(0);
+	failed |= fork_child_allocate(arg);
+	rpmalloc_finalize();
+	return failed;
+}
+
+static int
+fork_child_again(void* arg) {
+	(void)sizeof(arg);
+	static void* block[2000];
+	int failed = 0;
+	for (int iblock = 0; iblock < 2000; ++iblock) {
+		block[iblock] = rpmalloc(30000);
+		failed |= !block[iblock];
+	}
+	for (int iblock = 0; iblock < 2000; ++iblock)
+		rpfree(block[iblock]);
+	rpmalloc_thread_idle_begin();
+	failed |= !rpmalloc_reap_idle_heaps(0, 0);
+	rpmalloc_thread_idle_end();
+	return failed;
+}
+
+static int
+fork_child_again_parent(void* arg) {
+	atomic_store(&rpmalloc_test_fork_locks_lost, 0);
+	(void)sizeof(arg);
+	// Without starting a thread, the second fork would drop the lists again
+	return fork_cycle_blocks(1000, 64) || fork_run(fork_child_again, 0);
+}
+
+static int
+test_fork_again(void) {
+	// The child of a fork that dropped every list forks again, as a daemon does. The heap its thread took in between is
+	// still in the list of used heaps, where a reap finds it
+	fork_initialize(0);
+	rpfree(rpmalloc(100));
+	atomic_store(&rpmalloc_test_fork_locks_lost, 2);
+	int result = fork_run(fork_child_again_parent, 0);
+	atomic_store(&rpmalloc_test_fork_locks_lost, 0);
+	fork_finalize();
+	return result ? test_fail("Heap of the child of a fork lost in a second fork") : 0;
+}
+
+extern atomic_uint rpmalloc_test_huge_unmap_delay_ms;
+extern atomic_uint rpmalloc_test_huge_unmap_wait_ms;
+
+static int
+fork_map_fail(size_t size) {
+	(void)sizeof(size);
+	return 0;
+}
+
+static void
+fork_trim_thread(void* arg) {
+	rpfree(rpmalloc(20 * 1024 * 1024));
+	atomic_store(&rpmalloc_test_huge_unmap_delay_ms, 1000);
+	rpmalloc_thread_trim();
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)arg);
+}
+
+static int
+fork_child_map_fail(void* arg) {
+	(void)sizeof(arg);
+	struct timespec start;
+	struct timespec end;
+	atomic_store(&rpmalloc_test_huge_unmap_wait_ms, 6000);
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	// More than any address space
+	void* block = rpmalloc((size_t)1 << 60);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	return block || ((end.tv_sec - start.tv_sec) >= 3);
+}
+
+static int
+test_fork_huge_unmap(void) {
+	// Another thread is unmapping cached huge blocks at the fork, which a thread out of memory waits for. In the child
+	// it never ends, and a map that fails does not wait for it
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.map_fail_callback = fork_map_fail;
+	fork_initialize(&memory_interface);
+	rpfree(rpmalloc(100));
+	thread_arg targ;
+	targ.fn = fork_trim_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	// Set by the thread, and cleared as it holds the unmap
+	for (int iwait = 0; !atomic_load(&rpmalloc_test_huge_unmap_delay_ms) && (iwait < 200); ++iwait)
+		thread_sleep(1);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_huge_unmap_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int result = fork_run(fork_child_map_fail, 0);
+	thread_join(thread);
+	fork_finalize();
+	return result ? test_fail("Child of a fork waited for another thread to unmap huge blocks") : 0;
+}
+
+static int
+test_fork_state(int locks_lost) {
+	// The child of a fork uses every list of the allocator: the released heaps, orphan pages, shared pages, cached and
+	// tracked huge blocks and first class heaps. With locks_lost the child takes every lock as held by another thread
+	// at the fork, so the lists are repaired, or with 2 all dropped
+	fork_initialize(0);
+	orphan_delay_begin(0);
+	memset(&fork_state, 0, sizeof(fork_state));
+	uintptr_t thread[FORK_STATE_THREADS];
+	thread_arg targ[FORK_STATE_THREADS];
+	for (uintptr_t ithread = 0; ithread < FORK_STATE_THREADS; ++ithread) {
+		targ[ithread].fn = fork_state_thread;
+		targ[ithread].arg = (void*)ithread;
+		thread[ithread] = thread_run(&targ[ithread]);
+	}
+	for (int ithread = 0; ithread < FORK_STATE_THREADS; ++ithread)
+		thread_join(thread[ithread]);
+	rpfree(rpmalloc(100));
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	fork_state.heap = rpmalloc_heap_acquire();
+	fork_state.heap_block[0] = rpmalloc_heap_alloc(fork_state.heap, 1000);
+	fork_state.heap_block[1] = rpmalloc_heap_alloc(fork_state.heap, 20 * 1024 * 1024);
+	fork_state.heap_above = rpmalloc_heap_acquire();
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	fork_state.released_block = rpmalloc_heap_alloc(heap, 1000);
+	rpmalloc_heap_release(heap);
+	rpmalloc_heap_config_t heap_config = {0};
+	heap_config.page_name = "fork";
+	heap = rpmalloc_heap_acquire_ex(&heap_config);
+	fork_state.retired_block = rpmalloc_heap_alloc(heap, 1000);
+	rpmalloc_heap_release(heap);
+	rpmalloc_heap_release(rpmalloc_heap_acquire());
+#endif
+	atomic_store(&rpmalloc_test_fork_locks_lost, (unsigned int)locks_lost);
+	int result = fork_run(fork_child_state, 0);
+	atomic_store(&rpmalloc_test_fork_locks_lost, 0);
+	// The parent is unaffected, and frees the same blocks
+	int parent_failed = fork_child_state(0);
+	orphan_delay_end();
+	fork_finalize();
+	if (result)
+		return test_fail(locks_lost ? "Child of a fork failed with its locks lost" : "Child of a fork failed");
+	return parent_failed ? test_fail("Parent of a fork failed") : 0;
+}
+
+static void
+fork_orphan_pass_thread(void* arg) {
+	(void)sizeof(arg);
+	void* block[64];
+	for (int iblock = 0; iblock < 64; ++iblock)
+		block[iblock] = rpmalloc(3000);
+	for (int iblock = 0; iblock < 64; ++iblock)
+		rpfree(block[iblock]);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+static int
+fork_child_orphan_pass(void* arg) {
+#if defined(__linux__)
+	// Elsewhere the whole queue is dropped
+	if (atomic_load(&rpmalloc_test_fork_heaps_dropped) != 1)
+		return 1;
+#endif
+	return fork_child_finalize(arg);
+}
+
+static void
+fork_orphan_alloc_thread(void* arg) {
+	void** block = arg;
+	for (int iblock = 0; iblock < 2000; ++iblock)
+		block[iblock] = rpmalloc(100);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+static int
+fork_orphan_pass(int freed) {
+	// A fork while the orphan pass of another thread hands over the pages of a queued heap, which nothing in the child
+	// clears the flag of. The heap leaves the queue, no thread may take it and the finalize must not walk it. With
+	// freed the pages of an earlier pass over the heap hold blocks freed since, and the finalize of the child, which
+	// misses them with the heap gone, must not take the others for leaked
+	fork_initialize(0);
+	orphan_delay_begin(0);
+	rpfree(rpmalloc(100));
+	thread_arg targ;
+	static void* block[2000];
+	if (freed) {
+		targ.fn = fork_orphan_alloc_thread;
+		targ.arg = block;
+		thread_join(thread_run(&targ));
+	}
+	atomic_store(&rpmalloc_test_orphan_pass_hold, 1);
+	targ.fn = fork_orphan_pass_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	for (int iwait = 0; (atomic_load(&rpmalloc_test_orphan_pass_hold) != 2) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = (atomic_load(&rpmalloc_test_orphan_pass_hold) == 2);
+	if (freed) {
+		// No sweep takes the pages before the child finalizes
+		atomic_store(&rpmalloc_test_orphan_delay_ms, 60000);
+		for (int iblock = 0; iblock < 2000; ++iblock)
+			rpfree(block[iblock]);
+		rpmalloc_thread_collect();
+	}
+	int result = held ? fork_run(fork_child_orphan_pass, 0) : 0;
+	atomic_store(&rpmalloc_test_orphan_pass_hold, 0);
+	thread_join(thread);
+	orphan_delay_end();
+	fork_finalize();
+	if (!held)
+		return test_fail("Orphan pass not held in fork test");
+	return result ? test_fail("Child of a fork during an orphan pass failed") : 0;
+}
+
+static int
+test_fork_orphan_pass(void) {
+	return (fork_orphan_pass(0) || fork_orphan_pass(1)) ? -1 : 0;
+}
+
+#if defined(__linux__)
+static void
+orphan_step_idle(void* arg) {
+	(void)sizeof(arg);
+	rpmalloc_thread_idle_begin();
+	rpmalloc_thread_idle_end();
+}
+
+enum { FORK_LEFT_HEAPS = 6, FORK_LEFT_BLOCKS = 1500 };
+
+static int
+fork_child_blocks_left(void* arg) {
+	(void)sizeof(arg);
+	atomic_store(&rpmalloc_test_full_free_delay_ms, 0);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	for (int icollect = 0; icollect < 3; ++icollect)
+		rpmalloc_thread_collect();
+	rpmalloc_global_statistics(&after);
+	return before.mapped && ((before.active - after.active) < ((size_t)40 * 1024 * 1024));
+}
+
+static int
+test_fork_blocks_left(void) {
+	// Frees leave blocks in the lists of six released heaps, about 90MiB, as they did not get the heap lock. Another
+	// thread frees them again at the fork and is held in the first heap. The child frees those of the others
+	fork_initialize(0);
+	orphan_delay_begin(0);
+	static orphan_worker_t producer[FORK_LEFT_HEAPS], free_other;
+	static orphan_alloc_t produced[FORK_LEFT_HEAPS];
+	orphan_worker_start(&free_other);
+	for (int iheap = 0; iheap < FORK_LEFT_HEAPS; ++iheap)
+		orphan_worker_start(&producer[iheap]);
+	for (int iheap = 0; iheap < FORK_LEFT_HEAPS; ++iheap) {
+		produced[iheap].size = PASS_SIZE;
+		produced[iheap].count = 0;
+		produced[iheap].alloc = FORK_LEFT_BLOCKS;
+		produced[iheap].fill = 0x55;
+		orphan_worker_run(&producer[iheap], orphan_step_alloc, &produced[iheap]);
+	}
+	for (int iheap = 0; iheap < FORK_LEFT_HEAPS; ++iheap)
+		orphan_worker_stop(&producer[iheap]);
+	atomic_store(&rpmalloc_test_heap_lock_busy, 1);
+	for (int iheap = 0; iheap < FORK_LEFT_HEAPS; ++iheap)
+		orphan_worker_run(&free_other, orphan_step_free_all, &produced[iheap]);
+	// Pushes the last blocks, which the thread holds back in a chain
+	orphan_worker_run(&free_other, orphan_step_idle, 0);
+	atomic_store(&rpmalloc_test_heap_lock_busy, 0);
+	atomic_store(&rpmalloc_test_full_free_delay_ms, 2000);
+	orphan_worker_step(&free_other, orphan_step_collect, 0);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_full_free_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = !atomic_load(&rpmalloc_test_full_free_delay_ms);
+	int result = held ? fork_run(fork_child_blocks_left, 0) : 0;
+	atomic_store(&rpmalloc_test_full_free_delay_ms, 0);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	fork_finalize();
+	if (!held)
+		return test_fail("Free of the blocks left in released heaps not held in fork test");
+	if (result)
+		return test_fail((result == 2) ? "Child of a fork hangs" :
+		                                 "Child of a fork kept the blocks another thread was freeing again");
+	return 0;
+}
+#endif
+
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__)
+static int
+test_fork_heap_lock(void) {
+	// A fork while another thread holds the heap lock, in the sweep of a retired heap
+	fork_initialize(0);
+	rpfree(rpmalloc(100));
+	rpmalloc_heap_config_t heap_config = {0};
+	heap_config.page_name = "fork";
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire_ex(&heap_config);
+	void* block = rpmalloc_heap_alloc(heap, 1000);
+	rpmalloc_heap_release(heap);
+	atomic_store(&rpmalloc_test_sweep_hold, 1);
+	thread_arg targ;
+	targ.fn = heap_retired_hold_thread;
+	targ.arg = 0;
+	uintptr_t thread = thread_run(&targ);
+	for (int iwait = 0; (atomic_load(&rpmalloc_test_sweep_hold) != 2) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = (atomic_load(&rpmalloc_test_sweep_hold) == 2);
+	int result = held ? fork_run(fork_child_allocate, 0) : 0;
+	atomic_store(&rpmalloc_test_sweep_hold, 0);
+	thread_join(thread);
+	rpfree(block);
+	fork_finalize();
+	if (!held)
+		return test_fail("Sweep of a heap release not held in fork test");
+	if (result)
+		return test_fail((result == 2) ? "Child of a fork with the heap lock held hangs" : "Child of a fork failed");
+	return 0;
+}
+#endif
+#endif
+#endif
+#endif
+
+#if defined(TEST_FORK) && !RPMALLOC_TEST_OVERRIDE && RPMALLOC_FIRST_CLASS_HEAPS
+#define TEST_FORK_LEAK_CHECK (ENABLE_ASSERTS && ENABLE_STATISTICS)
+static size_t fork_mapped;
+
+static void*
+fork_map(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
+	void* address = test_keep_mmap(size, alignment, offset, mapped_size);
+	if (address)
+		fork_mapped += *mapped_size;
+	return address;
+}
+
+static void
+fork_unmap(void* address, size_t offset, size_t mapped_size) {
+	fork_mapped -= mapped_size;
+	test_keep_unmap(address, offset, mapped_size);
+}
+
+static int fork_leaks;
+
+static void
+fork_error(const char* message) {
+	if (strstr(message, "Memory leak detected"))
+		++fork_leaks;
+	else
+		abort();
+}
+
+//! Allocate blocks of every kind in the child and leave them to the finalize, several times over
+static int
+fork_child_unmap(void* arg) {
+	(void)sizeof(arg);
+	const size_t mib = 1024 * 1024;
+	const size_t before = fork_mapped;
+	size_t left = 0;
+	for (int iround = 0; iround < 3; ++iround) {
+		if (iround) {
+			rpmalloc_interface_t memory_interface = {0};
+			memory_interface.memory_map = fork_map;
+			memory_interface.memory_unmap = fork_unmap;
+			memory_interface.error_callback = fork_error;
+			rpmalloc_config_t config = {0};
+			config.unmap_on_finalize = 1;
+			rpmalloc_initialize_config(&memory_interface, &config);
+		}
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		if (!rpmalloc(100) || !rpmalloc(20 * mib) || !heap || !rpmalloc_heap_alloc(heap, 1000) ||
+		    !rpmalloc_heap_alloc(heap, 20 * mib))
+			return 1;
+		fork_leaks = 0;
+		rpmalloc_finalize();
+		// Only the blocks of the other threads are left the first time, which is not told from a leak
+		if (iround ? (fork_mapped != left) : (fork_mapped > before))
+			return 1;
+		if (TEST_FORK_LEAK_CHECK && ((iround != 0) != (fork_leaks != 0)))
+			return 1;
+		left = fork_mapped;
+	}
+	return 0;
+}
+
+static void
+fork_unmap_thread(void* arg) {
+	void* block = rpmalloc(1000);
+	atomic_store(&fork_stop, 2);
+	while (atomic_load(&fork_stop) == 2)
+		thread_sleep(1);
+	rpfree(block);
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)arg);
+}
+
+static int
+test_fork_unmap(void) {
+	// A finalize that unmaps leaves the heaps in use at the fork mapped in the child of a program with threads, but not
+	// what the child took itself: a first class heap released before the fork, and huge blocks. After it the child is
+	// as a program that did not fork
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = fork_map;
+	memory_interface.memory_unmap = fork_unmap;
+	memory_interface.error_callback = fork_error;
+	fork_initialize(&memory_interface);
+	rpfree(rpmalloc(100));
+	thread_arg targ;
+	targ.fn = fork_unmap_thread;
+	targ.arg = 0;
+	atomic_store(&fork_stop, 0);
+	uintptr_t thread = thread_run(&targ);
+	while (atomic_load(&fork_stop) != 2)
+		thread_sleep(1);
+	rpmalloc_heap_release(rpmalloc_heap_acquire());
+	int result = fork_run(fork_child_unmap, 0);
+	atomic_store(&fork_stop, 1);
+	thread_join(thread);
+	fork_finalize();
+	return result ? test_fail("Child of a fork left its own memory mapped, or missed a leak") : 0;
+}
+#elif defined(TEST_FORK)
+static int
+test_fork_unmap(void) {
+	return 0;
+}
+#endif
+
+// Systems that tell if a program has other threads
+#if defined(__has_include)
+#if __has_include(<sys/single_threaded.h>)
+#define TEST_FORK_SINGLE 1
+#endif
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__DragonFly__)
+#undef TEST_FORK_SINGLE
+#define TEST_FORK_SINGLE 1
+#endif
+#if defined(TEST_FORK) && TEST_FORK_SINGLE && TEST_FORK_THREADS && !RPMALLOC_TEST_OVERRIDE && RPMALLOC_FIRST_CLASS_HEAPS
+static int
+fork_child_single(void* arg) {
+	rpmalloc_heap_free_all(arg);
+	if (!rpmalloc(100))
+		return 1;
+	rpmalloc_finalize();
+	// The block not freed is a leak, as in a program that did not fork
+	return (fork_mapped != 0) || (TEST_FORK_LEAK_CHECK && !fork_leaks);
+}
+
+static int
+fork_single_parent(void* arg) {
+	(void)sizeof(arg);
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.memory_map = fork_map;
+	memory_interface.memory_unmap = fork_unmap;
+	memory_interface.error_callback = fork_error;
+	fork_initialize(&memory_interface);
+	rpfree(rpmalloc(100));
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	return !heap || !rpmalloc_heap_alloc(heap, 1000) || fork_run(fork_child_single, heap);
+}
+
+static int
+test_fork_single(void) {
+	// Runs first, in a process that never had another thread. A child forked by such a process unmaps all heaps in a
+	// finalize, also a first class heap it did not release. Run in a child, to leave the allocator not initialized here
+	return fork_run(fork_single_parent, 0) ?
+	           test_fail("Child of a fork of a program without other threads left memory mapped, or missed a leak") :
+	           0;
+}
+#else
+static int
+test_fork_single(void) {
+	return 0;
+}
+#endif
+
+static int
+test_fork(void) {
+#if defined(TEST_FORK)
+#if !RPMALLOC_TEST_OVERRIDE
+#if defined(__linux__)
+	if (test_fork_initialize())
+		return -1;
+#endif
+	if (test_fork_heap_create() || test_fork_idle_reap() || test_fork_finalize())
+		return -1;
+#if RPMALLOC_TEST_YIELD_POINTS
+	if (test_fork_state(0) || test_fork_state(1) || test_fork_state(2) || test_fork_again() ||
+	    test_fork_orphan_pass() || test_fork_huge_unmap())
+		return -1;
+#if defined(__linux__)
+	if (test_fork_blocks_left())
+		return -1;
+#endif
+#if RPMALLOC_FIRST_CLASS_HEAPS && defined(__linux__)
+	if (test_fork_heap_lock())
+		return -1;
+#endif
+#endif
+#endif
+	if (test_fork_unmap() || test_fork_brief() || test_fork_consumer() || test_fork_concurrent() || test_fork_load())
+		return -1;
+	printf("Fork tests passed\n");
+#endif
+	return 0;
+}
+
 extern int
 test_free(int print_log);
 
@@ -14077,6 +15300,8 @@ test_run(int argc, char** argv) {
 				test_loop_scale = (unsigned int)value;
 		}
 	}
+	if (test_fork_single())
+		return -1;
 #if !RPMALLOC_TEST_OVERRIDE
 #if TEST_MAIN_EXIT
 	if (test_main_thread_exit())
@@ -14331,6 +15556,8 @@ test_run(int argc, char** argv) {
 	if (test_thread_idle_reap())
 		return -1;
 	if (test_thread_idle_free())
+		return -1;
+	if (test_fork())
 		return -1;
 	printf("All tests passed\n");
 	return 0;

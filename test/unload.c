@@ -31,6 +31,8 @@
 #define TEST_MODULE_NAME "rpmalloc-test-unload-module.dll"
 #else
 #include <dlfcn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #if defined(__APPLE__)
 #define TEST_MODULE_NAME "librpmalloc-test-unload-module.dylib"
 #else
@@ -302,6 +304,20 @@ test_unload_reinitialize(const char* path) {
 	return TEST_PASSED;
 }
 
+//! Fork once the module is unloaded, which must not run the fork handlers it registered
+static int
+test_unload_fork(void) {
+#if !defined(_WIN32)
+	pid_t pid = fork();
+	if (!pid)
+		_exit(0);
+	int status = 0;
+	if ((pid < 0) || (waitpid(pid, &status, 0) != pid) || !WIFEXITED(status) || WEXITSTATUS(status))
+		return test_unload_fail("Unable to fork after the unload");
+#endif
+	return TEST_PASSED;
+}
+
 int
 main(int argc, char** argv) {
 	char path[1024];
@@ -310,6 +326,9 @@ main(int argc, char** argv) {
 	int result = test_unload_running_thread(path);
 	if (result != TEST_PASSED)
 		return (result == TEST_SKIPPED) ? 0 : result;
+	result = test_unload_fork();
+	if (result != TEST_PASSED)
+		return result;
 	printf("Module unload with running thread test passed\n");
 	fflush(stdout);
 
