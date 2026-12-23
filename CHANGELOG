@@ -47,7 +47,9 @@ it a hard limit (64 small, 32 medium-small, 16 medium-large or 8 large free page
 quarter of the limit at once. A thread heap gives its pages to shared free pages of each page type,
 which any thread heap takes, a batch at a time, before committing memory, and which are decommitted
 once unused for PAGE_SHARE_DELAY_MS, 1 s by default, so threads freeing and allocating large amounts
-in turn, as the ThinLTO backends of lld, reuse the memory instead of faulting it in again. First
+in turn, as the ThinLTO backends of lld, reuse the memory instead of faulting it in again. They hold
+at most a fifth of the memory committed in the other pages of the thread heaps, but at least 64MiB
+and at most 1GiB, beyond which the oldest are decommitted. First
 class heaps, heaps with another decommit policy and builds with PAGE_SHARE_DELAY_MS=0 decommit the
 pages they give up. A heap taking a new page decommits the free pages of other types it holds at
 their threshold. No background thread is used, and rpmalloc_thread_collect decommits the free pages

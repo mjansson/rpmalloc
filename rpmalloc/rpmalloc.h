@@ -357,25 +357,26 @@ rpmalloc_thread_initialize(void);
 RPMALLOC_EXPORT void
 rpmalloc_thread_finalize(void);
 
-//! Perform deferred deallocations pending for the calling thread heap: collect the blocks other threads freed into
-//  its full pages, and decommit its free pages beyond the retain count right away, and the free pages thread heaps
-//  gave up that none took for the share delay (PAGE_SHARE_DELAY_MS, 1s). It leaves the heap the free blocks and pages
-//  it keeps for its next allocations, and is cheap enough to call often while no heap is retired. With first
-//  class heaps, while a heap from rpmalloc_heap_acquire_ex released holding blocks is retired (see
-//  rpmalloc_heap_acquire_ex), each call also tries the global heap lock once and never waits for it. A call that gets
-//  the lock sweeps one retired heap, holding the lock for a time that grows with the blocks other threads freed into
-//  that heap since its last sweep, then decommits or unmaps memory through the interface of that heap after dropping
-//  the lock. With no heap retired the call only tests a flag for it. rpmalloc_thread_collect_unused and
-//  rpmalloc_thread_trim do the same
+//! Perform deferred deallocations pending for the calling thread heap: collect the blocks other threads freed into its
+//  full pages, and decommit its free pages beyond the retain count right away and the free pages thread heaps gave up
+//  that none took for the share delay (PAGE_SHARE_DELAY_MS, 1s). It leaves the heap the free blocks and pages it keeps
+//  for its next allocations, and is cheap enough to call often. At most once a second a call also decommits the pages
+//  of threads that exited more than a second ago and whose blocks have all been freed. That takes a time that grows
+//  with the blocks other threads freed since those threads exited, without holding a lock. With first class heaps,
+//  while a heap from rpmalloc_heap_acquire_ex released holding blocks is retired (see rpmalloc_heap_acquire_ex), each
+//  call also sweeps one retired heap, holding the global heap lock for a time that grows with the blocks other threads
+//  freed into that heap since its last sweep, then decommits or unmaps memory through the interface of that heap after
+//  dropping the lock. The call skips the work that needs the heap lock if another thread holds it.
+//  rpmalloc_thread_collect_unused and rpmalloc_thread_trim do the same, a trim waits for it a few milliseconds at most
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect(void);
 
 //! Collect all of the memory the calling thread heap holds without using it: the blocks other threads freed into its
 //  pages, the free blocks it keeps for its next allocations and the pages left without used blocks, including the
 //  last available page of each size class, and decommit its free pages beyond the few small and medium-small pages
-//  it keeps for reuse, and the shared free pages as rpmalloc_thread_collect does. For a thread about to wait for work
-//  or stop allocating for a while, its next allocations initialize pages again. Sweeps a retired heap as
-//  rpmalloc_thread_collect does
+//  it keeps for reuse, and the shared free pages and the pages of exited threads as rpmalloc_thread_collect does. For a
+//  thread about to wait for work or stop allocating for a while, its next allocations initialize pages again. Sweeps a
+//  retired heap as rpmalloc_thread_collect does
 RPMALLOC_EXPORT void
 rpmalloc_thread_collect_unused(void);
 
@@ -385,7 +386,10 @@ rpmalloc_thread_collect_unused(void);
 //  and only their physical memory is released (default memory interface without huge pages only). The huge block cache
 //  and the given up pages are shared by all threads, those of every thread are released. For a program giving memory
 //  back at a moment it chooses, as between phases of work or after a temporary peak, its next allocations fault the
-//  pages in again. Sweeps a retired heap as rpmalloc_thread_collect does
+//  pages in again. Also releases the memory of the pages of exited threads whose blocks have all been freed,
+//  however short ago they exited, and sweeps a retired heap as rpmalloc_thread_collect does. If another thread holds
+//  the global heap lock it skips the sweep, and the pages of exited threads if the lock is held for more than a few
+//  milliseconds
 RPMALLOC_EXPORT void
 rpmalloc_thread_trim(void);
 
@@ -411,12 +415,15 @@ RPMALLOC_EXPORT void
 rpmalloc_thread_idle_end(void);
 
 //! Reap the heaps left idle with rpmalloc_thread_idle_begin for at least min_idle_ms and used since their last reap,
-//  each at most once per min_idle_ms: collect the memory they hold without using it, as
-//  rpmalloc_thread_collect_unused does for the calling thread. Reaps up to max_heaps heaps and at most 64 per call, 64
-//  if max_heaps is zero. Each heap is held only for its own reap, a thread taking it back waits for that reap at most.
-//  Also collects the calling thread heap as rpmalloc_thread_collect does, unless it is a first class heap, if used
-//  since its last reap and at most once per min_idle_ms. Returns the number of idle heaps reaped, a call returning
-//  its limit may have left others to reap. Can be called from any thread
+//  each at most once per min_idle_ms: collect the memory they hold without using it, as rpmalloc_thread_collect_unused
+//  does for the calling thread. Reaps up to max_heaps heaps and at most 64 per call, 64 if max_heaps is zero. Each heap
+//  is held only for its own reap, a thread taking it back waits for that reap at most. Also collects the calling thread
+//  heap as rpmalloc_thread_collect does, unless it is a first class heap, if used since its last reap and at most once
+//  per min_idle_ms. Returns the number of idle heaps reaped, a call returning its limit may have left others to reap.
+//  Every call also decommits the free pages thread heaps gave up that none took for the share delay and, as
+//  rpmalloc_thread_collect does, the pages of exited threads whose blocks have all been freed, and unmaps the huge
+//  block mappings cached without use for a second, which belong to no heap, so the memory of an idle program is
+//  released while it keeps calling. Can be called from any thread
 RPMALLOC_EXPORT size_t
 rpmalloc_reap_idle_heaps(unsigned int min_idle_ms, unsigned int max_heaps);
 
@@ -626,7 +633,8 @@ rpmalloc_heap_free_all(rpmalloc_heap_t* heap);
 RPMALLOC_EXPORT void
 rpmalloc_heap_reset(rpmalloc_heap_t* heap);
 
-//! Release the memory of every free page of the heap and of the cached huge block mappings of all threads, as
+//! Release the memory of every free page of the heap, and what belongs to no heap: the cached huge block mappings, the
+//  free pages thread heaps gave up and the pages of exited threads whose blocks have all been freed, as
 //  rpmalloc_thread_trim does for the calling thread heap
 RPMALLOC_EXPORT void
 rpmalloc_heap_trim(rpmalloc_heap_t* heap);
