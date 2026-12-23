@@ -4859,18 +4859,146 @@ test_initialize_already(void) {
 }
 
 #if !RPMALLOC_TEST_OVERRIDE
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if !defined(_WIN32) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#include <sys/wait.h>
+#include <unistd.h>
+#define TEST_MAIN_EXIT 1
+
+static unsigned char* main_exit_block[64];
+
+static void
+main_exit_handler(void) {
+	// Runs on the last thread, after the main thread released its heap
+	void* block = rpmalloc(5000);
+	if (!block)
+		_exit(4);
+	rpfree(block);
+}
+
+static void
+main_exit_worker(void* arg) {
+	(void)sizeof(arg);
+	// Not joined, the address sanitizer takes the main thread for already joined
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	for (int iwait = 0; stats.heap_count && (iwait < 5000); ++iwait) {
+		thread_sleep(1);
+		rpmalloc_global_statistics(&stats);
+	}
+	if (stats.heap_count)
+		_exit(2);
+	// The blocks of the main thread stay valid, and their memory is used again
+	for (int iloop = 0; iloop < 10; ++iloop) {
+		for (int iblock = 0; iblock < 64; ++iblock) {
+			size_t size = (size_t)100 << (iblock % 12);
+			unsigned char* block = main_exit_block[iblock];
+			if (!block || (block[0] != iblock) || (block[size - 1] != iblock))
+				_exit(3);
+			rpfree(block);
+			main_exit_block[iblock] = rpmalloc(size);
+			if (main_exit_block[iblock])
+				memset(main_exit_block[iblock], iblock, size);
+		}
+	}
+	exit(0);
+}
+
+static int
+test_main_thread_exit(void) {
+	// Runs first, before anything initializes the allocator. The main thread of a child process allocates first and
+	// exits with pthread_exit, which releases its heap while the process goes on with another thread
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid < 0)
+		return test_fail("Fork failed");
+	if (!pid) {
+		// A child that hangs is ended by the signal
+		alarm(60);
+		for (int iblock = 0; iblock < 64; ++iblock) {
+			size_t size = (size_t)100 << (iblock % 12);
+			main_exit_block[iblock] = rpmalloc(size);
+			if (main_exit_block[iblock])
+				memset(main_exit_block[iblock], iblock, size);
+		}
+		static thread_arg targ;
+		targ.fn = main_exit_worker;
+		targ.arg = 0;
+		if (atexit(main_exit_handler) || !thread_run(&targ))
+			_exit(6);
+		thread_exit(0);
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) != pid)
+		return test_fail("Wait for child failed");
+	if (WIFEXITED(status) && (WEXITSTATUS(status) == 2))
+		return test_fail("Heap of the main thread not released when it exited");
+	if (!WIFEXITED(status) || WEXITSTATUS(status))
+		return test_fail("Process going on after the main thread exited failed");
+	printf("Main thread exit tests passed\n");
+	return 0;
+}
+#endif
+
+static void
+exit_heap_thread(void* arg) {
+	// Exits without finalizing the thread, the heap is released by the exit
+	void* block = rpmalloc(1000);
+	if (block)
+		atomic_fetch_add((atomic_int*)arg, 1);
+	rpfree(block);
+	thread_exit(0);
+}
+
+static int
+test_thread_exit_first(void) {
+	// Runs before anything initializes the allocator. The thread of the first allocation of the process exits. The
+	// threads after it, each given the thread pointer of the one before, release their heaps at exit all the same. Only
+	// the first may keep its heap, on Windows, where it is taken as the main thread
+	atomic_int allocated;
+	atomic_store(&allocated, 0);
+	for (int ithread = 0; ithread < 32; ++ithread) {
+		thread_arg targ;
+		targ.fn = exit_heap_thread;
+		targ.arg = &allocated;
+		uintptr_t thread = thread_run(&targ);
+		if (!thread)
+			return test_fail("Failed to start thread");
+		thread_join(thread);
+	}
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	rpmalloc_finalize();
+	if (atomic_load(&allocated) != 32)
+		return test_fail("Allocation failed");
+#if defined(_WIN32)
+	const size_t kept = 1;
+#else
+	const size_t kept = 0;
+#endif
+	if (stats.heap_count > kept)
+		return test_fail("Heap of an exited thread not released, after the first thread to allocate exited");
+	printf("Thread exit first tests passed\n");
+	return 0;
+}
+
 static int
 test_thread_initialize_first(void) {
-	// Runs first, before anything initializes the allocator. A thread initialize as the first call initializes the
-	// allocator and gives the thread one heap, where the initialization took a thread heap that the call replaced
+	// The allocator is finalized. A thread initialize as the first call initializes the allocator and gives the thread
+	// one heap, where the initialization took a thread heap that the call replaced. On Windows the heap of the first
+	// thread, which exited, is still in use
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&before);
 	rpmalloc_thread_initialize();
 	int initialized = (rpmalloc_initialize_config(0, 0) == RPMALLOC_ALREADY_INITIALIZED);
-	rpmalloc_global_statistics_t stats;
 	rpmalloc_global_statistics(&stats);
 	rpmalloc_finalize();
 	if (!initialized)
 		return test_fail("Thread initialize as the first call did not initialize the allocator");
-	if (stats.heap_count > 1)
+	if (stats.heap_count > (before.heap_count + 1))
 		return test_fail("Thread initialize as the first call took two heaps");
 	printf("Thread initialize first tests passed\n");
 	return 0;
@@ -4921,8 +5049,7 @@ test_initialize_after_finalize(void) {
 #if !RPMALLOC_TEST_OVERRIDE
 	// A heap acquire and a thread initialize after a finalize initialize the allocator again. They took a heap and
 	// left the allocator uninitialized, the next finalize doing nothing. The thread initializing the allocator again
-	// releases its heap at exit, it was taken as the main thread. The thread of the first initialization of the
-	// process, here the main thread, keeps its heap at exit
+	// releases its heap at exit, it was taken as the main thread
 	rpmalloc_config_t config = {0};
 	config.unmap_on_finalize = 1;
 	rpmalloc_initialize_config(0, &config);
@@ -11450,6 +11577,12 @@ test_run(int argc, char** argv) {
 		}
 	}
 #if !RPMALLOC_TEST_OVERRIDE
+#if TEST_MAIN_EXIT
+	if (test_main_thread_exit())
+		return -1;
+#endif
+	if (test_thread_exit_first())
+		return -1;
 	if (test_thread_initialize_first())
 		return -1;
 #endif

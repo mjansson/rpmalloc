@@ -169,10 +169,13 @@ twice when a first class heap released holding blocks became the heap of a threa
 thread freed its blocks. Fixed a crash at thread exit, and on Windows at process exit, after
 unloading a DLL or shared object with rpmalloc compiled in, which now releases its thread exit
 destructor, and the fiber local storage callback uses NTAPI as 32-bit Windows requires. Fixed a leak
-on macOS of the heap of every thread exiting without rpmalloc_thread_finalize. Fixed a thread
-initializing while another thread initialized the allocator taking a heap never released, and a
-racing rpmalloc_initialize_config writing the configuration being read. Fixed rpmalloc.h for
-compilers that define none of __clang__, __GNUC__ and _MSC_VER.
+on macOS of the heap of every thread exiting without rpmalloc_thread_finalize. Fixed the heaps of
+exiting threads never being released once the thread that initialized the allocator had exited, for
+the threads given its thread pointer, often every later thread one after another. Except on Windows
+the main thread now releases its heap too if it exits with pthread_exit. Fixed a thread initializing
+while another thread initialized the allocator taking a heap never released, and a racing
+rpmalloc_initialize_config writing the configuration being read. Fixed rpmalloc.h for compilers that
+define none of __clang__, __GNUC__ and _MSC_VER.
 
 Fixed aligned realloc of a null pointer with size zero and an alignment above 16 not allocating.
 Fixed malloc, realloc and the aligned functions returning a block of a few KiB for sizes close to
