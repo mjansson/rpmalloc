@@ -184,7 +184,9 @@ the threads given its thread pointer, often every later thread one after another
 the main thread now releases its heap too if it exits with pthread_exit. Fixed a thread initializing
 while another thread initialized the allocator taking a heap never released, and a racing
 rpmalloc_initialize_config writing the configuration being read. Fixed rpmalloc.h for compilers that
-define none of __clang__, __GNUC__ and _MSC_VER.
+define none of __clang__, __GNUC__ and _MSC_VER. Fixed MSVC x64 builds mapping every allocation
+above 1KiB as a huge block on processors without the LZCNT instruction, such as Intel before
+Haswell, and returning a small block there for sizes of 2PiB and more, which cannot be allocated.
 
 Fixed aligned realloc of a null pointer with size zero and an alignment above 16 not allocating.
 Fixed malloc, realloc and the aligned functions returning a block of a few KiB for sizes close to
