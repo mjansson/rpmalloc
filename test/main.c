@@ -782,6 +782,26 @@ test_reallocf(void) {
 			return test_fail("reallocf to a size of zero did not keep the block");
 		rpfree(block);
 
+		// An aligned block can start past the start of its block, with less space than the block size. One byte more
+		// than its usable size does not fit, though it can be below the block size
+		for (size_t alignment = 32; alignment <= (64 * 1024); alignment *= 2) {
+			for (size_t size = 1000; size <= 300000; size += size / 3) {
+				unsigned char* aligned = rpaligned_alloc(alignment, size);
+				if (!aligned || ((uintptr_t)aligned & (alignment - 1)))
+					return test_fail("Aligned allocation failed");
+				size_t usable = rpmalloc_usable_size(aligned);
+				memset(aligned, 0x5a, size);
+				aligned = functions[ifunc](aligned, usable + 1);
+				if (!aligned || (rpmalloc_usable_size(aligned) <= usable))
+					return test_fail("reallocf kept an aligned block the size does not fit in");
+				for (size_t ibyte = 0; ibyte < size; ++ibyte) {
+					if (aligned[ibyte] != 0x5a)
+						return test_fail("Data of an aligned block not preserved by reallocf");
+				}
+				rpfree(aligned);
+			}
+		}
+
 		void* huge = rpmalloc(huge_size);
 		if (!huge)
 			return test_fail("Huge allocation failed");
