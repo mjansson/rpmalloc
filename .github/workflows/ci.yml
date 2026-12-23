@@ -236,6 +236,17 @@ jobs:
             found=1; echo "::group::$b"; "$b"; echo "::endgroup::"
           done
           [ "$found" -eq 1 ] || { echo "no test binaries found"; exit 1; }
+      # Processors without LZCNT run it as a bit scan with another result and no error, and the runners all have it. The
+      # library must not use it, see most_significant_bit_index in rpmalloc.c. The size class takes the bit scan
+      - name: Check for instructions older processors lack
+        if: matrix.arch == 'x86-64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cl -nologo -std:c17 -experimental:c11atomics -O2 -Irpmalloc -c rpmalloc/rpmalloc.c -Fobaseline.obj
+          dumpbin -nologo -disasm baseline.obj > baseline.txt
+          grep -qw bsr baseline.txt
+          if grep -w lzcnt baseline.txt; then exit 1; fi
 
   # ---------------------------------------------------------------------------
   # Android: build with the modern unified NDK clang, run on an x86_64 emulator

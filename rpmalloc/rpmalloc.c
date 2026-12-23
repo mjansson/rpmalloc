@@ -482,28 +482,24 @@ typedef struct heap_statistics_t {
 ///
 //////
 
-static inline size_t
-rpmalloc_clz(uintptr_t x) {
+//! Index of the most significant bit set in a value other than zero. (N-1) ^ clz equals (N-1) - clz for clz below N,
+//  and compilers fold the xor into a bit scan (bsr) instead of a clz conversion and a subtract. MSVC takes the bit
+//  scan, not __lzcnt64: processors without LZCNT, such as Intel before Haswell, run that instruction as a bit scan,
+//  which gives the index and not the count of zeros above it
+static inline uint32_t
+most_significant_bit_index(uintptr_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+	unsigned long index;
 #if ARCH_64BIT
-#if defined(_MSC_VER) && !defined(__clang__)
-#if defined(_M_ARM64)
-	return (size_t)_CountLeadingZeros64(x);  // __lzcnt64 is x86-only
+	_BitScanReverse64(&index, x);
 #else
-	return (size_t)__lzcnt64(x);
+	_BitScanReverse(&index, (unsigned long)x);
 #endif
+	return (uint32_t)index;
+#elif ARCH_64BIT
+	return (uint32_t)(63 ^ __builtin_clzll(x));
 #else
-	return (size_t)__builtin_clzll(x);
-#endif
-#else
-#if defined(_MSC_VER) && !defined(__clang__)
-#if defined(_M_ARM64) || defined(_M_ARM)
-	return (size_t)_CountLeadingZeros((unsigned long)x);  // __lzcnt32 is x86-only
-#else
-	return (size_t)__lzcnt32(x);
-#endif
-#else
-	return (size_t)__builtin_clzl(x);
-#endif
+	return (uint32_t)(31 ^ __builtin_clzl(x));
 #endif
 }
 
@@ -1900,17 +1896,12 @@ get_size_class_tiny(size_t size) {
 
 //! Size class of a size above 64 granules (1024 bytes), smaller sizes take get_size_class_tiny. Each power of two
 //  range of granules has four classes, picked by the two bits below the most significant bit of the last granule
-//  index, the granule count minus one. (N-1) ^ clz equals (N-1) - clz for clz below N, and compilers fold the xor
-//  into a bit scan (bsr) instead of a clz conversion and a subtract. A class of SIZE_CLASS_COUNT or above is huge
+//  index, the granule count minus one. A class of SIZE_CLASS_COUNT or above is huge
 static inline uint32_t
 get_size_class(size_t size) {
 	rpmalloc_assert(size > (SMALL_GRANULARITY * 64), "Tiny size given to the size class of larger sizes");
 	uintptr_t last_granule = (size - 1) / SMALL_GRANULARITY;
-#if ARCH_64BIT
-	const uint32_t most_significant_bit = (uint32_t)(63 ^ rpmalloc_clz(last_granule));
-#else
-	const uint32_t most_significant_bit = (uint32_t)(31 ^ rpmalloc_clz(last_granule));
-#endif
+	const uint32_t most_significant_bit = most_significant_bit_index(last_granule);
 	const uint32_t subclass_bits = (last_granule >> (most_significant_bit - 2)) & 0x03;
 	const uint32_t class_idx = (uint32_t)((most_significant_bit << 2) + subclass_bits) + 41;
 	rpmalloc_assert((class_idx >= SIZE_CLASS_COUNT) || (global_size_class[class_idx].block_size >= size),
