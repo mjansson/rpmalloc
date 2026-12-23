@@ -47,7 +47,9 @@
 #else
 #include <sys/mman.h>
 #if defined(__linux__)
+#include <sys/personality.h>
 #include <sys/prctl.h>
+#include <sys/utsname.h>
 #include <sched.h>
 #endif
 #include <pthread.h>
@@ -7644,6 +7646,13 @@ test_fill_pages(unsigned char* block, size_t size, unsigned char seed) {
 		block[ofs] = (unsigned char)((ofs >> 12) + seed);
 }
 
+//! Map a page right after the address range reserved for a huge block, unless something is mapped there already
+static void*
+test_map_after(void* block) {
+	void* address = (void*)(((uintptr_t)block | (((uintptr_t)256 * 1024 * 1024) - 1)) + 1);
+	return mmap(address, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
 static int
 test_check_pages(const unsigned char* block, size_t size, unsigned char seed) {
 	for (size_t ofs = 0; ofs < size; ofs += 4096) {
@@ -7708,12 +7717,17 @@ test_huge_grow(void) {
 	if (!other || !block || !last)
 		return test_fail("Huge allocation failed");
 	test_fill_pages(block, 250 * mib, 1);
-	// Beyond the span size reserved for the block, the block cannot grow in place
+	// Beyond the span size reserved for the block it can only grow into free address range, which a page mapped after
+	// it takes
+	void* after = test_map_after(block);
 	long faults = test_minor_faults();
 	unsigned char* grown = rpmalloc_heap_realloc(heap, block, 300 * mib, 0);
 	faults = test_minor_faults() - faults;
+	munmap(after, 4096);
 	if (!grown)
 		return test_fail("Huge reallocation failed");
+	if (grown == block)
+		return test_fail("Huge block grown into mapped address range");
 	if (!test_check_pages(grown, 250 * mib, 1))
 		return test_fail("Data not preserved by huge block growth");
 	// Copying faults in every page of the new mapping, a remap none of the moved pages
@@ -7771,6 +7785,232 @@ test_huge_grow(void) {
 #endif
 	return 0;
 }
+
+#if defined(__linux__) && defined(MADV_DONTDUMP)
+#include <sys/resource.h>
+static atomic_int huge_split_stop;
+
+static size_t
+test_address_space_size(void) {
+	char statm[128] = {0};
+	int fd = open("/proc/self/statm", O_RDONLY);
+	ssize_t got = (fd < 0) ? 0 : read(fd, statm, sizeof(statm) - 1);
+	if (fd >= 0)
+		close(fd);
+	return (got > 0) ? ((size_t)strtoull(statm, 0, 10) * (size_t)sysconf(_SC_PAGESIZE)) : 0;
+}
+
+//! Maps memory while another thread fails to remap blocks, a page unmapped under it crashes or reads as zero
+static void
+huge_split_map_thread(void* arg) {
+	(void)sizeof(arg);
+	const size_t size = (size_t)512 * 1024 * 1024;
+	int failed = 0;
+	while (!atomic_load(&huge_split_stop) && !failed) {
+		volatile char* map =
+		    mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (map == MAP_FAILED)
+			continue;
+		for (size_t ofs = 0; ofs < size; ofs += size / 16)
+			map[ofs] = 42;
+		for (size_t ofs = 0; ofs < size; ofs += size / 16)
+			failed |= (map[ofs] != 42);
+		munmap((void*)map, size);
+	}
+	thread_exit((uintptr_t)failed);
+}
+#endif
+
+static int
+test_huge_split_grow(void) {
+#if defined(__linux__) && defined(MADV_DONTDUMP)
+	// The kernel refuses to remap a huge block whose mapping a program call on a part of it split, as excluding it from
+	// core dumps does, or that is locked in memory and would grow past the lock limit. The block is copied instead,
+	// keeping its content, and no remap target is left mapped. Decommit is disabled so the block has no reserved range
+	// to grow into in place
+	const size_t mib = 1024 * 1024;
+	rpmalloc_config_t config = {0};
+	config.disable_decommit = 1;
+	rpmalloc_initialize_config(0, &config);
+	struct rlimit saved;
+	getrlimit(RLIMIT_MEMLOCK, &saved);
+	struct rlimit limit = saved;
+	limit.rlim_cur = 8 * mib;
+	if ((limit.rlim_max == RLIM_INFINITY) || (limit.rlim_max >= limit.rlim_cur))
+		setrlimit(RLIMIT_MEMLOCK, &limit);
+	for (int locked = 0; locked < 2; ++locked) {
+		size_t mapped = 0;
+		for (int iloop = 0; iloop < 32; ++iloop) {
+			unsigned char* block = rpmalloc(5 * mib);
+			if (!block)
+				return test_fail("Huge allocation failed");
+			test_fill_pages(block, 5 * mib, (unsigned char)iloop);
+			if (locked) {
+				// Fails without the privilege or limit to lock that much, the block then moves
+				(void)!mlock(block, rpmalloc_usable_size(block));
+			} else {
+				uintptr_t part = ((uintptr_t)block + (2 * mib)) & ~(uintptr_t)(mib - 1);
+				if (madvise((void*)part, mib, MADV_DONTDUMP))
+					return test_fail("Failed to split huge block mapping");
+			}
+			errno = 0;
+			unsigned char* grown = rprealloc(block, 14 * mib);
+			if (!grown || errno)
+				return test_fail("Failed to grow a huge block the kernel does not remap");
+			if (!test_check_pages(grown, 5 * mib, (unsigned char)iloop))
+				return test_fail("Data not preserved by the growth of a huge block the kernel does not remap");
+			test_fill_pages(grown, 14 * mib, 7);
+			rpfree(grown);
+			// The next block does not grow into a cached mapping
+			rpmalloc_thread_trim();
+			if (!iloop)
+				mapped = test_address_space_size();
+		}
+		if (test_address_space_size() > (mapped + 64 * mib))
+			return test_fail("Address range left mapped by growing huge blocks the kernel does not remap");
+	}
+	setrlimit(RLIMIT_MEMLOCK, &saved);
+
+	// Up to Linux 6.16 a failing remap unmaps its target first, where another thread can then have mapped memory
+	atomic_store(&huge_split_stop, 0);
+	thread_arg targ;
+	targ.fn = huge_split_map_thread;
+	targ.arg = 0;
+	uintptr_t thread[2] = {thread_run(&targ), thread_run(&targ)};
+	for (int iloop = 0; iloop < 1000; ++iloop) {
+		unsigned char* block = rpmalloc(5 * mib);
+		if (!block)
+			return test_fail("Huge allocation failed");
+		madvise((void*)(((uintptr_t)block + (2 * mib)) & ~(uintptr_t)(mib - 1)), mib, MADV_DONTDUMP);
+		block = rprealloc(block, 14 * mib);
+		if (!block)
+			return test_fail("Failed to grow a huge block with a split mapping");
+		rpfree(block);
+		// The next block does not grow into a cached mapping, it is remapped too
+		rpmalloc_thread_trim();
+	}
+	atomic_store(&huge_split_stop, 1);
+	int failed = (thread_join(thread[0]) != 0);
+	failed |= (thread_join(thread[1]) != 0);
+	if (failed)
+		return test_fail("Memory another thread mapped unmapped by a failed remap");
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Huge split mapping grow tests passed\n");
+#endif
+	return 0;
+}
+
+#if defined(__linux__) && RPMALLOC_TEST_YIELD_POINTS && RPMALLOC_FIRST_CLASS_HEAPS
+extern atomic_int rpmalloc_test_remap_error;
+extern _Atomic(void*) rpmalloc_test_remap_page;
+
+//! Grow the middle one of three huge blocks of a heap, or without one of the thread, whose move fails with the error
+static int
+huge_move_fail(rpmalloc_heap_t* heap, int error, int lost) {
+	const size_t mib = 1024 * 1024;
+	unsigned char* block[3];
+	for (int iblock = 0; iblock < 3; ++iblock) {
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, 5 * mib) : rpmalloc(5 * mib);
+		if (!block[iblock])
+			return test_fail("Huge allocation failed");
+		test_fill_pages(block[iblock], 5 * mib, (unsigned char)iblock);
+	}
+	void* after = test_map_after(block[1]);
+	atomic_store(&rpmalloc_test_remap_page, 0);
+	atomic_store(&rpmalloc_test_remap_error, error);
+	errno = 0;
+	unsigned char* grown = heap ? rpmalloc_heap_realloc(heap, block[1], 300 * mib, 0) : rprealloc(block[1], 300 * mib);
+	int grown_error = errno;
+	munmap(after, 4096);
+	if (atomic_exchange(&rpmalloc_test_remap_error, 0))
+		return test_fail("Huge block not moved to grow");
+	if (!grown || grown_error)
+		return test_fail("Failed to grow a huge block after a failed move");
+	unsigned char* page = atomic_load(&rpmalloc_test_remap_page);
+	if (lost != (page != 0))
+		return test_fail("Target of a failed move taken as mapped or unmapped by the wrong error");
+	unsigned char resident;
+	if (page && mincore(page, 4096, &resident))
+		return test_fail("Memory another thread mapped unmapped by a failed move");
+	if (page)
+		munmap(page, 4096);
+	block[1] = grown;
+	for (int iblock = 0; iblock < 3; ++iblock) {
+		if (!test_check_pages(block[iblock], 5 * mib, (unsigned char)iblock))
+			return test_fail("Data not preserved by a failed move of a huge block");
+		if (heap)
+			rpmalloc_heap_free(heap, block[iblock]);
+		else
+			rpfree(block[iblock]);
+	}
+	rpmalloc_thread_trim();
+	return 0;
+}
+
+static int
+test_kernel_before_52(void) {
+	struct utsname name;
+	int major = 0;
+	int minor = 0;
+	return !uname(&name) && (sscanf(name.release, "%d.%d", &major, &minor) == 2) &&
+	       ((major < 5) || ((major == 5) && (minor < 2)));
+}
+
+static int
+test_huge_move_fail(void) {
+	// A move the kernel fails, as at the limit on the number of mappings, leaves the block where it was, in its huge
+	// block list, and the block is copied instead. The target is unmapped unless the kernel can have done so, when
+	// another thread can have mapped memory there. Before Linux 5.2 that is so at the limit too, tested with the
+	// kernel reporting an old version
+	const int error[3] = {ENOMEM, EFAULT, ENOMEM};
+	const unsigned long uname26 = 0x20000;
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	if (rpmalloc_config()->enable_huge_pages) {
+		rpmalloc_finalize();
+		printf("Huge move fail tests skipped\n");
+		return 0;
+	}
+	rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+	int persona = personality(0xffffffff);
+	const int old_kernel = test_kernel_before_52();
+	for (int itest = 0; itest < 3; ++itest) {
+		if ((itest == 2) && ((persona < 0) || (personality((unsigned long)persona | uname26) < 0)))
+			break;
+		// Emulated systems can report a version of their own
+		if ((itest == 2) && !test_kernel_before_52()) {
+			personality((unsigned long)persona);
+			break;
+		}
+		int failed = 0;
+		size_t mapped = 0;
+		for (int iloop = 0; (iloop < 8) && !failed; ++iloop) {
+			failed = huge_move_fail((iloop & 1) ? heap : 0, error[itest], itest || old_kernel);
+			if (iloop == 1)
+				mapped = test_address_space_size();
+		}
+		if (itest == 2)
+			personality((unsigned long)persona);
+		if (failed)
+			return -1;
+		if (test_address_space_size() > (mapped + 64 * 1024 * 1024))
+			return test_fail("Address range left mapped by failed moves of huge blocks");
+	}
+	rpmalloc_heap_free_all(heap);
+	rpmalloc_heap_release(heap);
+	rpmalloc_finalize();
+	printf("Huge move fail tests passed\n");
+	return 0;
+}
+#else
+static int
+test_huge_move_fail(void) {
+	return 0;
+}
+#endif
 
 static int
 test_custom_decommit_zero(void) {
@@ -11399,6 +11639,10 @@ test_run(int argc, char** argv) {
 	if (test_huge_remap_fail())
 		return -1;
 	if (test_huge_grow())
+		return -1;
+	if (test_huge_split_grow())
+		return -1;
+	if (test_huge_move_fail())
 		return -1;
 	if (test_orphan_pass_first_class())
 		return -1;
