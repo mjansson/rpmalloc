@@ -155,6 +155,30 @@ jobs:
             found=1; echo "::group::$b"; "$b"; echo "::endgroup::"
           done
           [ "$found" -eq 1 ] || { echo "no test binaries found"; exit 1; }
+      # Apple clang's machine outliner moves parts of the functions it takes for cold into functions they then call,
+      # which slowed down the free fast path. The allocation and free entry points must not call an outlined function,
+      # see NO_OUTLINE in rpmalloc.c
+      - name: Check the entry points for outlined calls
+        run: |
+          set -euo pipefail
+          for defines in "" "-DRPMALLOC_FIRST_CLASS_HEAPS=1"; do
+            clang -O3 $defines -Irpmalloc -S rpmalloc/rpmalloc.c -o rpmalloc.s
+            grep -q '^_rpfree:' rpmalloc.s
+            awk '/^_[A-Za-z0-9_]+:/ { name = $1 }
+              $1 ~ /^bl?$/ && $2 ~ /^_OUTLINED_FUNCTION/ &&
+              name ~ /^_(rp)?(malloc|calloc|realloc):|^_(rp|c|v)?free(_[a-z_]+)?:|^__Z(nw|na|dl|da)|^_rpmalloc_heap_(alloc|free):/ {
+                print name
+              }' rpmalloc.s | sort | uniq -c > outlined.txt
+            [ ! -s outlined.txt ] || { cat outlined.txt; exit 1; }
+          done
+          # ThinLTO inlines them into other files, unless they call a static function with an explicit section
+          printf '%s\n' '#include <rpmalloc.h>' 'void* volatile sink;' \
+            '__attribute__((noinline)) void pair(void) { sink = rpmalloc(64); rpfree(sink); }' \
+            'int main(void) { pair(); return 0; }' > pair.c
+          clang -O3 -flto=thin -DENABLE_OVERRIDE=0 -Irpmalloc rpmalloc/rpmalloc.c pair.c -o pair
+          otool -tV pair | awk '/^_[A-Za-z0-9_]+:/ { name = $1 } name == "_pair:"' > pair.txt
+          grep -q '^_pair:' pair.txt
+          if grep -E '_rp(malloc|free)$' pair.txt; then exit 1; fi
 
   # ---------------------------------------------------------------------------
   # macOS sanitizers (ASAN+UBSAN)
