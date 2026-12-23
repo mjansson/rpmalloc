@@ -84,6 +84,29 @@ static void
 test_initialize(void);
 
 int
+test_stack_moved(int first);
+
+//! Check if the stack of the caller is at another depth than at the first call
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+int
+test_stack_moved(int first) {
+	static uintptr_t frame;
+#if defined(_MSC_VER) && !defined(__clang__)
+	volatile char local = 0;
+	uintptr_t current = (uintptr_t)&local;
+#else
+	uintptr_t current = (uintptr_t)__builtin_frame_address(0);
+#endif
+	if (first)
+		frame = current;
+	return (current != frame);
+}
+
+int
 test_fail_cb(const char* reason, const char* file, int line) {
 	fprintf(stderr, "FAIL: %s @ %s:%d\n", reason, file, line);
 	fflush(stderr);
@@ -8482,6 +8505,435 @@ test_huge_remap_fail(void) {
 }
 
 #if defined(__linux__)
+//! Limit the resource to the address space in use plus the given room
+static int
+test_limit_address_space(int resource, size_t room) {
+	char statm[128] = {0};
+	int fd = open("/proc/self/statm", O_RDONLY);
+	ssize_t got = (fd < 0) ? 0 : read(fd, statm, sizeof(statm) - 1);
+	if (fd >= 0)
+		close(fd);
+	struct rlimit limit;
+	if ((got <= 0) || getrlimit(resource, &limit))
+		return -1;
+	limit.rlim_cur = (rlim_t)(strtoull(statm, 0, 10) * (unsigned long long)sysconf(_SC_PAGESIZE)) + room;
+	return setrlimit(resource, &limit);
+}
+#endif
+
+#if defined(__linux__)
+//! Limit the data size to the current one plus the given room
+static int
+test_limit_data_size(size_t room) {
+	char status[4096] = {0};
+	int fd = open("/proc/self/status", O_RDONLY);
+	ssize_t got = (fd < 0) ? 0 : read(fd, status, sizeof(status) - 1);
+	if (fd >= 0)
+		close(fd);
+	const char* data = (got > 0) ? strstr(status, "VmData:") : 0;
+	struct rlimit limit;
+	if (!data || getrlimit(RLIMIT_DATA, &limit))
+		return -1;
+	limit.rlim_cur = (rlim_t)(strtoull(data + 7, 0, 10) * 1024) + room;
+	return setrlimit(RLIMIT_DATA, &limit);
+}
+
+static atomic_int reserve_limit_started;
+static atomic_int reserve_limit_go;
+static atomic_int reserve_limit_failed;
+
+static void
+reserve_limit_thread(void* arg) {
+	// Threads allocating a huge block have a heap already, they would take turns in mapping it
+	if ((size_t)arg > (1024 * 1024))
+		rpfree(rpmalloc(16));
+	atomic_fetch_add(&reserve_limit_started, 1);
+	while (!atomic_load(&reserve_limit_go))
+		thread_yield();
+	errno = 0;
+	void* block = rpmalloc((size_t)arg);
+	if (!block || errno)
+		atomic_fetch_add(&reserve_limit_failed, 1);
+	rpfree(block);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+#if RPMALLOC_TEST_YIELD_POINTS
+extern atomic_uint rpmalloc_test_huge_unmap_delay_ms;
+extern atomic_uint rpmalloc_test_huge_unmap_wait_ms;
+#endif
+
+//! Threads allocate, all at once, under a limit that the cached huge mappings use up, set the given
+//  size below what is mapped. The cached blocks were written, so unmapping them takes a while, which a thread whose map
+//  fails meanwhile must wait for. With idle they were cached for long enough to be unmapped by the first look at the
+//  cache
+static int
+reserve_limit_threads(int thread_count, size_t size, size_t below, int cached_count, size_t cached_size, int idle) {
+	struct rlimit saved;
+	if (getrlimit(RLIMIT_AS, &saved) || (saved.rlim_cur != RLIM_INFINITY))
+		return 0;
+	// No heap of an earlier thread is left, except with the override
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	rpmalloc_initialize_config(0, &config);
+	uintptr_t thread[8];
+	thread_arg targ;
+	targ.fn = reserve_limit_thread;
+	targ.arg = (void*)size;
+	atomic_store(&reserve_limit_started, 0);
+	atomic_store(&reserve_limit_go, 0);
+	atomic_store(&reserve_limit_failed, 0);
+	for (int ithread = 0; ithread < thread_count; ++ithread)
+		thread[ithread] = thread_run(&targ);
+	while (atomic_load(&reserve_limit_started) < thread_count)
+		thread_sleep(1);
+	void* block[16];
+	for (int iblock = 0; iblock < cached_count; ++iblock) {
+		block[iblock] = rpmalloc(cached_size - 256);
+		memset(block[iblock], 0x5a, cached_size - 256);
+	}
+	for (int iblock = 0; iblock < cached_count; ++iblock)
+		rpfree(block[iblock]);
+	if (idle) {
+		// Mappings cached for a second are unmapped by the first thread to look at the cache, outside its lock, and the
+		// others find it empty
+		thread_sleep(1100);
+#if RPMALLOC_TEST_YIELD_POINTS
+		atomic_store(&rpmalloc_test_huge_unmap_wait_ms, 10000);
+		atomic_store(&rpmalloc_test_huge_unmap_delay_ms, 100);
+#endif
+	}
+	int limited = !test_limit_address_space(RLIMIT_AS, 0 - below);
+	atomic_store(&reserve_limit_go, 1);
+	for (int ithread = 0; ithread < thread_count; ++ithread)
+		thread_join(thread[ithread]);
+	setrlimit(RLIMIT_AS, &saved);
+#if RPMALLOC_TEST_YIELD_POINTS
+	atomic_store(&rpmalloc_test_huge_unmap_wait_ms, 200);
+	atomic_store(&rpmalloc_test_huge_unmap_delay_ms, 0);
+#endif
+	rpmalloc_finalize();
+	if (!limited)
+		return test_fail("Failed to set limit");
+	if (atomic_load(&reserve_limit_failed))
+		return test_fail("Cached huge mappings failed the first allocations of threads under a limit");
+	return 0;
+}
+
+static void* reserve_limit_kept[3];
+static int reserve_limit_kept_count;
+static int reserve_limit_tries;
+static int reserve_limit_moved;
+
+//! Free a block the program can do without and ask for another try
+static int
+reserve_limit_map_fail(size_t size) {
+	(void)sizeof(size);
+	// Many tries first, as while waiting for another process to free memory
+	reserve_limit_moved |= test_stack_moved(reserve_limit_tries == 0);
+	if (++reserve_limit_tries < 100)
+		return 1;
+	if (!reserve_limit_kept_count)
+		return 0;
+	rpfree(reserve_limit_kept[--reserve_limit_kept_count]);
+	return 1;
+}
+
+//! A map fails under a limit, and the map fail callback frees huge blocks. They end up in the cache, which is unmapped
+//  for each try
+static int
+reserve_limit_callback(void) {
+	const size_t mib = 1024 * 1024;
+	struct rlimit saved;
+	if (getrlimit(RLIMIT_AS, &saved) || (saved.rlim_cur != RLIM_INFINITY))
+		return 0;
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.map_fail_callback = reserve_limit_map_fail;
+	rpmalloc_initialize(&memory_interface);
+	rpfree(rpmalloc(16));
+	reserve_limit_kept_count = 0;
+	reserve_limit_tries = 0;
+	reserve_limit_moved = 0;
+	for (int iblock = 0; iblock < 3; ++iblock) {
+		reserve_limit_kept[iblock] = rpmalloc(300 * mib);
+		reserve_limit_kept_count += (reserve_limit_kept[iblock] != 0);
+	}
+	int failed = (reserve_limit_kept_count != 3) || test_limit_address_space(RLIMIT_AS, 16 * mib);
+	void* block = failed ? 0 : rpmalloc(500 * mib);
+	setrlimit(RLIMIT_AS, &saved);
+	rpfree(block);
+	while (reserve_limit_kept_count)
+		rpfree(reserve_limit_kept[--reserve_limit_kept_count]);
+	rpmalloc_finalize();
+	if (reserve_limit_moved)
+		return test_fail("Each try the map fail callback asks for uses more stack");
+	return (failed || !block) ? test_fail("Blocks freed by the map fail callback did not make room for the map") : 0;
+}
+
+//! The mappings are reserve only, the limit is reached by the commit of a page or block and not by its map
+static int
+reserve_limit_commit(void) {
+	const size_t mib = 1024 * 1024;
+	struct rlimit saved;
+	if (getrlimit(RLIMIT_DATA, &saved) || (saved.rlim_cur != RLIM_INFINITY))
+		return 0;
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	config.reserve_only = 1;
+	rpmalloc_initialize_config(0, &config);
+	int failed = 0;
+	if (rpmalloc_config()->reserve_only) {
+		void* block[8];
+		for (int iblock = 0; iblock < 8; ++iblock)
+			block[iblock] = rpmalloc(32 * mib);
+		for (int iblock = 0; iblock < 8; ++iblock)
+			rpfree(block[iblock]);
+		failed = test_limit_data_size(65536);
+		errno = 0;
+		block[0] = rpmalloc(200000);
+		block[1] = rpmalloc(40 * mib);
+		failed |= !block[0] || !block[1] || errno;
+		setrlimit(RLIMIT_DATA, &saved);
+		rpfree(block[0]);
+		rpfree(block[1]);
+	}
+	rpmalloc_finalize();
+	memset(&config, 0, sizeof(config));
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	return failed ? test_fail("Cached huge mappings failed a commit under a limit") : 0;
+}
+#endif
+
+#if defined(__linux__)
+static void* reserve_limit_grown;
+
+static void
+reserve_limit_grow_thread(void* arg) {
+	(void)sizeof(arg);
+	while (!atomic_load(&reserve_limit_go))
+		thread_yield();
+	reserve_limit_grown = rprealloc(reserve_limit_grown, 104 * 1024 * 1024);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+#endif
+
+#if defined(__linux__) && RPMALLOC_TEST_YIELD_POINTS
+static void
+reserve_limit_trim_thread(void* arg) {
+	void* block = rpmalloc(50 * 1024 * 1024);
+	atomic_fetch_add(&reserve_limit_started, 1);
+	while (!atomic_load(&reserve_limit_go))
+		thread_yield();
+	// Grows in place. More live memory lowers what the cache may hold, and the cached mapping is taken out to be
+	// trimmed
+	block = rprealloc(block, 253 * 1024 * 1024);
+	rpfree(block);
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)arg);
+}
+
+static void
+reserve_limit_wait_thread(void* arg) {
+	rpfree(rpmalloc(16));
+	atomic_fetch_add(&reserve_limit_started, 1);
+	while (atomic_load(&reserve_limit_go) < 2)
+		thread_yield();
+	// Large enough for a span or huge block of its own
+	void* block = rpmalloc((4 * 1024 * 1024) - 256);
+	if (!block)
+		atomic_fetch_add(&reserve_limit_failed, 1);
+	rpfree(block);
+	rpmalloc_thread_finalize();
+	thread_exit((uintptr_t)arg);
+}
+
+//! Returns 1 if the mapping was not trimmed, as after a stall for a second, when the cache unmaps it as unused
+static int
+reserve_limit_trim(void) {
+	// Two threads out of memory wait for a cached mapping another thread took out to trim it. The mapping goes back
+	// into the cache with its address range. One of the two takes it out again to unmap it, and the other waits for
+	// that too
+	const size_t mib = 1024 * 1024;
+	struct rlimit saved;
+	if (getrlimit(RLIMIT_AS, &saved) || (saved.rlim_cur != RLIM_INFINITY))
+		return 0;
+	rpmalloc_initialize(0);
+	rpfree(rpmalloc(16));
+	rpmalloc_thread_trim();
+	atomic_store(&reserve_limit_started, 0);
+	atomic_store(&reserve_limit_go, 0);
+	atomic_store(&reserve_limit_failed, 0);
+	void* cached = rpmalloc(257 * mib);
+	if (cached)
+		memset(cached, 1, 58 * mib);
+	rpfree(cached);
+	void* live = rpmalloc(20 * mib);
+	thread_arg targ[3];
+	uintptr_t thread[3];
+	for (int ithread = 0; ithread < 3; ++ithread) {
+		targ[ithread].fn = ithread ? reserve_limit_wait_thread : reserve_limit_trim_thread;
+		targ[ithread].arg = 0;
+		thread[ithread] = thread_run(&targ[ithread]);
+		while (atomic_load(&reserve_limit_started) <= ithread)
+			thread_sleep(1);
+	}
+	atomic_store(&rpmalloc_test_huge_unmap_wait_ms, 10000);
+	atomic_store(&rpmalloc_test_huge_unmap_delay_ms, 200);
+	int limited = !test_limit_address_space(RLIMIT_AS, 100 * mib);
+	atomic_store(&reserve_limit_go, 1);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_huge_unmap_delay_ms) && (iwait < 2000); ++iwait)
+		thread_sleep(1);
+	int trimmed = !atomic_load(&rpmalloc_test_huge_unmap_delay_ms);
+	if (!trimmed)
+		setrlimit(RLIMIT_AS, &saved);
+	// Of the unmap by the first of the two
+	atomic_store(&rpmalloc_test_huge_unmap_delay_ms, 100);
+	atomic_store(&reserve_limit_go, 2);
+	thread_join(thread[1]);
+	thread_join(thread[2]);
+	setrlimit(RLIMIT_AS, &saved);
+	thread_join(thread[0]);
+	atomic_store(&rpmalloc_test_huge_unmap_wait_ms, 200);
+	atomic_store(&rpmalloc_test_huge_unmap_delay_ms, 0);
+	rpfree(live);
+	rpmalloc_finalize();
+	if (!limited)
+		return test_fail("Failed to set limit");
+	if (!trimmed)
+		return 1;
+	if (atomic_load(&reserve_limit_failed))
+		return test_fail("Cached mapping trimmed by another thread failed an allocation under a limit");
+	return 0;
+}
+#endif
+
+static int
+test_huge_reserve_limit(void) {
+#if defined(__linux__)
+	// Huge blocks reserve address range past their end, up to the next multiple of the 256MiB span size. Under a limit
+	// charging the range, set after the allocator is initialized, they must not: the limit leaves room for 4GiB, which
+	// 16 blocks would use up
+	static void* block[256];
+	const int resource[2] = {RLIMIT_AS, RLIMIT_DATA};
+	const size_t mib = 1024 * 1024;
+	// The block ends on a huge page boundary, transparent huge pages do not keep it from reserving
+	const size_t size = (4 * mib) - 256;
+	rpmalloc_initialize(0);
+	int disable_decommit = rpmalloc_config()->disable_decommit;
+	rpmalloc_finalize();
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+	// The sanitizers map memory of their own, which fails under the limit
+	disable_decommit = 1;
+#endif
+	if (disable_decommit) {
+		printf("Huge reserve limit tests skipped\n");
+		return 0;
+	}
+	for (int itest = 0; itest < 2; ++itest) {
+		struct rlimit saved;
+		if (getrlimit(resource[itest], &saved) || (saved.rlim_cur != RLIM_INFINITY)) {
+			printf("Huge reserve limit test %d skipped (limited)\n", itest);
+			continue;
+		}
+		rpmalloc_initialize(0);
+		// Map the heap and span of the thread before the limit is set
+		rpfree(rpmalloc(16));
+		if (test_limit_address_space(resource[itest], 4096 * mib))
+			return test_fail("Failed to set limit");
+		size_t count = 0;
+		while ((count < 256) && ((block[count] = rpmalloc(size)) != 0))
+			++count;
+		setrlimit(resource[itest], &saved);
+		for (size_t iblock = 0; iblock < count; ++iblock)
+			rpfree(block[iblock]);
+		if (count < 256)
+			return test_fail("Huge blocks reserved the address range a resource limit allows");
+		rpmalloc_thread_trim();
+
+		// The cached mappings of blocks freed before the limit is set hold the range they reserved. They are unmapped
+		// for a map the limit has no room for otherwise
+		for (size_t iblock = 0; iblock < 16; ++iblock)
+			block[iblock] = rpmalloc(size);
+		for (size_t iblock = 0; iblock < 16; ++iblock)
+			rpfree(block[iblock]);
+		if (test_limit_address_space(resource[itest], 64 * mib))
+			return test_fail("Failed to set limit");
+		block[0] = rpmalloc(300 * mib);
+		setrlimit(resource[itest], &saved);
+		if (!block[0])
+			return test_fail("Cached huge mappings kept while a resource limit failed an allocation");
+		rpfree(block[0]);
+		rpmalloc_thread_trim();
+
+		// A reallocation asks for more than the size, for further growth, but does with the size if there is no room.
+		// The block is allocated under a limit, so it has no range to grow into in place, and the maps need the span
+		// size on top for the alignment
+		if (test_limit_address_space(resource[itest], 4096 * mib))
+			return test_fail("Failed to set limit");
+		unsigned char* grown = rpmalloc(100 * mib);
+		if (!grown || test_limit_address_space(resource[itest], (256 + 120) * mib))
+			return test_fail("Failed to set limit");
+		memset(grown, 0x5a, mib);
+		errno = 0;
+		grown = rprealloc(grown, 104 * mib);
+		int grown_error = errno;
+		setrlimit(resource[itest], &saved);
+		if (!grown)
+			return test_fail("Reallocation failed with room for the size but not for the extra for further growth");
+		if ((grown[0] != 0x5a) || (grown[mib - 1] != 0x5a))
+			return test_fail("Reallocation lost the block content");
+		if (grown_error)
+			return test_fail("Reallocation that succeeded changed errno");
+		rpfree(grown);
+		rpmalloc_thread_trim();
+
+		// The same by a thread whose first call it is, which has no heap yet
+		if (test_limit_address_space(resource[itest], 4096 * mib))
+			return test_fail("Failed to set limit");
+		reserve_limit_grown = rpmalloc(100 * mib);
+		thread_arg targ;
+		targ.fn = reserve_limit_grow_thread;
+		targ.arg = 0;
+		atomic_store(&reserve_limit_go, 0);
+		uintptr_t thread = thread_run(&targ);
+		int limited = reserve_limit_grown && !test_limit_address_space(resource[itest], (256 + 120) * mib);
+		atomic_store(&reserve_limit_go, 1);
+		thread_join(thread);
+		setrlimit(resource[itest], &saved);
+		if (!limited)
+			return test_fail("Failed to set limit");
+		if (!reserve_limit_grown)
+			return test_fail("Reallocation by a thread without a heap failed with room for the size");
+		rpfree(reserve_limit_grown);
+		rpmalloc_finalize();
+	}
+	// Each cached mapping takes 256MiB of address range. The block of 300MiB fits in none, and mapping it takes 556MiB
+	// until the map is aligned
+	if (reserve_limit_threads(6, 64, 0, 16, 4 * mib, 0) ||
+	    reserve_limit_threads(2, 300 * mib, 700 * mib, 8, 16 * mib, 0) ||
+	    reserve_limit_threads(6, 64, 0, 16, 4 * mib, 1) || reserve_limit_threads(8, 3 * mib, 0, 16, 4 * mib, 1) ||
+	    reserve_limit_commit() || reserve_limit_callback())
+		return -1;
+#if RPMALLOC_TEST_YIELD_POINTS
+	int trimmed = 1;
+	for (int iround = 0; (iround < 5) && (trimmed > 0); ++iround)
+		trimmed = reserve_limit_trim();
+	if (trimmed)
+		return (trimmed < 0) ? -1 : test_fail("Cached mapping not trimmed for a block growing in place");
+#endif
+	printf("Huge reserve limit tests passed\n");
+#endif
+	return 0;
+}
+
+#if defined(__linux__)
 static long
 test_minor_faults(void) {
 	struct rusage usage;
@@ -13264,6 +13716,276 @@ test_orphan_collect(void) {
 	return 0;
 }
 
+#if !RPMALLOC_TEST_OVERRIDE && ENABLE_STATISTICS
+extern atomic_size_t rpmalloc_test_commit_limit;
+
+//! A commit fails, under a limit as the commit limit of Windows, while free pages are committed no heap uses: the ones
+//  a thread heap gave up, or with exited those of a thread that exited. They are given back, and the commit succeeds
+static int
+commit_limit_release(int exited) {
+	const size_t mib = 1024 * 1024;
+	test_initialize_unmapped();
+	if (rpmalloc_config()->disable_decommit) {
+		rpmalloc_finalize();
+		return 0;
+	}
+	orphan_delay_begin(60000);
+	static orphan_worker_t producer, free_other;
+	orphan_worker_start(&free_other);
+	orphan_worker_start(&producer);
+	orphan_worker_run(exited ? &producer : &free_other, orphan_step_share_alloc, 0);
+	orphan_worker_stop(&producer);
+	orphan_worker_run(&free_other, orphan_step_share_free, 0);
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	atomic_store(&rpmalloc_test_commit_limit, stats.active + (4 * mib));
+	errno = 0;
+	void* block = rpmalloc(12 * mib);
+	int error = errno;
+	atomic_store(&rpmalloc_test_commit_limit, 0);
+	int failed = !block;
+	rpfree(block);
+	orphan_worker_stop(&free_other);
+	orphan_delay_end();
+	rpmalloc_finalize();
+	if (failed)
+		return test_fail(exited ? "Commit failed with free pages of exited threads committed" :
+		                          "Commit failed with shared free pages committed");
+	return error ? test_fail("Commit that succeeded after giving back memory changed errno") : 0;
+}
+
+static atomic_int commit_limit_ready;
+static atomic_int commit_limit_go;
+static atomic_int commit_limit_reports;
+
+static int
+commit_limit_report(size_t size) {
+	(void)sizeof(size);
+	atomic_fetch_add(&commit_limit_reports, 1);
+	return 0;
+}
+
+//! Initialize with failures counted instead of asserting, and set the limit to what is committed and room bytes
+static void
+commit_limit_initialize(void) {
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.map_fail_callback = commit_limit_report;
+	rpmalloc_initialize(&memory_interface);
+	atomic_store(&commit_limit_reports, 0);
+}
+
+static void
+commit_limit_set(size_t room) {
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	atomic_store(&rpmalloc_test_commit_limit, stats.active + room);
+}
+
+static void
+commit_limit_thread(void* arg) {
+	rpfree(rpmalloc(16));
+	atomic_fetch_add(&commit_limit_ready, 1);
+	while (!atomic_load(&commit_limit_go))
+		thread_yield();
+	void* block = rpmalloc((size_t)(uintptr_t)arg);
+	atomic_fetch_sub(&commit_limit_ready, 1);
+	// Keep the block until every thread has its own
+	while (atomic_load(&commit_limit_ready))
+		thread_yield();
+	rpfree(block);
+	rpmalloc_thread_finalize();
+	thread_exit(block ? 0 : 1);
+}
+
+//! Threads commit at once more than there is room for, while the shared free pages hold enough for all of them. The
+//  first takes all those pages, and the others wait for it to give them back
+static int
+commit_limit_together(void) {
+	const size_t mib = 1024 * 1024;
+	static void* block[2000];
+	int failed = 0;
+	for (int iround = 0; (iround < 10) && !failed; ++iround) {
+		commit_limit_initialize();
+		for (int iblock = 0; iblock < 2000; ++iblock)
+			block[iblock] = rpmalloc(60000);
+		for (int iblock = 0; iblock < 2000; ++iblock)
+			rpfree(block[iblock]);
+		uintptr_t thread[4];
+		thread_arg targ;
+		targ.fn = commit_limit_thread;
+		targ.arg = (void*)(uintptr_t)(12 * mib);
+		atomic_store(&commit_limit_ready, 0);
+		atomic_store(&commit_limit_go, 0);
+		for (int ithread = 0; ithread < 4; ++ithread)
+			thread[ithread] = thread_run(&targ);
+		while (atomic_load(&commit_limit_ready) < 4)
+			thread_sleep(1);
+		commit_limit_set(4 * mib);
+		atomic_store(&commit_limit_go, 1);
+		for (int ithread = 0; ithread < 4; ++ithread)
+			failed |= (thread_join(thread[ithread]) != 0);
+		atomic_store(&rpmalloc_test_commit_limit, 0);
+		rpmalloc_finalize();
+	}
+	return failed ? test_fail("Commit failed while another thread gave back memory") : 0;
+}
+
+//! Check if huge blocks can grow in place by more than their size, which they cannot under a limit on the address space
+//  or data size, for one
+static int
+test_huge_range(void) {
+	const size_t mib = 1024 * 1024;
+	void* block = rpmalloc(100 * mib);
+	void* grown = block ? rpaligned_realloc(block, 16, 240 * mib, 0, RPMALLOC_GROW_OR_FAIL) : 0;
+	rpfree(block);
+	rpmalloc_thread_trim();
+	return grown != 0;
+}
+
+//! A reallocation that succeeds with the size asked for, but not with the extra for further growth, reports nothing
+static int
+commit_limit_quiet(void) {
+	const size_t mib = 1024 * 1024;
+	const size_t size[2][3] = {{100 * mib, 104 * mib, 20 * mib}, {250 * mib, 260 * mib, 300 * mib}};
+	int failed = 0;
+	for (int itest = 0; itest < 2; ++itest) {
+		commit_limit_initialize();
+		if (!itest && !test_huge_range()) {
+			rpmalloc_finalize();
+			continue;
+		}
+		atomic_store(&commit_limit_reports, 0);
+		void* block = rpmalloc(size[itest][0]);
+		commit_limit_set(size[itest][2]);
+		errno = 0;
+		void* grown = block ? rprealloc(block, size[itest][1]) : 0;
+		failed |= !grown || errno || atomic_load(&commit_limit_reports);
+		atomic_store(&rpmalloc_test_commit_limit, 0);
+		if (!itest) {
+			// One that only grows in place, and cannot, is reported
+			commit_limit_set(mib);
+			failed |= (rpaligned_realloc(grown, 16, 230 * mib, 0, RPMALLOC_GROW_OR_FAIL) != 0);
+			failed |= !atomic_load(&commit_limit_reports);
+		}
+		atomic_store(&rpmalloc_test_commit_limit, 0);
+		rpfree(grown);
+		rpmalloc_finalize();
+	}
+	return failed ? test_fail("Reallocation that succeeded reported a failed commit") : 0;
+}
+
+#define COMMIT_LIMIT_TRIES 100
+static int commit_limit_moved;
+
+//! Ask for another try many times over, until there is room, as while waiting for another thread to free memory
+static int
+commit_limit_retry(size_t size) {
+	(void)sizeof(size);
+	const int tries = atomic_fetch_add(&commit_limit_reports, 1);
+	commit_limit_moved |= test_stack_moved(tries == 0);
+	if (tries == COMMIT_LIMIT_TRIES)
+		atomic_store(&rpmalloc_test_commit_limit, 0);
+	return tries <= COMMIT_LIMIT_TRIES;
+}
+
+static int
+commit_limit_callback(void) {
+	const size_t mib = 1024 * 1024;
+	rpmalloc_interface_t memory_interface = {0};
+	memory_interface.map_fail_callback = commit_limit_retry;
+	rpmalloc_initialize(&memory_interface);
+	rpfree(rpmalloc(16));
+	atomic_store(&commit_limit_reports, 0);
+	commit_limit_moved = 0;
+	commit_limit_set(4 * mib);
+	errno = 0;
+	void* block = rpmalloc(10 * mib);
+	int failed = !block || errno || (atomic_load(&commit_limit_reports) != (COMMIT_LIMIT_TRIES + 1));
+	atomic_store(&rpmalloc_test_commit_limit, 0);
+	rpfree(block);
+	rpmalloc_finalize();
+	if (commit_limit_moved)
+		return test_fail("Each try the map fail callback asks for uses more stack");
+	return failed ? test_fail("Commit not tried again for as long as the map fail callback asked for it") : 0;
+}
+
+#if RPMALLOC_TEST_YIELD_POINTS
+extern atomic_uint rpmalloc_test_huge_unmap_delay_ms;
+extern atomic_uint rpmalloc_test_huge_unmap_wait_ms;
+
+//! Allocate while another thread has the memory of the cache: a cached mapping it cannot commit enough of, unmapped
+//  after a delay, or with shrink one it needs less of and decommits the rest. The allocation waits for that, or with a
+//  wait shorter than the delay fails once that is over
+static int
+commit_limit_wait(int shrink, unsigned int delay_ms, unsigned int wait_ms, int expect) {
+	const size_t mib = 1024 * 1024;
+	commit_limit_initialize();
+	rpfree(rpmalloc(16));
+	atomic_store(&commit_limit_ready, 0);
+	atomic_store(&commit_limit_go, 0);
+	thread_arg targ;
+	targ.fn = commit_limit_thread;
+	targ.arg = (void*)(uintptr_t)((shrink ? 120 : 100) * mib);
+	uintptr_t thread = thread_run(&targ);
+	while (!atomic_load(&commit_limit_ready))
+		thread_sleep(1);
+	rpfree(rpmalloc((shrink ? 290 : 60) * mib));
+	commit_limit_set(4 * mib);
+	atomic_store(&rpmalloc_test_huge_unmap_wait_ms, wait_ms);
+	atomic_store(&rpmalloc_test_huge_unmap_delay_ms, delay_ms);
+	atomic_store(&commit_limit_go, 1);
+	for (int iwait = 0; atomic_load(&rpmalloc_test_huge_unmap_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
+	int held = !atomic_load(&rpmalloc_test_huge_unmap_delay_ms);
+	void* block = rpmalloc(10 * mib);
+	int waited = !atomic_load(&commit_limit_ready);
+	thread_join(thread);
+	atomic_store(&rpmalloc_test_commit_limit, 0);
+	atomic_store(&rpmalloc_test_huge_unmap_wait_ms, 200);
+	atomic_store(&rpmalloc_test_huge_unmap_delay_ms, 0);
+	int allocated = (block != 0);
+	rpfree(block);
+	rpmalloc_finalize();
+	if (!held)
+		return test_fail("Cached mapping not taken to commit more of it");
+	if (allocated != expect)
+		return test_fail(expect ? "Commit failed while another thread held a cached mapping" :
+		                          "Commit succeeded without the memory of a cached mapping");
+	return (!expect && waited) ? test_fail("Failed commit waited without a bound for another thread") : 0;
+}
+#endif
+
+static int
+test_commit_limit(void) {
+#if defined(PAGE_SHARE_DELAY_MS) && !PAGE_SHARE_DELAY_MS
+	const int shares = 0;
+#else
+	const int shares = 1;
+#endif
+	if ((shares && commit_limit_release(0)) || commit_limit_release(1))
+		return -1;
+	rpmalloc_initialize(0);
+	const int disable_decommit = rpmalloc_config()->disable_decommit;
+	rpmalloc_finalize();
+	if (!disable_decommit) {
+		if ((shares && commit_limit_together()) || commit_limit_quiet() || commit_limit_callback())
+			return -1;
+#if RPMALLOC_TEST_YIELD_POINTS && !defined(HUGE_CACHE_SLOT_COUNT)
+		if (commit_limit_wait(0, 200, 10000, 1) || commit_limit_wait(1, 200, 10000, 1) ||
+		    commit_limit_wait(0, 2000, 50, 0))
+			return -1;
+#endif
+	}
+	printf("Commit limit tests passed\n");
+	return 0;
+}
+#else
+static int
+test_commit_limit(void) {
+	return 0;
+}
+#endif
+
 static int
 test_orphan_race(void) {
 	// The concurrent pending page test with the orphan delay at zero. Each heap release orphans the heaps released
@@ -13408,6 +14130,8 @@ test_run(int argc, char** argv) {
 	if (test_share_release())
 		return -1;
 	if (test_orphan_collect())
+		return -1;
+	if (test_commit_limit())
 		return -1;
 	if (test_orphan_race())
 		return -1;
@@ -13579,6 +14303,8 @@ test_run(int argc, char** argv) {
 	if (test_heap_overlap_assert())
 		return -1;
 	if (test_huge_remap_fail())
+		return -1;
+	if (test_huge_reserve_limit())
 		return -1;
 	if (test_huge_grow())
 		return -1;

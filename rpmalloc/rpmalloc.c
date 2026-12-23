@@ -630,7 +630,18 @@ test_delay_point(atomic_uint* delay) {
 }
 #define test_full_free_delay() test_delay_point(&rpmalloc_test_full_free_delay_ms)
 #define test_orphan_full_delay() test_delay_point(&rpmalloc_test_orphan_full_delay_ms)
+
+//! Delay (ms) of the next unmap of mappings taken out of the huge block cache, set by the tests
+atomic_uint rpmalloc_test_huge_unmap_delay_ms;
+#define test_huge_unmap_delay() test_delay_point(&rpmalloc_test_huge_unmap_delay_ms)
+
+//! Limit of the memory committed and not decommitted, as the commit limit of Windows, set by the tests of statistics
+//  builds. A commit that would exceed it fails
+atomic_size_t rpmalloc_test_commit_limit;
 #else
+#define test_huge_unmap_delay() \
+	do {                        \
+	} while (0)
 #define test_pending_push_delay() \
 	do {                          \
 	} while (0)
@@ -1551,9 +1562,30 @@ static size_t os_system_page_size;
 #endif
 //! Set if huge block mappings reserve the address range up to the next multiple of the span size, which the span
 //  alignment leaves unusable for other spans and huge blocks, and commit only the block. A cached mapping can then
-//  serve a request up to its range and a block grows in place up to it. Off under strict overcommit accounting or an
-//  address space limit, which would charge the reserved range
+//  serve a request up to its range and a block grows in place up to it. Off under strict overcommit accounting, which
+//  would charge the reserved range, see also os_address_range_limited
 static int os_huge_reserve;
+
+//! Check if a resource limit charges the address range of a mapping, which the range huge blocks reserve would use up
+//  long before their memory did: the address space limit, and on Linux, Apple platforms and OpenBSD the data size
+//  limit, which counts private writable mappings, so not reserve-only ones. A program can set a limit at any time, as
+//  one limiting its own memory use does after its first allocations, so the limits are read for every map that would
+//  reserve, a system call each next to the ones of the map and its trim
+static int
+os_address_range_limited(void) {
+#if PLATFORM_POSIX
+	struct rlimit limit;
+#if defined(RLIMIT_AS)
+	if (!getrlimit(RLIMIT_AS, &limit) && (limit.rlim_cur != RLIM_INFINITY))
+		return 1;
+#endif
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__) || defined(__OpenBSD__)
+	if (!os_reserve_only && !getrlimit(RLIMIT_DATA, &limit) && (limit.rlim_cur != RLIM_INFINITY))
+		return 1;
+#endif
+#endif
+	return 0;
+}
 
 //! Address range a huge block mapping of the given size reserves. With transparent huge pages only a block ending on
 //  a huge page boundary reserves beyond itself, the fault of its last partial huge page would otherwise fill the whole
@@ -1562,7 +1594,8 @@ static size_t
 os_huge_reserve_size(size_t alloc_size, int thp) {
 	if (!os_huge_reserve || (thp && (alloc_size & (os_thp_size - 1))))
 		return alloc_size;
-	return (alloc_size + (SPAN_SIZE - 1)) & ~(size_t)(SPAN_SIZE - 1);
+	size_t reserve_size = (alloc_size + (SPAN_SIZE - 1)) & ~(size_t)(SPAN_SIZE - 1);
+	return ((reserve_size > alloc_size) && os_address_range_limited()) ? alloc_size : reserve_size;
 }
 
 ////////////
@@ -1948,6 +1981,9 @@ os_set_page_name(void* address, size_t size) {
 	os_set_page_name_to(address, size, os_huge_pages ? global_config.huge_page_name : global_config.page_name);
 }
 
+//! Returned by os_mmap_report when it reported a failure and the map fail callback asks for another try
+#define OS_MMAP_RETRY ((void*)-1)
+
 //! Map memory, aligned to the alignment if not zero. Only a map with report_fail set calls the map fail callback, a
 //  caller recovering from the failure, as for the speculative target of a huge block remap, does not report it. A
 //  reserve map (Linux) has no access until committed, see os_mcommit. A huge page map that fails, as on fragmented
@@ -2035,8 +2071,7 @@ os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_siz
 		if (!report_fail)
 			return 0;
 		if (global_memory_interface->map_fail_callback) {
-			if (global_memory_interface->map_fail_callback(map_size))
-				return os_mmap_report(size, alignment, offset, mapped_size, report_fail, reserve);
+			return global_memory_interface->map_fail_callback(map_size) ? OS_MMAP_RETRY : 0;
 		} else {
 			rpmalloc_assert(ptr != 0, "Failed to map more virtual memory");
 		}
@@ -2076,9 +2111,34 @@ os_mmap_report(size_t size, size_t alignment, size_t* offset, size_t* mapped_siz
 	return ptr;
 }
 
+static int
+huge_cache_release(uint64_t* start);
+
+//! Map with the default interface, trying again without the cached huge block mappings if that fails: their memory, or
+//  their address range, can be what the system or a resource limit has no room for. Keeps errno if it then succeeds
+static void*
+os_mmap_release(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail, int reserve) {
+	int error = errno;
+	void* ptr;
+	// A loop, as the callback can ask for another try until some other thread or process has freed memory
+	do {
+		ptr = os_mmap_report(size, alignment, offset, mapped_size, 0, reserve);
+		if (EXPECTED(ptr != 0))
+			break;
+		uint64_t start = 0;
+		if (huge_cache_release(&start))
+			ptr = os_mmap_report(size, alignment, offset, mapped_size, 0, reserve);
+		if (!ptr && report_fail)
+			ptr = os_mmap_report(size, alignment, offset, mapped_size, 1, reserve);
+	} while (ptr == OS_MMAP_RETRY);
+	if (ptr)
+		errno = error;
+	return ptr;
+}
+
 static void*
 os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
-	return os_mmap_report(size, alignment, offset, mapped_size, 1, 0);
+	return os_mmap_release(size, alignment, offset, mapped_size, 1, 0);
 }
 
 //! Check if memory mapped now is committed on demand by the memory commit function, decided for each span and block
@@ -2093,33 +2153,141 @@ os_commit_on_demand(void) {
 #endif
 }
 
-//! Commit a range of a mapping committed on demand. Callers go by the commit model recorded at map time rather than
-//  the live disable_decommit flag (see os_mdecommit): memory mapped uncommitted must be committed before use whatever
-//  the flag is now. On Linux, once spans were mapped reserve-only, a commit gives the pages access, which takes the
-//  commit charge and can fail under strict overcommit accounting. On Apple, pages decommitted with MADV_FREE_REUSABLE
-//  are marked for reuse to count towards the process footprint again, accessible whether that fails or not
-static int
-os_mcommit(void* address, size_t size) {
-#if ENABLE_DECOMMIT
-#if PLATFORM_WINDOWS
-	if (!VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE)) {
-		if (global_memory_interface->map_fail_callback && global_memory_interface->map_fail_callback(size))
-			return os_mcommit(address, size);
-		rpmalloc_assert(0, "Failed to commit virtual memory block");
-		return 1;
-	}
-#else
-#if defined(__linux__)
-	if (os_reserve_protect && mprotect(address, size, PROT_READ | PROT_WRITE)) {
-		if (global_memory_interface->map_fail_callback && global_memory_interface->map_fail_callback(size))
-			return os_mcommit(address, size);
-		return 1;
-	}
+#ifndef HUGE_CACHE_UNMAP_WAIT_MS
+//! Most milliseconds a thread out of memory waits for the memory other threads are unmapping or decommitting
+#define HUGE_CACHE_UNMAP_WAIT_MS 200
 #endif
+#if RPMALLOC_TEST_YIELD_POINTS
+//! The wait of test builds, raised by the tests holding an unmap
+atomic_uint rpmalloc_test_huge_unmap_wait_ms = HUGE_CACHE_UNMAP_WAIT_MS;
+#define huge_cache_unmap_wait_ms() atomic_load_explicit(&rpmalloc_test_huge_unmap_wait_ms, memory_order_relaxed)
+#else
+#define huge_cache_unmap_wait_ms() HUGE_CACHE_UNMAP_WAIT_MS
+#endif
+
+//! Wait for the threads counted as giving memory back to the system. The start time is taken by the first wait of a
+//  thread, for a bound on all of them. Returns non-zero once the time is over
+static int
+memory_release_wait(const atomic_uint* count, uint64_t* start) {
+	uint32_t spin = 0;
+	while (atomic_load_explicit(count, memory_order_acquire)) {
+		wait_spin(&spin);
+		if (spin < WAIT_SPIN_YIELD_THRESHOLD)
+			continue;
+		uint64_t now = monotonic_time_ms();
+		if (!*start)
+			*start = now;
+		else if ((now - *start) >= huge_cache_unmap_wait_ms())
+			return 1;
+	}
+	return 0;
+}
+
+//! End the count of a thread giving memory back
+static void
+memory_release_end(atomic_uint* count) {
+	atomic_fetch_sub_explicit(count, 1, memory_order_release);
+}
+
+//! Set if a decommit gives back what the system charged for a commit, which can then make room for another commit.
+//  Linux charges a writable private mapping, with reserve-only the parts once committed, until it is unmapped
+#if ENABLE_DECOMMIT && (PLATFORM_WINDOWS || (RPMALLOC_TEST_YIELD_POINTS && ENABLE_STATISTICS))
+#define OS_DECOMMIT_UNCHARGES 1
+//! Threads decommitting free memory they took off the lists shared by the heaps, raised before it is gone from them
+static atomic_uint global_shared_decommitting;
+#define shared_decommit_begin() atomic_fetch_add_explicit(&global_shared_decommitting, 1, memory_order_relaxed)
+#define shared_decommit_end() memory_release_end(&global_shared_decommitting)
+#else
+#define OS_DECOMMIT_UNCHARGES 0
+#define shared_decommit_begin() \
+	do {                        \
+	} while (0)
+#define shared_decommit_end() \
+	do {                      \
+	} while (0)
+#endif
+
+static void
+shared_memory_trim(void);
+
+#if ENABLE_DECOMMIT
+//! Commit memory of the default interface, without reporting a failure. Returns non-zero on failure
+static inline int
+os_commit(void* address, size_t size) {
+#if RPMALLOC_TEST_YIELD_POINTS && ENABLE_STATISTICS
+	size_t limit = atomic_load_explicit(&rpmalloc_test_commit_limit, memory_order_relaxed);
+	size_t active = atomic_load_explicit(&global_statistics.page_active, memory_order_relaxed);
+	if (limit && (((active * global_config.page_size) + size) > limit))
+		return 1;
+#endif
+#if PLATFORM_WINDOWS
+	return !VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE);
+#elif defined(__linux__)
+	return os_reserve_protect && mprotect(address, size, PROT_READ | PROT_WRITE);
+#else
+	(void)sizeof(address);
+	(void)sizeof(size);
+	return 0;
+#endif
+}
+
+//! Commit memory of the default interface again after a commit failed, once the memory nothing uses is given back: the
+//  cached huge block mappings, and where that helps the shared free pages and the memory of exited threads. Threads
+//  failing together wait for what the others are giving back. The caller holds no lock. Returns non-zero on failure
+static NOINLINE int
+os_commit_release(void* address, size_t size) {
+	uint64_t start = 0;
+	(void)huge_cache_release(&start);
+#if OS_DECOMMIT_UNCHARGES
+	if (!os_commit(address, size))
+		return 0;
+	shared_memory_trim();
+	memory_release_wait(&global_shared_decommitting, &start);
+#endif
+	return os_commit(address, size);
+}
+#endif
+
+//! Give back the memory nothing uses if the commit fails, and try again
+#define OS_COMMIT_RELEASE 1
+//! Report a failure to the map fail callback of the program, which can ask for another try
+#define OS_COMMIT_REPORT 2
+
+//! Commit a range of a mapping committed on demand. Callers go by the commit model recorded at map time rather than the
+//  live disable_decommit flag (see os_mdecommit): memory mapped uncommitted must be committed before use whatever the
+//  flag is now. On Linux, once spans were mapped reserve-only, a commit gives the pages access, which takes the commit
+//  charge and can fail under strict overcommit accounting or a data size limit, as a commit can on Windows. With
+//  OS_COMMIT_RELEASE it is then tried again after giving back the memory nothing uses, see os_commit_release, and with
+//  OS_COMMIT_REPORT a failure is reported. Without it the caller goes on another way, and errno is kept. On Apple,
+//  pages decommitted with MADV_FREE_REUSABLE are marked for reuse to count towards the process footprint again,
+//  accessible whether that fails or not
+static int
+os_mcommit_flags(void* address, size_t size, int flags) {
+	(void)sizeof(flags);
+#if ENABLE_DECOMMIT
+	// Before the first try, which sets it
+	int error = errno;
+	if (UNEXPECTED(os_commit(address, size) != 0)) {
+		// A loop, as for a map
+		while (!(flags & OS_COMMIT_RELEASE) || os_commit_release(address, size)) {
+			if (!(flags & OS_COMMIT_REPORT)) {
+				errno = error;
+				return 1;
+			}
+			if (!global_memory_interface->map_fail_callback) {
+#if PLATFORM_WINDOWS
+				rpmalloc_assert(0, "Failed to commit virtual memory block");
+#endif
+				return 1;
+			}
+			if (!global_memory_interface->map_fail_callback(size))
+				return 1;
+		}
+		errno = error;
+	}
 #if defined(MADV_FREE_REUSE)
 	while ((madvise(address, size, MADV_FREE_REUSE) == -1) && (errno == EAGAIN))
 		errno = 0;
-#endif
 #endif
 #if ENABLE_STATISTICS
 	size_t page_count = size / global_config.page_size;
@@ -2137,6 +2305,19 @@ os_mcommit(void* address, size_t size) {
 	(void)sizeof(address);
 	(void)sizeof(size);
 	return 0;
+}
+
+static int
+os_mcommit(void* address, size_t size) {
+	return os_mcommit_flags(address, size, OS_COMMIT_RELEASE | OS_COMMIT_REPORT);
+}
+
+//! Commit memory of a huge block, with the given flags if the interface is the default one
+static inline int
+huge_commit(const rpmalloc_interface_t* memory_interface, void* address, size_t size, int flags) {
+	if (memory_interface->memory_commit == os_mcommit)
+		return os_mcommit_flags(address, size, flags);
+	return memory_interface->memory_commit(address, size);
 }
 
 //! Set if pages decommitted by os_mdecommit read as zero once committed again: Windows decommits them and Linux
@@ -2282,12 +2463,14 @@ span_map_reserved(const rpmalloc_interface_t* memory_interface, int commit_on_de
 	return os_reserve_only && commit_on_demand && (memory_interface->memory_map == os_mmap);
 }
 
-//! Map the address range of a span or huge block, span size aligned, reserve-only if span_map_reserved
+//! Map the address range of a span or huge block, span size aligned, reserve-only if span_map_reserved. A failed map of
+//  the default interface is reported unless quiet, for a caller that can do with less, see os_mmap_release
 static void*
 span_map(const rpmalloc_interface_t* memory_interface, size_t size, size_t* offset, size_t* mapped_size,
-         int commit_on_demand) {
-	if (span_map_reserved(memory_interface, commit_on_demand))
-		return os_mmap_report(size, SPAN_SIZE, offset, mapped_size, 1, 1);
+         int commit_on_demand, int quiet) {
+	if (memory_interface->memory_map == os_mmap)
+		return os_mmap_release(size, SPAN_SIZE, offset, mapped_size, !quiet,
+		                       span_map_reserved(memory_interface, commit_on_demand));
 	void* ptr = memory_interface->memory_map(size, SPAN_SIZE, offset, mapped_size);
 	rpmalloc_assert(!ptr || (*mapped_size >= (*offset + size)), "Memory map did not report the mapped size");
 	return ptr;
@@ -3423,6 +3606,9 @@ typedef struct huge_cache_t {
 	//! Read without the lock to skip the collect
 	atomic_ullong idle_ms;
 	uint32_t count;
+	//! Threads unmapping or trimming mappings they took out of the cache, or changing what is committed of one to reuse
+	//  it, which is unmapped if a commit fails. Raised with the lock held
+	atomic_uint unmapping;
 	//! Cached mappings, least recently freed first
 	huge_cache_slot_t slot[HUGE_CACHE_SLOT_COUNT];
 } huge_cache_t;
@@ -3606,6 +3792,25 @@ huge_cache_trim(huge_cache_trim_t* trim) {
 	}
 }
 
+//! Release the lock, then unmap the mappings taken out of the cache and trim one. The threads doing so are counted for
+//  a thread out of memory to wait for them, see huge_cache_release. Returns the number of other threads doing so when
+//  the lock was released
+static uint32_t
+huge_cache_unlock_unmap(span_t* purge, huge_cache_trim_t* trim) {
+	int unmapping = purge || trim->span;
+	uint32_t others = atomic_load_explicit(&global_huge_cache.unmapping, memory_order_acquire);
+	if (unmapping)
+		atomic_fetch_add_explicit(&global_huge_cache.unmapping, 1, memory_order_relaxed);
+	huge_cache_lock_release();
+	if (!unmapping)
+		return others;
+	test_huge_unmap_delay();
+	huge_cache_unmap(purge);
+	huge_cache_trim(trim);
+	memory_release_end(&global_huge_cache.unmapping);
+	return others;
+}
+
 //! Add committed and requested bytes to the live huge blocks, evicting cached mappings over the budget
 static void
 huge_cache_live_add(size_t committed, size_t request) {
@@ -3616,9 +3821,7 @@ huge_cache_live_add(size_t committed, size_t request) {
 	huge_cache_epoch(now);
 	huge_cache_trim_t trim = {0};
 	span_t* purge = huge_cache_evict(now, 0, huge_cache_budget(), 0, &trim);
-	huge_cache_lock_release();
-	huge_cache_unmap(purge);
-	huge_cache_trim(&trim);
+	huge_cache_unlock_unmap(purge, &trim);
 }
 
 static void
@@ -3641,9 +3844,7 @@ huge_cache_collect(uint64_t now) {
 	huge_cache_epoch(now);
 	huge_cache_trim_t trim = {0};
 	span_t* purge = huge_cache_evict(now, 0, huge_cache_budget(), 0, &trim);
-	huge_cache_lock_release();
-	huge_cache_unmap(purge);
-	huge_cache_trim(&trim);
+	huge_cache_unlock_unmap(purge, &trim);
 }
 
 //! Collect from the page refill path, reading the clock only while the cache holds mappings: an empty cache costs
@@ -3654,11 +3855,11 @@ huge_cache_collect_idle(void) {
 		huge_cache_collect(monotonic_time_ms());
 }
 
-//! Unmap every cached mapping, for trim and finalization, and restart the demand peaks from the live request
-static void
-huge_cache_flush(void) {
+//! Take every mapping out of the cache, chained for huge_cache_unmap, and restart the demand peaks from the live
+//! request (lock held)
+static span_t*
+huge_cache_take_all(void) {
 	span_t* purge = 0;
-	huge_cache_lock_acquire();
 	for (uint32_t islot = 0; islot < global_huge_cache.count; ++islot) {
 		global_huge_cache.slot[islot].span->next = purge;
 		purge = global_huge_cache.slot[islot].span;
@@ -3669,8 +3870,15 @@ huge_cache_flush(void) {
 	global_huge_cache.peak[0] = global_huge_cache.live_request;
 	global_huge_cache.peak[1] = global_huge_cache.live_request;
 	global_huge_cache.epoch_ms = 0;
-	huge_cache_lock_release();
-	huge_cache_unmap(purge);
+	return purge;
+}
+
+//! Unmap every cached mapping, for trim and finalization
+static uint32_t
+huge_cache_flush(void) {
+	huge_cache_lock_acquire();
+	huge_cache_trim_t trim = {0};
+	return huge_cache_unlock_unmap(huge_cache_take_all(), &trim);
 }
 
 //! Remove a freed huge block from the live blocks and cache its mapping if it fits the bounds, returns nonzero if
@@ -3711,9 +3919,7 @@ huge_cache_push(span_t* span) {
 		atomic_store_explicit(&global_huge_cache.idle_ms, slot[0].free_ms + HUGE_CACHE_EPOCH_MS, memory_order_relaxed);
 		cached = 1;
 	}
-	huge_cache_lock_release();
-	huge_cache_unmap(purge);
-	huge_cache_trim(&trim);
+	huge_cache_unlock_unmap(purge, &trim);
 	return cached;
 }
 
@@ -3829,14 +4035,35 @@ huge_cache_pop(size_t alloc_size, size_t* commit_size, int hit_only, int advice)
 		commit += spare;
 		global_huge_cache.live += spare;
 	}
-	huge_cache_lock_release();
-	huge_cache_unmap(purge);
-	huge_cache_trim(&trim);
+#if ENABLE_DECOMMIT
+	// Until the caller has committed the rest or unmapped the mapping, or decommitted what it does not need
+	if (best && (commit != span_huge_committed(best)))
+		atomic_fetch_add_explicit(&global_huge_cache.unmapping, 1, memory_order_relaxed);
+#endif
+	huge_cache_unlock_unmap(purge, &trim);
 	*commit_size = commit;
 	return best;
 }
 
 #endif
+
+//! Unmap every cached mapping for a map or commit that failed, however large it is, and wait for the mappings other
+//  threads took out of the cache and are still unmapping or trimming. A thread finding the cache empty would otherwise
+//  fail while the memory is on its way back to the system. Returns non-zero if the caller should try again, also if
+//  nothing was cached, as another thread could just have released it
+static int
+huge_cache_release(uint64_t* start) {
+#if HUGE_CACHE_SLOT_COUNT
+	int expired = 0;
+	// A mapping taken out to be trimmed goes back into the cache, and another thread waiting here can take it out again
+	while (huge_cache_flush() && !expired)
+		expired = memory_release_wait(&global_huge_cache.unmapping, start);
+	return 1;
+#else
+	(void)sizeof(start);
+	return 0;
+#endif
+}
 
 //! Add a huge block span to the huge span list of its heap, which rpmalloc_heap_free_all releases. Only heaps
 //  without an owner thread keep the list, as the huge blocks of a thread heap are freed by any thread, those go to
@@ -5649,6 +5876,8 @@ page_shared_trim(void) {
 		if (oldest_type == 4)
 			break;
 		page_t* page = tail[oldest_type];
+		if (!excess)
+			shared_decommit_begin();
 		tail[oldest_type] = page->prev;
 		shared = atomic_fetch_sub_explicit(&global_page_memory.shared, page->commit_size, memory_order_relaxed) -
 		         page->commit_size;
@@ -5659,8 +5888,10 @@ page_shared_trim(void) {
 		page_shared_set_tail(itype, tail[itype]);
 		page_shared_unlock(&global_page_shared[itype]);
 	}
-	if (excess)
+	if (excess) {
 		page_shared_decommit(excess);
+		shared_decommit_end();
+	}
 }
 
 //! Push a chain of pages, linked through their next and prev pointers, to the front of the shared list of the type
@@ -5819,6 +6050,8 @@ page_shared_decommit_unused(uint64_t now, uint32_t unused_ms, size_t limit) {
 		page_t* page = list->tail;
 		while (page && (expired_size < limit) && (page_shared_age(page, now_stamp) >= unused_ms)) {
 			page_t* prev = page->prev;
+			if (!expired)
+				shared_decommit_begin();
 			atomic_fetch_sub_explicit(&global_page_memory.shared, page->commit_size, memory_order_relaxed);
 			expired_size += page->commit_size;
 			page->next = expired;
@@ -5828,8 +6061,10 @@ page_shared_decommit_unused(uint64_t now, uint32_t unused_ms, size_t limit) {
 		page_shared_set_tail(itype, page);
 		page_shared_unlock(list);
 	}
-	if (expired)
+	if (expired) {
 		page_shared_decommit(expired);
+		shared_decommit_end();
+	}
 	return (expired_size >= limit);
 }
 
@@ -6539,7 +6774,7 @@ heap_map_span(heap_t* heap, page_type_t page_type) {
 	const char* page_name = 0;
 	const rpmalloc_interface_t* memory_interface = heap_memory_interface(heap, &page_name);
 	int commit_on_demand = memory_interface_commit_on_demand(memory_interface);
-	span_t* span = span_map(memory_interface, SPAN_SIZE, &offset, &mapped_size, commit_on_demand);
+	span_t* span = span_map(memory_interface, SPAN_SIZE, &offset, &mapped_size, commit_on_demand, 0);
 #if RPMALLOC_HEAP_STATISTICS
 	heap->stats.mapped_size += mapped_size;
 #endif
@@ -6965,16 +7200,23 @@ heap_allocate_block_small_to_large(heap_t* heap, uint32_t size_class, size_t zer
 	return 0;
 }
 
-//! Allocate a huge block from a cached mapping or a new mapping, or with cache_only set only from a cached mapping,
+//! Modes of heap_map_block_huge: from a cached or a new mapping, only from a cached one, or without reporting a failed
+//  map or commit, for a caller that then asks for less
+#define HUGE_MAP_DEFAULT 0
+#define HUGE_MAP_CACHE_ONLY 1
+#define HUGE_MAP_QUIET 2
+
+//! Allocate a huge block from a cached mapping or a new mapping, or with the cache only mode from a cached mapping,
 //  returning 0 if none fits. The blocks of a heap with its own memory interface or page name bypass the cache. A
 //  cached mapping keeps its offset, mapped size and commit model, its tail is committed or decommitted to the size
-//  the cache gave it. If that commit fails it is unmapped and, unless cache_only, replaced by a fresh mapping, which
+//  the cache gave it. If that commit fails it is unmapped and, unless cache only, replaced by a fresh mapping, which
 //  the cache accounted for as it does a miss. Only a fresh mapping of the OS interface committing on demand can
 //  reserve address range past the block, see os_huge_reserve_size. Only the zero_size bytes that can hold old
 //  content are cleared: a fresh OS interface mapping is zero filled, clearing it would fault in every page, and
 //  where the OS decommit zeroes pages a cached mapping holds old content only in the pages it had committed
 static NOINLINE RPMALLOC_ALLOCATOR void*
-heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only) {
+heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int mode) {
+	const int cache_only = (mode == HUGE_MAP_CACHE_ONLY);
 	int advice = heap_huge_advice(heap);
 	int thp = ((advice & HUGE_ADVICE_THP) != 0);
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, thp);
@@ -7002,11 +7244,18 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 			rpmalloc_assert(commit_size == span_huge_commit_end(span, alloc_size),
 			                "Huge cache kept slack on a mapping committed up");
 			void* tail = pointer_offset(span, committed);
-			if (global_memory_interface->memory_commit(tail, commit_size - committed) != 0) {
+			// Other threads can be waiting for the mapping, so this one does not wait for them with it. A failure is
+			// not reported, a fresh map takes no more memory once the mapping is gone
+			int failed = huge_commit(global_memory_interface, tail, commit_size - committed, 0);
+			if (failed) {
+				test_huge_unmap_delay();
 #if ENABLE_STATISTICS
 				statistics_span_unmap(span);
 #endif
 				global_memory_interface->memory_unmap(span, span->offset, span->mapped_size);
+			}
+			memory_release_end(&global_huge_cache.unmapping);
+			if (failed) {
 				span = 0;
 				from_cache = 0;
 				clear_size = zero_size;
@@ -7020,7 +7269,10 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 			}
 		} else if (commit_size < committed) {
 			void* tail = pointer_offset(span, commit_size);
-			if (global_memory_interface->memory_decommit(tail, committed - commit_size) != 0) {
+			test_huge_unmap_delay();
+			int failed = global_memory_interface->memory_decommit(tail, committed - commit_size);
+			memory_release_end(&global_huge_cache.unmapping);
+			if (failed) {
 				huge_cache_live_add(committed - commit_size, 0);
 				commit_size = committed;
 			}
@@ -7034,12 +7286,26 @@ heap_map_block_huge(heap_t* heap, size_t size, size_t zero_size, int cache_only)
 		size_t offset = 0;
 		size_t mapped_size = 0;
 		int commit_on_demand = memory_interface_commit_on_demand(memory_interface);
-		size_t reserve_size = (commit_on_demand && (memory_interface->memory_map == os_mmap)) ?
-		                          os_huge_reserve_size(alloc_size, thp) :
-		                          alloc_size;
-		span = span_map(memory_interface, reserve_size, &offset, &mapped_size, commit_on_demand);
+		size_t reserve_size = alloc_size;
+		if (commit_on_demand && (memory_interface->memory_map == os_mmap)) {
+			reserve_size = os_huge_reserve_size(alloc_size, thp);
+			// A failure is not reported, the map without the range past the block may succeed
+			if (reserve_size > alloc_size) {
+				int error = errno;
+				span = os_mmap_report(reserve_size, SPAN_SIZE, &offset, &mapped_size, 0,
+				                      span_map_reserved(memory_interface, commit_on_demand));
+				if (!span)
+					errno = error;
+			}
+		}
+		if (!span) {
+			reserve_size = alloc_size;
+			span = span_map(memory_interface, alloc_size, &offset, &mapped_size, commit_on_demand,
+			                mode == HUGE_MAP_QUIET);
+		}
 #if ENABLE_DECOMMIT
-		if (span && commit_on_demand && (memory_interface->memory_commit(span, alloc_size) != 0)) {
+		const int commit_flags = OS_COMMIT_RELEASE | ((mode == HUGE_MAP_QUIET) ? 0 : OS_COMMIT_REPORT);
+		if (span && commit_on_demand && huge_commit(memory_interface, span, alloc_size, commit_flags)) {
 			memory_interface->memory_unmap(span, offset, mapped_size);
 			span = 0;
 		}
@@ -7116,7 +7382,7 @@ heap_allocate_block_huge(heap_t* heap, size_t size, size_t zero_size) {
 		if (UNEXPECTED(heap->id == 0))
 			return 0;
 	}
-	return heap_map_block_huge(heap, size, zero_size, 0);
+	return heap_map_block_huge(heap, size, zero_size, HUGE_MAP_DEFAULT);
 }
 
 //! Allocate a block above the tiny sizes. A block from the heap local free list belongs to the heap, so it is
@@ -7264,9 +7530,11 @@ heap_allocate_block_aligned(heap_t* heap, size_t alignment, size_t size, unsigne
 //! Grow a huge block in place within the address range of its mapping, which a reused cached mapping or a mapping
 //  reserved up to a multiple of the span size can have. The committed slack is used first, then the pages up to the
 //  committed end of the new size are committed, see span_huge_commit_end. Returns 0 if the rounded size is not larger
-//  or past the mapping, the commit fails or the mapping is from before a reinitialization with another page size.
+//  or past the mapping, the commit fails, which is reported only if asked for, or the mapping is from before a
+//  reinitialization with another page size.
 static void*
-span_huge_grow(span_t* span, size_t size) {
+span_huge_grow(span_t* span, size_t size, int report_fail) {
+	(void)sizeof(report_fail);
 	size_t alloc_size = get_huge_aligned_size(size + HUGE_HEADER_SIZE, (int)span->huge_thp);
 	size_t old_request = (size_t)span->page_request * span->page_size;
 	size_t old_committed = span_huge_committed(span);
@@ -7279,7 +7547,8 @@ span_huge_grow(span_t* span, size_t size) {
 #if ENABLE_DECOMMIT
 		void* tail = pointer_offset(span, old_committed);
 		if (span->commit_on_demand &&
-		    (span_memory_interface(span)->memory_commit(tail, commit_end - old_committed) != 0))
+		    huge_commit(span_memory_interface(span), tail, commit_end - old_committed,
+		                OS_COMMIT_RELEASE | (report_fail ? OS_COMMIT_REPORT : 0)))
 			return 0;
 #endif
 		committed = commit_end;
@@ -7579,12 +7848,17 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 	size_t lower_bound = old_size + (old_size >> 2) + (old_size >> 3);
 	size_t new_size = (size > lower_bound) ? size : ((size > old_size) ? lower_bound : size);
 	void* new_block = 0;
-	if (block && (new_size > old_size) && ((new_size > LARGE_BLOCK_SIZE_LIMIT) || (flags & RPMALLOC_GROW_OR_FAIL))) {
+	// Growing in place, a remap and a map of more than the size can fail before what then succeeds, and set errno
+	const int huge = (new_size > LARGE_BLOCK_SIZE_LIMIT);
+	const int error = huge ? errno : 0;
+	if (block && (new_size > old_size) && (huge || (flags & RPMALLOC_GROW_OR_FAIL))) {
 		span_t* span = block_get_span(block);
 		if ((span->page_type == PAGE_HUGE) && (block == pointer_offset(span, HUGE_HEADER_SIZE))) {
-			void* grown_block = span_huge_grow(span, new_size);
+			// A failed commit is only reported if there is no other way to go on
+			const int grow_only = ((flags & RPMALLOC_GROW_OR_FAIL) != 0);
+			void* grown_block = span_huge_grow(span, new_size, grow_only && (size == new_size));
 			if (!grown_block && (size < new_size))
-				grown_block = span_huge_grow(span, size);
+				grown_block = span_huge_grow(span, size, grow_only);
 			if (!grown_block && (flags & RPMALLOC_GROW_OR_FAIL))
 				return 0;
 #if HUGE_CACHE_SLOT_COUNT
@@ -7595,20 +7869,36 @@ heap_reallocate_block(heap_t* heap, void* block, size_t size, size_t old_size, u
 #endif
 			// An uninitialized thread holds the fallback heap, the allocation below initializes the thread
 			if (!grown_block && prefer_cache && heap->id)
-				new_block = heap_map_block_huge(heap, new_size, 0, 1);
+				new_block = heap_map_block_huge(heap, new_size, 0, HUGE_MAP_CACHE_ONLY);
 #endif
 #if ENABLE_HUGE_REMAP
 			if (!grown_block && !new_block)
 				grown_block = span_huge_remap(span, new_size);
 #endif
-			if (grown_block)
+			if (grown_block) {
+				if (huge)
+					errno = error;
 				return grown_block;
+			}
 		}
 	}
 	if (flags & RPMALLOC_GROW_OR_FAIL)
 		return 0;
+	if (!new_block && (new_size > size) && huge) {
+		// There can be room for the size but not for the extra for further growth. A thread without a heap, growing a
+		// block of another thread, asks for the size only
+		if (EXPECTED((new_size <= HUGE_BLOCK_SIZE_LIMIT) && heap->id)) {
+			if (global_thread.chain_count != 0)
+				thread_free_chain_flush(&global_thread);
+			new_block = heap_map_block_huge(heap, new_size, 0, HUGE_MAP_QUIET);
+		}
+		if (UNEXPECTED(!new_block))
+			new_size = size;
+	}
 	void* old_block = block;
 	block = new_block ? new_block : heap_allocate_block(heap, new_size, 0);
+	if (block && huge)
+		errno = error;
 	if (block && old_block) {
 		if (!(flags & RPMALLOC_NO_PRESERVE))
 			memcpy(block, old_block, old_size < new_size ? old_size : new_size);
@@ -8428,11 +8718,6 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 #if ARCH_64BIT && ENABLE_DECOMMIT
 	if (!global_config.disable_decommit && !os_huge_pages && (global_memory_interface->memory_map == os_mmap)) {
 		os_huge_reserve = 1;
-#if PLATFORM_POSIX
-		struct rlimit address_limit;
-		if (!getrlimit(RLIMIT_AS, &address_limit) && (address_limit.rlim_cur != RLIM_INFINITY))
-			os_huge_reserve = 0;
-#endif
 #if defined(__linux__) || defined(__ANDROID__)
 		char overcommit[16];
 		if (os_read_system_file("/proc/sys/vm/overcommit_memory", overcommit, sizeof(overcommit)) &&
@@ -9055,6 +9340,7 @@ shared_memory_trim(void) {
 	huge_cache_flush();
 #endif
 	uint64_t now = monotonic_time_ms();
+	shared_decommit_begin();
 #if PAGE_SHARE_DELAY_MS
 	page_shared_decommit_unused(now, 0, SIZE_MAX);
 #endif
@@ -9064,6 +9350,7 @@ shared_memory_trim(void) {
 		heap_orphaned_flush_left(0);
 	page_orphan_sweep_lists();
 	page_orphan_empty_trim();
+	shared_decommit_end();
 }
 
 //! Release the memory of every free page of the heap, whatever the decommit configuration, retain counts and

@@ -76,16 +76,19 @@ or reusing a cached mapping is committed up to the end of the huge page holding 
 
 Huge blocks. Huge block mappings reserve address space up to the next multiple of the span size,
 which span alignment leaves unused anyway, and commit only the block, so cached mappings serve more
-request sizes and realloc grows blocks in place. Not done with strict overcommit, RLIMIT_AS,
-enable_huge_pages, a custom memory interface or on 32-bit platforms. A huge block that cannot grow
-in place grows into a fitting cached mapping, or on Linux moves with mremap instead of a copy, for
-thread and first class heaps, and aligned reallocation with an alignment of up to 256 bytes takes
-the same paths. The huge block cache is bounded by demand instead of a fixed 128MiB: cached plus
-live huge bytes stay within the peak live huge bytes of the current and previous second plus a
-headroom of 20%, at least 64MiB, with at most 1GiB cached. Mappings idle for a second are unmapped,
-a mapping over the budget is trimmed instead of unmapped where it can decommit, and a cached mapping
-is reused for requests of at least two fifths of its committed size, decommitting its tail. calloc
-of a fresh huge mapping no longer clears memory the OS zero filled.
+request sizes and realloc grows blocks in place. Not done with strict overcommit, a limit on the
+address space or data size of the process (RLIMIT_AS, RLIMIT_DATA) set before the block is mapped,
+enable_huge_pages, a custom memory interface or on 32-bit platforms. A map that fails is tried again
+after unmapping the cached mappings, on Windows a commit also after decommitting the free pages
+thread heaps share and those of exited threads, and a growing realloc also with the size asked for
+alone. A huge block that cannot grow in place grows into a fitting cached mapping, or on Linux moves
+with mremap instead of a copy, for thread and first class heaps, and aligned reallocation with an
+alignment of up to 256 bytes takes the same paths. The huge block cache is bounded by demand instead
+of a fixed 128MiB: cached plus live huge bytes stay within the peak live huge bytes of the current
+and previous second plus a headroom of 20%, at least 64MiB, with at most 1GiB cached. Mappings idle
+for a second are unmapped, a mapping over the budget is trimmed instead of unmapped where it can
+decommit, and a cached mapping is reused for requests of at least two fifths of its committed size,
+decommitting its tail. calloc of a fresh huge mapping no longer clears memory the OS zero filled.
 
 Idle memory reclaim. Added rpmalloc_thread_collect_unused, which releases all memory the calling
 thread heap holds without using it, cached free blocks and empty pages included. Added
