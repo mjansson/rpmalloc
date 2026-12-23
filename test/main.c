@@ -9691,8 +9691,9 @@ pending_window(unsigned int n, int full) {
 	atomic_store(&pending_test.free_end, n);
 	unsigned int step = atomic_load(&pending_test.step) + 1;
 	atomic_store(&pending_test.step, step);
-	// The remote thread frees the blocks and is then held in the push
-	thread_sleep(100);
+	// The remote thread frees the blocks and is then held in the push, for which it takes the delay
+	for (int iwait = 0; atomic_load(&rpmalloc_test_pending_push_delay_ms) && (iwait < 5000); ++iwait)
+		thread_sleep(1);
 	if (pending_fill(0, n, 1))
 		return test_fail("Allocation failed");
 	for (unsigned int i = 0; i < n; ++i) {
@@ -10049,6 +10050,9 @@ race_producer_thread(void* arg) {
 				break;
 			thread_yield();
 		}
+		// The ring is still full if the wait ended on a failure, its batches are not written over
+		if (atomic_load(&race_failed))
+			break;
 		race_batch_t* batch = &ring->batch[head % RACE_RING];
 		size_t size = race_size[race_random(&random_state) % (sizeof(race_size) / sizeof(race_size[0]))];
 		unsigned int keep_every = 4 + (race_random(&random_state) % 13);
@@ -10099,6 +10103,9 @@ static void
 race_consumer_thread(void* arg) {
 	unsigned int consumer = (unsigned int)(uintptr_t)arg;
 	while (1) {
+		// The producers have exited when stop is set. Read before the scan, so the scan that ends the thread finds their
+		// last batches: read after it, a thread preempted in between left them unfreed, failing the leak check
+		int stop = atomic_load(&race_stop);
 		int idle = 1;
 		for (unsigned int iproducer = 0; iproducer < RACE_PRODUCERS; ++iproducer) {
 			race_ring_t* ring = &race_ring[iproducer][consumer];
@@ -10115,7 +10122,7 @@ race_consumer_thread(void* arg) {
 			idle = 0;
 		}
 		if (idle) {
-			if (atomic_load(&race_stop))
+			if (stop)
 				break;
 			thread_yield();
 		}
@@ -10141,6 +10148,9 @@ race_run(void) {
 		consumer_arg[i].fn = race_consumer_thread;
 		consumer_arg[i].arg = (void*)(uintptr_t)i;
 		consumer[i] = thread_run(&consumer_arg[i]);
+		// The producers would wait forever for a ring no thread drains
+		if (!consumer[i])
+			atomic_store(&race_failed, 4);
 	}
 	// Waves of producers, each producer exits after its batches and the next wave takes the released heaps
 	race_producer_arg_t producer[RACE_PRODUCERS];
@@ -10158,8 +10168,10 @@ race_run(void) {
 			thread_join(producer_thread[i]);
 	}
 	atomic_store(&race_stop, 1);
-	for (unsigned int i = 0; i < RACE_CONSUMERS; ++i)
-		thread_join(consumer[i]);
+	for (unsigned int i = 0; i < RACE_CONSUMERS; ++i) {
+		if (consumer[i])
+			thread_join(consumer[i]);
+	}
 	return atomic_load(&race_failed);
 }
 
@@ -10169,6 +10181,8 @@ test_remote_free_race(void) {
 	int failed = race_run();
 	if (failed == 1)
 		return test_fail("Allocation failed in concurrent pending page test");
+	if (failed == 4)
+		return test_fail("Failed to start thread in concurrent pending page test");
 	if (failed)
 		return test_fail("Block content changed in concurrent pending page test");
 	rpmalloc_finalize();
@@ -11095,6 +11109,8 @@ test_orphan_race(void) {
 	orphan_delay_end();
 	if (failed == 1)
 		return test_fail("Allocation failed in concurrent orphan page test");
+	if (failed == 4)
+		return test_fail("Failed to start thread in concurrent orphan page test");
 	if (failed)
 		return test_fail("Block content changed in concurrent orphan page test");
 	rpmalloc_finalize();
