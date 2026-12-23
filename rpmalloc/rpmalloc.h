@@ -212,8 +212,9 @@ typedef struct rpmalloc_interface_t {
 	//  padding of a mapping over-allocated for its alignment. Only used if the default system memory map function is
 	//  used (memory_map callback is not set), which also calls it when a commit fails (on Windows, and on Linux with
 	//  reserve_only), with the number of bytes to commit, retrying the commit if it returns non-zero. Not called for a
-	//  map whose failure the library recovers from, as the target of a huge block reallocation moved with mremap,
-	//  which then falls back to a map that is reported. If it is not set, a failed map asserts with ENABLE_ASSERTS.
+	//  map or commit whose failure the library recovers from, as the target of a huge block reallocation moved with
+	//  mremap or the room for further growth a reallocation asks for, which then falls back to one that is reported. If
+	//  it is not set, a failed map asserts with ENABLE_ASSERTS.
 	int (*map_fail_callback)(size_t size);
 	//! Called when an assert fails in a build with ENABLE_ASSERTS, in place of the standard assert(), with the assert
 	//  message, the failed condition and the source file and line. If it returns, the library continues past the
