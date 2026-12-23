@@ -33,9 +33,10 @@ Pages of released heaps. A heap released for a second (HEAP_ORPHAN_DELAY_MS) wit
 it hands its pages to per size class orphan lists that any thread allocates from, a thread taking
 the other orphan pages of the same 8MiB region along. The free blocks of a thread pool's retired
 workers were stuck until a thread took their heap. A heap takes its own committed free pages first,
-then shared free pages (see Free page decommit), its own decommitted free pages, partly used and
-empty orphan pages, then new pages. A released heap retires its empty medium-large and large pages
-and decommits its free pages of those types.
+then for blocks of more than 32KiB an unused page kept for another size, then shared free pages (see
+Free page decommit), its own decommitted free pages, partly used and empty orphan pages, then new
+pages. A released heap retires its empty medium-large and large pages and decommits its free pages
+of those types.
 
 Free page decommit. A heap keeps a few free pages for reuse (4 small, 2 medium-small, 1 medium-large
 and 1 large page) and gives up those beyond them once unused through a decommit window of
@@ -158,7 +159,9 @@ cache line with the cross-thread free list, and heap fields other threads access
 their own. The heap structure is 2KiB without statistics, two heaps per 4KiB mapping, and a thread
 start and exit take the heap lock once each. realloc returns a block that still fits without a call,
 the last available page of a size class is kept when emptied, so alternating malloc and free of one
-block no longer reinitializes the page, and a page is marked full only when a refill finds it
+block no longer reinitializes the page (for blocks of more than 32KiB until the heap commits memory
+for another size class of the page type while such pages take more than a page of memory), and a
+page is marked full only when a refill finds it
 without free blocks. An allocation prefetches the next block of its free list, whose link the next
 allocation from the list reads, a cache miss when the block was freed long ago or by another thread,
 which cut the allocator time of a ThinLTO link of clang with lld by a third.

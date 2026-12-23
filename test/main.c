@@ -7501,6 +7501,504 @@ test_turns_thread(void* argp) {
 }
 #endif
 
+// Blocks of the unused page reuse test, eight of the largest size of a page type fill a page
+enum { KEPT_PAGE_BLOCKS = 8, KEPT_PAGE_MAX = 64 };
+
+typedef struct unused_test_t {
+	void* block[KEPT_PAGE_BLOCKS];
+	uintptr_t page[KEPT_PAGE_MAX];
+	size_t page_count;
+	size_t page_size;
+	//! Free the blocks from another thread
+	int remote;
+} unused_test_t;
+
+static void
+unused_free_thread(void* arg) {
+	unused_test_t* test = arg;
+	for (int iblock = 0; iblock < KEPT_PAGE_BLOCKS; ++iblock)
+		rpfree(test->block[iblock]);
+	rpmalloc_thread_finalize();
+	thread_exit(0);
+}
+
+//! Allocate the given number of blocks of the size, count the pages not seen before, check the content and free them
+static int
+unused_test_phase(unused_test_t* test, size_t size, int count) {
+	for (int iblock = 0; iblock < KEPT_PAGE_BLOCKS; ++iblock)
+		test->block[iblock] = 0;
+	for (int iblock = 0; iblock < count; ++iblock) {
+		test->block[iblock] = rpmalloc(size);
+		if (!test->block[iblock])
+			return test_fail("Allocation failed");
+		memset(test->block[iblock], iblock + 1, size);
+		uintptr_t block_page = (uintptr_t)test->block[iblock] & ~(uintptr_t)(test->page_size - 1);
+		size_t ipage = 0;
+		while ((ipage < test->page_count) && (test->page[ipage] != block_page))
+			++ipage;
+		if ((ipage == test->page_count) && (test->page_count < KEPT_PAGE_MAX))
+			test->page[test->page_count++] = block_page;
+	}
+	for (int iblock = 0; iblock < count; ++iblock) {
+		const unsigned char* bytes = test->block[iblock];
+		if ((bytes[0] != (iblock + 1)) || (bytes[size - 1] != (iblock + 1)))
+			return test_fail("Block content changed");
+	}
+	if (test->remote) {
+		thread_arg targ;
+		targ.fn = unused_free_thread;
+		targ.arg = test;
+		thread_join(thread_run(&targ));
+	} else {
+		for (int iblock = 0; iblock < count; ++iblock)
+			rpfree(test->block[iblock]);
+	}
+	return 0;
+}
+
+//! Check that alternating allocations of two sizes stay in the page each took
+static int
+unused_test_alternate(size_t page_size, size_t first, size_t second) {
+	uintptr_t kept_page[2] = {0, 0};
+	// The first rounds can take pages left unused by other sizes
+	for (int iround = 0; iround < 16; ++iround) {
+		for (int isize = 0; isize < 2; ++isize) {
+			void* block = rpmalloc(isize ? second : first);
+			if (!block)
+				return test_fail("Allocation failed");
+			uintptr_t page = (uintptr_t)block & ~(uintptr_t)(page_size - 1);
+			rpfree(block);
+			if ((iround > 4) && (page != kept_page[isize]))
+				return test_fail("Alternating sizes take the page from each other");
+			kept_page[isize] = page;
+		}
+	}
+	return 0;
+}
+
+//! Initialize with no span of an earlier initialization left. The override ignores unmap_on_finalize and keeps them
+static void
+unused_test_initialize(int disable_decommit) {
+	rpmalloc_config_t config = {0};
+	config.unmap_on_finalize = 1;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	config.disable_decommit = disable_decommit;
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_thread_trim();
+}
+
+static void
+unused_test_finalize(void) {
+	rpmalloc_finalize();
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+}
+
+//! Check that a program going around the same sizes, each needing more or less of a page, settles with the pages it has
+//  rather than decommitting one on every round. A decommit window can decommit a page meanwhile
+static int
+unused_test_rounds(size_t page_size, const size_t size[3], const int count[3]) {
+	static void* block[128];
+	rpmalloc_global_statistics_t before = {0};
+	rpmalloc_global_statistics_t after;
+	for (int iround = 0; iround < 50; ++iround) {
+		if (iround == 10)
+			rpmalloc_global_statistics(&before);
+		for (int isize = 0; isize < 3; ++isize) {
+			for (int iblock = 0; iblock < count[isize]; ++iblock) {
+				block[iblock] = rpmalloc(size[isize]);
+				if (!block[iblock])
+					return test_fail("Allocation failed");
+			}
+			for (int iblock = 0; iblock < count[isize]; ++iblock)
+				rpfree(block[iblock]);
+		}
+	}
+	rpmalloc_global_statistics(&after);
+	if ((after.decommitted - before.decommitted) > (10 * page_size))
+		return test_fail("Pages decommitted on every round of the same sizes");
+	return 0;
+}
+
+static int
+test_page_unused_rounds(void) {
+	const size_t kib = 1024;
+	const size_t size[2][3] = {{56 * kib, 40 * kib, 192 * kib}, {2048 * kib, 1024 * kib, 512 * kib}};
+	const int count[2][3] = {{74, 1, 21}, {8, 1, 40}};
+	unused_test_initialize(0);
+	int failed = 0;
+	for (int itype = 0; itype < 2; ++itype)
+		failed |= unused_test_rounds((itype ? 16384 : 4096) * kib, size[itype], count[itype]);
+	unused_test_finalize();
+	if (failed)
+		return -1;
+	printf("Unused page round tests passed\n");
+	return 0;
+}
+
+//! Fill a page with 2MiB blocks and one with three of them, and free them all, by a reset of the heap if it is a first
+//  class heap. Then use one block of 1MiB and one of 512KiB. Returns the page of the last block or zero if it is a new
+//  one, or one if the blocks were not where they should be
+static uintptr_t
+unused_test_touched(void* heap) {
+	const size_t mib = 1024 * 1024;
+	const uintptr_t page_mask = ~(uintptr_t)((16 * mib) - 1);
+	void* block[11];
+	uintptr_t page[2] = {0, 0};
+	int failed = 0;
+	for (int iblock = 0; iblock < 11; ++iblock) {
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		block[iblock] = heap ? rpmalloc_heap_alloc(heap, 2 * mib) : rpmalloc(2 * mib);
+#else
+		block[iblock] = rpmalloc(2 * mib);
+#endif
+		failed |= !block[iblock];
+		page[iblock / 8] = (uintptr_t)block[iblock] & page_mask;
+	}
+	failed |= (page[0] == page[1]) || (page[0] != ((uintptr_t)block[0] & page_mask)) ||
+	          (page[1] != ((uintptr_t)block[8] & page_mask));
+	void* last;
+	void* other;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (heap) {
+		rpmalloc_heap_reset(heap);
+		// Two blocks at a time of the sizes before the last, for the pages to be kept for them
+		other = rpmalloc_heap_alloc(heap, mib);
+		rpmalloc_heap_free(heap, other);
+		void* third = rpmalloc_heap_alloc(heap, 768 * 1024);
+		failed |= (((uintptr_t)third & page_mask) != page[0]) && (((uintptr_t)third & page_mask) != page[1]);
+		rpmalloc_heap_free(heap, third);
+		last = rpmalloc_heap_alloc(heap, mib / 2);
+		rpmalloc_heap_free(heap, last);
+	} else
+#endif
+	{
+		(void)sizeof(heap);
+		for (int iblock = 0; iblock < 11; ++iblock)
+			rpfree(block[iblock]);
+		other = rpmalloc(mib);
+		rpfree(other);
+		last = rpmalloc(mib / 2);
+		rpfree(last);
+	}
+	failed |= (((uintptr_t)other & page_mask) != page[0]) && (((uintptr_t)other & page_mask) != page[1]);
+	uintptr_t last_page = (uintptr_t)last & page_mask;
+	if (failed)
+		return 1;
+	return ((last_page == page[0]) || (last_page == page[1])) ? last_page : 0;
+}
+
+static int
+test_page_unused_touched(void) {
+	// Without decommit a page keeps all memory blocks were ever written in, also those of an earlier size class or from
+	// before a reset of the heap. Of the two pages one stays with the first size, and the next size takes the other,
+	// which still holds 16MiB. The last size takes one of the pages instead of a new one
+	unused_test_initialize(1);
+	uintptr_t page = unused_test_touched(0);
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	if (page > 1) {
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		page = unused_test_touched(heap);
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_heap_release(heap);
+	}
+#endif
+	unused_test_finalize();
+	if (page == 1)
+		return test_fail("Blocks of the large page type not allocated page by page");
+	if (!page)
+		return test_fail("Memory written for an earlier size class not counted for an unused page");
+	printf("Unused page touched memory tests passed\n");
+	return 0;
+}
+
+//! Allocate 16MiB of blocks of a size and free them
+static int
+unused_test_fill(size_t size) {
+	static void* block[64];
+	const size_t count = (16 * 1024 * 1024) / size;
+	int failed = 0;
+	for (size_t iblock = 0; iblock < count; ++iblock) {
+		block[iblock] = rpmalloc(size);
+		failed |= !block[iblock];
+	}
+	for (size_t iblock = 0; iblock < count; ++iblock)
+		rpfree(block[iblock]);
+	return failed;
+}
+
+static int
+test_page_unused_mark(void) {
+	// The page of a size is found in use with a free list that begins with a certain block. Later all its blocks are
+	// free, with the same block first in the list, but more of them. The page is given up for other sizes then
+	const size_t size = 2 * 1024 * 1024;
+	const size_t other[4] = {1024 * 1024, 512 * 1024, 1536 * 1024, 1280 * 1024};
+	unused_test_initialize(0);
+	rpmalloc_global_statistics_t before;
+	rpmalloc_global_statistics_t after;
+	rpmalloc_global_statistics(&before);
+	void* block[4];
+	void* first = rpmalloc(size);
+	void* head = rpmalloc(size);
+	void* used = rpmalloc(size);
+	rpfree(first);
+	rpfree(head);
+	rpfree(used);
+	used = rpmalloc(size);
+	int failed = unused_test_fill(other[0]) || unused_test_fill(other[1]) || unused_test_fill(other[2]);
+	rpfree(used);
+	for (int iblock = 0; iblock < 4; ++iblock)
+		block[iblock] = rpmalloc(size);
+	void* rest[3];
+	int count = 0;
+	for (int iblock = 0; iblock < 4; ++iblock) {
+		if ((block[iblock] != head) && (count < 3))
+			rest[count++] = block[iblock];
+	}
+	failed |= (count != 3);
+	rpfree(rest[1]);
+	rpfree(rest[0]);
+	rpfree(head);
+	rpfree(rest[2]);
+	rpfree(rpmalloc(size));
+	for (int iround = 0; iround < 20; ++iround) {
+		for (int isize = 0; isize < 4; ++isize)
+			failed |= unused_test_fill(other[isize]);
+	}
+	rpmalloc_global_statistics(&after);
+	unused_test_finalize();
+	if (failed)
+		return test_fail("Allocation failed");
+	// The page in use and one of another size, and 8MiB more with the page of the first size
+	if (after.active > (before.active + ((size_t)36 * 1024 * 1024)))
+		return test_fail("Page found in use before kept for its size after its blocks were freed");
+	printf("Unused page mark tests passed\n");
+	return 0;
+}
+
+static int
+test_page_unused_kept_block(void) {
+	// A size whose blocks fill a page at a time, a block of a small size now and then, and a block kept of each other
+	// size. The kept blocks get pages with little committed, a full page would stay committed for the one block in it.
+	// Also if the heap has free pages with all memory committed from the start
+	const size_t size[2] = {256 * 1024, 2 * 1024 * 1024};
+	const size_t page_size[2] = {4 * 1024 * 1024, 16 * 1024 * 1024};
+	for (int itest = 0; itest < 4; ++itest) {
+		const int itype = itest & 1;
+		const int free_pages = (itest & 2) ? 3 : 0;
+		unused_test_initialize(0);
+		rpmalloc_global_statistics_t before;
+		rpmalloc_global_statistics_t after;
+		rpmalloc_global_statistics(&before);
+		void* kept[10];
+		int kept_count = 0;
+		int failed = 0;
+		void* first[3 * 16];
+		const int first_count = free_pages * (int)(page_size[itype] / size[itype]);
+		for (int iblock = 0; iblock < first_count; ++iblock) {
+			first[iblock] = rpmalloc(size[itype]);
+			failed |= !first[iblock];
+		}
+		for (int iblock = 0; iblock < first_count; ++iblock)
+			rpfree(first[iblock]);
+		for (size_t base = size[itype] / 8; base < size[itype]; base *= 2) {
+			for (size_t step = 5; step <= 8; ++step) {
+				size_t kept_size = (base / 4) * step;
+				if ((kept_size == (size[itype] / 32) * 5) || (kept_size == size[itype]))
+					continue;
+				void* block[16];
+				const int count = (int)(page_size[itype] / size[itype]);
+				for (int iblock = 0; iblock < count; ++iblock) {
+					block[iblock] = rpmalloc(size[itype]);
+					failed |= !block[iblock];
+				}
+				for (int iblock = 0; iblock < count; ++iblock)
+					rpfree(block[iblock]);
+				rpfree(rpmalloc((size[itype] / 32) * 5));
+				kept[kept_count] = rpmalloc(kept_size);
+				failed |= !kept[kept_count++];
+			}
+		}
+		rpmalloc_global_statistics(&after);
+		for (int iblock = 0; iblock < kept_count; ++iblock)
+			rpfree(kept[iblock]);
+		unused_test_finalize();
+		if (failed)
+			return test_fail("Allocation failed");
+		if (after.active > (before.active + ((3 + free_pages) * page_size[itype])))
+			return test_fail("Pages with all memory committed each kept for a single block");
+	}
+	printf("Unused page kept block tests passed\n");
+	return 0;
+}
+
+static int
+test_page_unused_policy(void) {
+	// A thread that never decommits holds unused pages of two sizes with all memory committed, and then uses more and
+	// more of a page of a third size. That commits memory, and decommits the unused pages under the default policy,
+	// before the page of a fourth size with little committed
+	const size_t mib = 1024 * 1024;
+	size_t decommitted[2] = {0, 0};
+	int decommits = 0;
+	int failed = 0;
+	for (int ipolicy = 0; ipolicy < 2; ++ipolicy) {
+		unused_test_initialize(0);
+		if (ipolicy)
+			rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_OFF);
+		rpmalloc_global_statistics_t before;
+		rpmalloc_global_statistics_t after;
+		rpmalloc_global_statistics(&before);
+		void* block[2][32];
+		void* grow[8];
+		grow[0] = rpmalloc(2 * mib);
+		rpfree(rpmalloc(320 * 1024));
+		for (int isize = 0; isize < 2; ++isize) {
+			for (int iblock = 0; iblock < (32 >> isize); ++iblock) {
+				block[isize][iblock] = rpmalloc((mib / 2) << isize);
+				failed |= !block[isize][iblock];
+			}
+		}
+		for (int isize = 0; isize < 2; ++isize) {
+			for (int iblock = 0; iblock < (32 >> isize); ++iblock)
+				rpfree(block[isize][iblock]);
+		}
+		for (int iblock = 1; iblock < 8; ++iblock)
+			grow[iblock] = rpmalloc(2 * mib);
+		for (int iblock = 0; iblock < 8; ++iblock) {
+			failed |= !grow[iblock];
+			rpfree(grow[iblock]);
+		}
+		rpmalloc_global_statistics(&after);
+		decommitted[ipolicy] = after.decommitted - before.decommitted;
+		// Zero without statistics
+		decommits = after.active && !rpmalloc_config()->disable_decommit;
+		rpmalloc_thread_set_decommit_policy(RPMALLOC_DECOMMIT_DEFAULT);
+		unused_test_finalize();
+	}
+	if (failed)
+		return test_fail("Allocation failed");
+	if (decommitted[1])
+		return test_fail("Unused page decommitted by a thread that never decommits");
+	if (decommits && (decommitted[0] < (24 * mib)))
+		return test_fail("Unused pages not decommitted as another grows");
+	printf("Unused page policy tests passed\n");
+	return 0;
+}
+
+//! Alternate two sizes, the first of 512KiB, with pages of 1MiB and 2MiB blocks left unused with all memory committed.
+//  Returns nonzero if they do not end up with a page each that they keep
+static int
+unused_test_settle(size_t second, int first_used, int before) {
+	const size_t mib = 1024 * 1024;
+	const uintptr_t page_mask = ~(uintptr_t)((16 * mib) - 1);
+	void* block[2][16];
+	int failed = 0;
+	// Each size takes the page of the one before
+	for (int iround = 0; iround < before; ++iround) {
+		for (size_t size = mib / 2; size <= (2 * mib); size += mib / 4)
+			failed |= unused_test_fill(size);
+	}
+	if (first_used)
+		rpfree(rpmalloc(mib / 2));
+	for (int isize = 0; isize < 2; ++isize) {
+		for (int iblock = 0; iblock < (16 >> isize); ++iblock) {
+			block[isize][iblock] = rpmalloc(mib << isize);
+			failed |= !block[isize][iblock];
+		}
+	}
+	for (int isize = 0; isize < 2; ++isize) {
+		for (int iblock = 0; iblock < (16 >> isize); ++iblock)
+			rpfree(block[isize][iblock]);
+	}
+	uintptr_t page[2] = {0, 0};
+	for (int iround = 0; iround < 6; ++iround) {
+		for (int isize = 0; isize < 2; ++isize) {
+			void* alternate = rpmalloc(isize ? second : (mib / 2));
+			failed |= !alternate || ((iround > 3) && (((uintptr_t)alternate & page_mask) != page[isize]));
+			page[isize] = (uintptr_t)alternate & page_mask;
+			rpfree(alternate);
+		}
+	}
+	return failed || (page[0] == page[1]);
+}
+
+static int
+test_page_unused_settle(void) {
+	// Two sizes in use one block at a time do not take a page from each other over and over while pages of other sizes
+	// are left unused. Without a page of their own they take those pages, also if the second size is one of them. With
+	// a page of the first size, with little committed, the second size takes that, and the first size then another one.
+	// Also if every size took a page of another before
+	for (int itest = 0; itest < 24; ++itest) {
+		unused_test_initialize(itest & 1);
+		int failed = unused_test_settle((size_t)((itest & 2) ? 1024 : 768) * 1024, itest & 4, itest / 8);
+		unused_test_finalize();
+		if (failed)
+			return test_fail("Two sizes take a page from each other with pages of other sizes unused");
+	}
+	printf("Unused page settle tests passed\n");
+	return 0;
+}
+
+static int
+test_page_unused_reuse(void) {
+	// A thread using one block size after another, everything freed in between, reuses the pages kept for the previous
+	// sizes once they take more than a page of memory, instead of holding a page of each of the 12 size classes of the
+	// page type: its committed memory stays within a few pages. Also if it holds a page of every size class before,
+	// each with one block used, if other threads free the blocks, and if the memory is never decommitted. Two
+	// alternating sizes keep their pages, and a page with a block in use is left alone. Each size is used again with
+	// fewer blocks, leaving others in the heap free list of the size
+	const size_t mib = 1024 * 1024;
+	const size_t page_size[2] = {4 * mib, 16 * mib};
+	const size_t largest[2] = {256 * 1024, 2 * mib};
+	const size_t active_limit[2] = {13 * mib, 80 * mib};
+	for (int itype = 0; itype < 2; ++itype) {
+		for (int imode = 0; imode < 4; ++imode) {
+			unused_test_initialize(imode == 3);
+			static unused_test_t test;
+			memset(&test, 0, sizeof(test));
+			test.page_size = page_size[itype];
+			test.remote = (imode == 2);
+			unsigned char* used = rpmalloc(largest[itype]);
+			if (!used)
+				return test_fail("Allocation failed");
+			memset(used, 0xa5, largest[itype]);
+			rpmalloc_global_statistics_t before;
+			rpmalloc_global_statistics_t after;
+			rpmalloc_global_statistics(&before);
+			for (int iround = (imode == 1) ? 0 : 1; iround < 4; ++iround) {
+				for (size_t base = largest[itype] / 8; base < largest[itype]; base *= 2) {
+					for (size_t step = 5; step <= 8; ++step) {
+						if (unused_test_phase(&test, (base / 4) * step, iround ? KEPT_PAGE_BLOCKS : 1) ||
+						    unused_test_phase(&test, (base / 4) * step, iround ? (KEPT_PAGE_BLOCKS / 2) : 1))
+							return -1;
+					}
+				}
+			}
+			rpmalloc_global_statistics(&after);
+			// One page in use, one of the previous size, one page of memory in others, and one other threads freed the
+			// blocks of that the heap has yet to collect. A page of every class takes 17 and 112MiB
+			if (after.active && (after.active > (before.active + active_limit[itype])))
+				return test_fail("Memory of a page kept for every size class of a large page type");
+			// Without statistics or decommit the pages of the 12 classes are seen from the block addresses
+			if (!after.active && (!imode || (imode == 3)) && (test.page_count > 10))
+				return test_fail("A page kept for every size class of a large page type");
+			if (unused_test_alternate(page_size[itype], largest[itype] / 2, (largest[itype] / 8) * 5) ||
+			    unused_test_alternate(page_size[itype], largest[itype], (largest[itype] / 8) * 7))
+				return -1;
+			for (size_t ibyte = 0; ibyte < largest[itype]; ibyte += 1024) {
+				if (used[ibyte] != 0xa5)
+					return test_fail("Block in a page of a size class changed");
+			}
+			rpfree(used);
+			unused_test_finalize();
+		}
+	}
+	printf("Unused page reuse tests passed\n");
+	return 0;
+}
+
 static int
 test_heap_overlap_assert(void) {
 #if defined(__linux__) && ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS && !RPMALLOC_TEST_OVERRIDE
@@ -11730,6 +12228,20 @@ test_run(int argc, char** argv) {
 	if (test_page_size_decommit())
 		return -1;
 	if (test_page_share())
+		return -1;
+	if (test_page_unused_reuse())
+		return -1;
+	if (test_page_unused_touched())
+		return -1;
+	if (test_page_unused_mark())
+		return -1;
+	if (test_page_unused_rounds())
+		return -1;
+	if (test_page_unused_kept_block())
+		return -1;
+	if (test_page_unused_policy())
+		return -1;
+	if (test_page_unused_settle())
 		return -1;
 	if (test_heap_block_share())
 		return -1;
