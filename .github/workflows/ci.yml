@@ -53,6 +53,13 @@ jobs:
             found=1; echo "::group::$b"; "$b"; echo "::endgroup::"
           done
           [ "$found" -eq 1 ] || { echo "no test binaries found"; exit 1; }
+      # HUGE_CACHE_SLOT_COUNT=0 builds without the huge block cache, for the library and the tests alike
+      - name: Build and run the tests without the huge block cache
+        if: matrix.toolchain == 'gcc'
+        run: |
+          gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE $RP_DEFS -DHUGE_CACHE_SLOT_COUNT=0 $RP_INC \
+            $RP_SRC -lpthread -o rpmalloc-test-no-huge-cache
+          RPMALLOC_TEST_SCALE=50 ./rpmalloc-test-no-huge-cache
       # rpmalloc.h has a last branch for compilers that define none of __clang__, __GNUC__ and _MSC_VER: compile
       # rpmalloc.c with clang posing as one, in the default configuration without the override, which on glibc needs
       # GCC, Clang or TinyCC, and in the test configuration

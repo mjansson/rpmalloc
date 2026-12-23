@@ -62,6 +62,14 @@
 #define RPMALLOC_TEST_OVERRIDE 0
 #endif
 
+// The tests are built with the defines of the library. Zero if it is built without the huge block cache, where a freed
+// huge block is unmapped at once, and the parts of the tests that need a cached mapping are left out
+#if defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0)
+#define TEST_HUGE_CACHE 0
+#else
+#define TEST_HUGE_CACHE 1
+#endif
+
 #define pointer_offset(ptr, ofs) (void*)((char*)(ptr) + (ptrdiff_t)(ofs))
 #define pointer_diff(first, second) (ptrdiff_t)((const char*)(first) - (const char*)(second))
 
@@ -2182,7 +2190,10 @@ test_trim_pass(rpmalloc_heap_t* heap, const char* name) {
 	if (!huge)
 		return test_fail("Allocation failed");
 	memset(huge, 0x5a, 32 * mib);
+#if TEST_HUGE_CACHE
+	// Without the cache the free unmaps it, and leaves nothing of it to the trim
 	total += 32 * mib;
+#endif
 	for (int iblock = 0; iblock < BLOCK_COUNT; ++iblock) {
 		if (heap)
 			rpmalloc_heap_free(heap, block[iblock]);
@@ -2199,8 +2210,10 @@ test_trim_pass(rpmalloc_heap_t* heap, const char* name) {
 	else
 		rpmalloc_thread_trim();
 	size_t trimmed = test_resident_size();
-	// Most of the freed memory is released, the heap keeps its metadata and the pages other tests left resident
-	if ((resident < trimmed) || ((resident - trimmed) < (total / 2))) {
+	// Most of the freed memory is released, the heap keeps its metadata and the pages other tests left resident. The
+	// pages a heap decommitted by itself, before the trim, are a larger part of it without the huge block
+	const size_t least = TEST_HUGE_CACHE ? (total / 2) : (total / 3);
+	if ((resident < trimmed) || ((resident - trimmed) < least)) {
 		printf("%s: resident %zu KiB, after trim %zu KiB, freed %zu KiB\n", name, resident / 1024, trimmed / 1024,
 		       total / 1024);
 		return test_fail("Trim did not release the memory of free pages");
@@ -2369,7 +2382,7 @@ test_heap_huge_pages(void) {
 		return test_fail("Huge block of a heap with the default mode not advised");
 	rpmalloc_heap_free(default_heap, plain);
 
-#if !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+#if TEST_HUGE_CACHE
 	// The cached mapping advised for huge pages is not reused by a heap with huge pages off, and is by one with them on
 	rpmalloc_heap_free(huge_heap, block);
 	void* other = rpmalloc_heap_alloc(small_heap, 16 * mib);
@@ -3702,7 +3715,15 @@ test_heap_reset(void) {
 				block[iblock] = rpmalloc_heap_alloc(heap, size);
 			if (!block[iblock])
 				return test_fail("Allocation failed");
+#if !TEST_HUGE_CACHE
+			long faults_block = test_reset_faults();
+#endif
 			memset(block[iblock], (iblock + iteration) & 0xFF, size);
+#if !TEST_HUGE_CACHE
+			// The last reset unmapped the huge block, the faults of the pages of a new one do not count
+			if (iblock == 7)
+				faults += test_reset_faults() - faults_block;
+#endif
 			if (iblock & 1)
 				rpmalloc_heap_free(heap, block[iblock - 1]);
 		}
@@ -4339,7 +4360,7 @@ test_huge_thp_resize(void) {
 		return test_fail("Transparent huge page block grown in place has pages resident past its committed size");
 	rpfree(block);
 
-#if !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+#if TEST_HUGE_CACHE
 	// The cached mapping, committed below the request, is committed up to the end of its huge page
 	before = test_huge_committed();
 	unsigned char* reused = rpmalloc(6 * mib + 4096);
@@ -8424,6 +8445,9 @@ test_error_callback(void) {
 
 #if defined(__linux__)
 #include <sys/resource.h>
+#endif
+
+#if defined(__linux__) && TEST_HUGE_CACHE
 static size_t test_remap_fail_calls;
 
 static int
@@ -8437,7 +8461,7 @@ test_remap_fail_callback(size_t size) {
 static int
 test_huge_remap_fail(void) {
 // The fallback reuses a cached mapping, which needs the huge block cache
-#if defined(__linux__) && !(defined(HUGE_CACHE_SLOT_COUNT) && (HUGE_CACHE_SLOT_COUNT == 0))
+#if defined(__linux__) && TEST_HUGE_CACHE
 	// A huge block growing through mremap maps its target first. When that map fails the reallocation falls back to
 	// allocate, copy and free, which reuses a cached mapping here, so the map fail callback must not be called for the
 	// failed target map of a reallocation that succeeds. Decommit is disabled so the block has no reserved range to
@@ -8522,6 +8546,7 @@ test_limit_address_space(int resource, size_t room) {
 #endif
 
 #if defined(__linux__)
+#if TEST_HUGE_CACHE
 //! Limit the data size to the current one plus the given room
 static int
 test_limit_data_size(size_t room) {
@@ -8537,9 +8562,12 @@ test_limit_data_size(size_t room) {
 	limit.rlim_cur = (rlim_t)(strtoull(data + 7, 0, 10) * 1024) + room;
 	return setrlimit(RLIMIT_DATA, &limit);
 }
+#endif
 
-static atomic_int reserve_limit_started;
 static atomic_int reserve_limit_go;
+
+#if TEST_HUGE_CACHE
+static atomic_int reserve_limit_started;
 static atomic_int reserve_limit_failed;
 
 static void
@@ -8622,6 +8650,7 @@ reserve_limit_threads(int thread_count, size_t size, size_t below, int cached_co
 		return test_fail("Cached huge mappings failed the first allocations of threads under a limit");
 	return 0;
 }
+#endif
 
 static void* reserve_limit_kept[3];
 static int reserve_limit_kept_count;
@@ -8643,7 +8672,7 @@ reserve_limit_map_fail(size_t size) {
 }
 
 //! A map fails under a limit, and the map fail callback frees huge blocks. They end up in the cache, which is unmapped
-//  for each try
+//  for each try, or are unmapped at once without it
 static int
 reserve_limit_callback(void) {
 	const size_t mib = 1024 * 1024;
@@ -8673,6 +8702,7 @@ reserve_limit_callback(void) {
 	return (failed || !block) ? test_fail("Blocks freed by the map fail callback did not make room for the map") : 0;
 }
 
+#if TEST_HUGE_CACHE
 //! The mappings are reserve only, the limit is reached by the commit of a page or block and not by its map
 static int
 reserve_limit_commit(void) {
@@ -8709,6 +8739,7 @@ reserve_limit_commit(void) {
 	return failed ? test_fail("Cached huge mappings failed a commit under a limit") : 0;
 }
 #endif
+#endif
 
 #if defined(__linux__)
 static void* reserve_limit_grown;
@@ -8724,7 +8755,7 @@ reserve_limit_grow_thread(void* arg) {
 }
 #endif
 
-#if defined(__linux__) && RPMALLOC_TEST_YIELD_POINTS
+#if defined(__linux__) && RPMALLOC_TEST_YIELD_POINTS && TEST_HUGE_CACHE
 static void
 reserve_limit_trim_thread(void* arg) {
 	void* block = rpmalloc(50 * 1024 * 1024);
@@ -8857,6 +8888,7 @@ test_huge_reserve_limit(void) {
 			return test_fail("Huge blocks reserved the address range a resource limit allows");
 		rpmalloc_thread_trim();
 
+#if TEST_HUGE_CACHE
 		// The cached mappings of blocks freed before the limit is set hold the range they reserved. They are unmapped
 		// for a map the limit has no room for otherwise
 		for (size_t iblock = 0; iblock < 16; ++iblock)
@@ -8871,6 +8903,7 @@ test_huge_reserve_limit(void) {
 			return test_fail("Cached huge mappings kept while a resource limit failed an allocation");
 		rpfree(block[0]);
 		rpmalloc_thread_trim();
+#endif
 
 		// A reallocation asks for more than the size, for further growth, but does with the size if there is no room.
 		// The block is allocated under a limit, so it has no range to grow into in place, and the maps need the span
@@ -8914,14 +8947,18 @@ test_huge_reserve_limit(void) {
 		rpfree(reserve_limit_grown);
 		rpmalloc_finalize();
 	}
+#if TEST_HUGE_CACHE
 	// Each cached mapping takes 256MiB of address range. The block of 300MiB fits in none, and mapping it takes 556MiB
 	// until the map is aligned
 	if (reserve_limit_threads(6, 64, 0, 16, 4 * mib, 0) ||
 	    reserve_limit_threads(2, 300 * mib, 700 * mib, 8, 16 * mib, 0) ||
 	    reserve_limit_threads(6, 64, 0, 16, 4 * mib, 1) || reserve_limit_threads(8, 3 * mib, 0, 16, 4 * mib, 1) ||
-	    reserve_limit_commit() || reserve_limit_callback())
+	    reserve_limit_commit())
 		return -1;
-#if RPMALLOC_TEST_YIELD_POINTS
+#endif
+	if (reserve_limit_callback())
+		return -1;
+#if RPMALLOC_TEST_YIELD_POINTS && TEST_HUGE_CACHE
 	int trimmed = 1;
 	for (int iround = 0; (iround < 5) && (trimmed > 0); ++iround)
 		trimmed = reserve_limit_trim();
@@ -9041,7 +9078,8 @@ test_huge_grow(void) {
 	rpmalloc_heap_release(heap);
 
 	// A freed, cached mapping that fits the grown size is used instead of a remap. The block grows by its size, so
-	// the cache is preferred with transparent huge pages too
+	// the cache is preferred with transparent huge pages too. Without the cache the block grows into the address range
+	// the free unmapped, or is remapped. Neither way faults in its pages
 	unsigned char* cached = rpmalloc(500 * mib);
 	block = rpmalloc(200 * mib);
 	if (!cached || !block)
@@ -9055,11 +9093,13 @@ test_huge_grow(void) {
 	if (!grown)
 		return test_fail("Huge reallocation failed");
 	if (!test_check_pages(grown, 200 * mib, 4))
-		return test_fail("Data not preserved by huge block growth into cached mapping");
+		return test_fail("Data not preserved by huge block growth");
+#if TEST_HUGE_CACHE
 	if (grown != cached)
 		return test_fail("Huge block not grown into a fitting cached mapping");
+#endif
 	if (faults > 4096)
-		return test_fail("Huge block growth into a cached mapping faulted in pages");
+		return test_fail("Huge block growth faulted in pages");
 	rpfree(grown);
 
 	// A thread without a heap of its own does not grow a block into a cached mapping on the fallback heap
@@ -9598,6 +9638,8 @@ test_interface_copy(void) {
 	return 0;
 }
 
+#if TEST_HUGE_CACHE
+
 //! Set if huge blocks may use transparent huge pages: on Linux with a huge page of at most 2MiB, either with
 //  enable_thp or unless explicit huge pages are in use, disable_thp is set or the system mode is "never", as huge
 //  blocks then get huge pages by default
@@ -10030,6 +10072,115 @@ test_huge_cache(void) {
 	printf("Huge cache tests passed\n");
 	return 0;
 }
+
+#else
+
+//! Check the mapped and huge allocation statistics are back at the given ones, all zero without statistics
+static int
+test_huge_unmapped(const rpmalloc_global_statistics_t* baseline) {
+	rpmalloc_global_statistics_t stats;
+	rpmalloc_global_statistics(&stats);
+	return (stats.mapped == baseline->mapped) && (stats.huge_alloc == baseline->huge_alloc);
+}
+
+static int
+test_huge_cache(void) {
+	// Built without the huge block cache, the free of a huge block unmaps it at once, also after a reallocation resized
+	// or moved it, and when the heap it is from frees all its blocks. Resizing in place needs no cache, and a calloc
+	// after the free of a written block reads as zero
+	const size_t mib = 1024 * 1024;
+	const size_t span_size = 256 * mib;
+	for (int disable_decommit = 0; disable_decommit < 2; ++disable_decommit) {
+		rpmalloc_config_t config = {0};
+		config.disable_decommit = disable_decommit;
+		rpmalloc_initialize_config(0, &config);
+		const int decommit = !rpmalloc_config()->disable_decommit;
+		// Map the heap and span of the thread first
+		rpfree(rpmalloc(16));
+		rpmalloc_global_statistics_t baseline;
+		rpmalloc_global_statistics_t stats;
+		rpmalloc_global_statistics(&baseline);
+
+		unsigned char* block = rpmalloc(48 * mib);
+		if (!block)
+			return test_fail("Huge allocation failed");
+		rpmalloc_global_statistics(&stats);
+		if (baseline.mapped && (stats.mapped < (baseline.mapped + 48 * mib)))
+			return test_fail("Huge block not counted as mapped");
+		// See the test of the cache, the range past the block is reserved unless the system charges it
+		const int reserved = decommit && (stats.mapped >= (baseline.mapped + span_size));
+		memset(block, 0x5a, 48 * mib);
+		rpfree(block);
+		if (!test_huge_unmapped(&baseline))
+			return test_fail("Freed huge block not unmapped without the huge block cache");
+
+		unsigned char* zeroed = rpcalloc(1, 48 * mib);
+		if (!zeroed)
+			return test_fail("Huge allocation failed");
+		for (size_t ibyte = 0; ibyte < (48 * mib); ibyte += 509) {
+			if (zeroed[ibyte])
+				return test_fail("Huge block not zeroed by calloc");
+		}
+		memset(zeroed, 0x33, 48 * mib);
+		block = rprealloc(zeroed, 100 * mib);
+		if (!block)
+			return test_fail("Huge reallocation failed");
+		if (reserved && (block != zeroed))
+			return test_fail("Huge block not grown in place within its reserved range");
+		unsigned char* shrunk = rprealloc(block, 20 * mib);
+		if (shrunk != block)
+			return test_fail("Huge block not shrunk in place");
+		for (size_t ibyte = 0; ibyte < (20 * mib); ibyte += 4093) {
+			if (shrunk[ibyte] != 0x33)
+				return test_fail("Data not preserved by huge block resize");
+		}
+		rpfree(shrunk);
+		if (!test_huge_unmapped(&baseline))
+			return test_fail("Freed resized huge block not unmapped without the huge block cache");
+
+		// Too large to grow in place, the old mapping is freed or becomes part of the new one
+		block = rpmalloc(48 * mib);
+		if (!block)
+			return test_fail("Huge allocation failed");
+		memset(block, 0x44, 48 * mib);
+		block = rprealloc(block, 600 * mib);
+		if (!block)
+			return test_fail("Huge reallocation failed");
+		for (size_t ibyte = 0; ibyte < (48 * mib); ibyte += 4093) {
+			if (block[ibyte] != 0x44)
+				return test_fail("Data not preserved by huge block growth");
+		}
+		rpfree(block);
+		if (!test_huge_unmapped(&baseline))
+			return test_fail("Freed huge block that was moved not unmapped without the huge block cache");
+
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		// One block freed on its own, the other by the heap
+		rpmalloc_heap_t* heap = rpmalloc_heap_acquire();
+		if (!heap)
+			return test_fail("Heap acquire failed");
+		// A heap released by another test can hold spans, which are unmapped as well
+		rpmalloc_heap_free_all(heap);
+		rpmalloc_global_statistics(&baseline);
+		block = rpmalloc_heap_alloc(heap, 48 * mib);
+		if (!block || !rpmalloc_heap_alloc(heap, 20 * mib))
+			return test_fail("Huge allocation failed");
+		rpmalloc_heap_free(heap, block);
+		rpmalloc_heap_free_all(heap);
+		if (!test_huge_unmapped(&baseline))
+			return test_fail("Huge blocks a heap freed not unmapped without the huge block cache");
+		rpmalloc_heap_release(heap);
+#endif
+		rpmalloc_finalize();
+	}
+	rpmalloc_config_t config = {0};
+	rpmalloc_initialize_config(0, &config);
+	rpmalloc_finalize();
+	printf("Huge blocks without cache tests passed\n");
+	return 0;
+}
+
+#endif
 
 enum { COLLECT_BLOCKS = 48 * 16 };
 
@@ -13909,7 +14060,7 @@ commit_limit_callback(void) {
 	return failed ? test_fail("Commit not tried again for as long as the map fail callback asked for it") : 0;
 }
 
-#if RPMALLOC_TEST_YIELD_POINTS
+#if RPMALLOC_TEST_YIELD_POINTS && TEST_HUGE_CACHE
 extern atomic_uint rpmalloc_test_huge_unmap_delay_ms;
 extern atomic_uint rpmalloc_test_huge_unmap_wait_ms;
 
@@ -13970,7 +14121,7 @@ test_commit_limit(void) {
 	if (!disable_decommit) {
 		if ((shares && commit_limit_together()) || commit_limit_quiet() || commit_limit_callback())
 			return -1;
-#if RPMALLOC_TEST_YIELD_POINTS && !defined(HUGE_CACHE_SLOT_COUNT)
+#if RPMALLOC_TEST_YIELD_POINTS && TEST_HUGE_CACHE
 		if (commit_limit_wait(0, 200, 10000, 1) || commit_limit_wait(1, 200, 10000, 1) ||
 		    commit_limit_wait(0, 2000, 50, 0))
 			return -1;
