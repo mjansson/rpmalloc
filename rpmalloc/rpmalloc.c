@@ -174,6 +174,12 @@ mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 //! Build as a dynamic library, on Windows initializing and finalizing the allocator and threads in DllMain
 #define ENABLE_DYNAMIC_LINK 0
 #endif
+#ifndef ENABLE_FORK_HANDLER
+//! Register a handler with pthread_atfork that makes the allocator usable in the child of a fork of a multithreaded
+//  program, see rpmalloc_fork_child
+#define ENABLE_FORK_HANDLER 1
+#endif
+
 #ifndef ENABLE_OVERRIDE
 //! Enable the standard library malloc/free/new/delete overrides. rpmalloc then also backs the C runtime's own
 //  allocations, such as per-thread TLS allocated by the loader, which are still live at finalize: unmap_on_finalize
@@ -541,10 +547,24 @@ static atomic_uint test_yield_counter;
 #define WAIT_SPIN_YIELD_THRESHOLD 100
 #endif
 
-//! The PowerPC pause hint may never have been compiled
+#if ENABLE_FORK_HANDLER && PLATFORM_POSIX && (defined(__GNUC__) || defined(__clang__))
+#define USE_FORK_HANDLER 1
+static void
+fork_wait_check(void);
+#else
+#define USE_FORK_HANDLER 0
+#define fork_wait_check() \
+	do {                  \
+	} while (0)
+#endif
+
+//! A thread waiting long checks once if it waits in the child of a fork, see fork_wait_check. The PowerPC pause hint
+//  may never have been compiled
 static inline void
 wait_spin(uint32_t* spin_count) {
 	if (++(*spin_count) >= WAIT_SPIN_YIELD_THRESHOLD) {
+		if (*spin_count == WAIT_SPIN_YIELD_THRESHOLD)
+			fork_wait_check();
 		thread_yield();
 		return;
 	}
@@ -657,6 +677,11 @@ atomic_size_t rpmalloc_test_commit_limit;
 #define HEAP_LOCK_WAIT_MS 2
 
 #if RPMALLOC_TEST_YIELD_POINTS
+//! Set by the tests for the fork handler to take every lock as held by another thread at the fork and its lists as cut
+//  short in a change, to 1 for the lists to be repaired where they can be, and to 2 for them to be dropped
+atomic_uint rpmalloc_test_fork_locks_lost;
+//! Queued heaps an orphan pass was using at the fork, dropped by the fork handler in the child
+atomic_uint rpmalloc_test_fork_heaps_dropped;
 //! Milliseconds a free waits for the heap lock, see heap_lock_acquire_bounded, raised by the tests holding the lock
 atomic_uint rpmalloc_test_heap_lock_wait_ms = HEAP_LOCK_WAIT_MS;
 #define heap_lock_wait_ms() atomic_load_explicit(&rpmalloc_test_heap_lock_wait_ms, memory_order_relaxed)
@@ -1311,6 +1336,53 @@ heap_blocks_left_set(void) {
 //! Heaps threads took from the queue of released heaps, counted under the heap lock. Each moves the heaps below it up
 static uint32_t global_heap_adopted;
 static atomic_uint global_heap_id = 1;
+#if USE_FORK_HANDLER && (!(defined(__linux__) || defined(__ANDROID__)) || RPMALLOC_TEST_YIELD_POINTS)
+#define FORK_DROP_LISTS 1
+//! Highest heap ID at the fork in a child that dropped every list, or in a child of such a child, zero otherwise, see
+//  rpmalloc_fork_child
+static unsigned int global_fork_heap_id;
+//! Set while the child of a fork drops every list. A child of such a child keeps its own lists if it can
+static int global_fork_dropping;
+#else
+#define FORK_DROP_LISTS 0
+#endif
+
+#if USE_FORK_HANDLER
+//! Highest heap ID at the fork in the child of a program with other threads if other heaps than the one of its thread
+//  were in use, zero otherwise. Their threads were cut short in using them, so nothing walks their pages and spans
+static unsigned int global_fork_used_id;
+//! Set in the child of a program with other threads, for the finalize to not check the counters: the blocks of the
+//  other threads, the ones they had freed and not handed over yet, and what they had taken off the lists, are never
+//  freed
+#if ENABLE_ASSERTS
+static int global_fork_counters_off;
+#endif
+#else
+#define global_fork_used_id 0U
+#define global_fork_counters_off 0
+#endif
+
+//! Check if this is the child of a fork that dropped every list, or a child of one. The pages and huge spans of the
+//  dropped lists are still marked as linked, their links must not be followed
+static inline int
+fork_lists_dropped(void) {
+#if FORK_DROP_LISTS
+	return (global_fork_heap_id != 0);
+#else
+	return 0;
+#endif
+}
+
+//! Check if a heap is from before a fork that dropped every list. It is in no list and stays so once released
+static inline int
+fork_heap_dropped(const heap_t* heap) {
+#if FORK_DROP_LISTS
+	return (heap->id <= global_fork_heap_id);
+#else
+	(void)sizeof(heap);
+	return 0;
+#endif
+}
 //! Global initialization state. The first allocation of any thread can run rpmalloc_initialize, so threads can race
 //  to it: one performs the global setup while the others wait, as they must never allocate against a partially
 //  written global_config. The release store of DONE publishes the global_config writes to the threads observing it
@@ -1650,6 +1722,13 @@ typedef struct thread_context_t {
 	//! Pages of small blocks the thread took for a size class, for heap_get_page_generic to look at the shared pages at
 	//  some of them only
 	uint32_t small_page_count;
+	//! ID of this process while the thread forks, zero otherwise. In the child it is the one of the parent until the
+	//  fork handler ran, see fork_wait_check
+	int fork_pid;
+	//! Forks the thread is in, more than one if a fork handler of another library forks
+	uint32_t fork_depth;
+	//! Set in a fork if the program has or had other threads
+	uint32_t fork_threaded;
 } thread_context_t;
 
 //! Bytes of blocks a free chain holds before it is pushed, bounding what a thread stopping at no flush point (a
@@ -1668,7 +1747,7 @@ typedef struct thread_context_t {
 //  exit push may not run again
 #define CHAIN_EXIT_FINALIZED 2
 
-static _Thread_local thread_context_t global_thread TLS_MODEL = {&global_heap_fallback, 0, 0, 0, 0, 0, 0, 0};
+static _Thread_local thread_context_t global_thread TLS_MODEL = {&global_heap_fallback, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 #if PLATFORM_WINDOWS
 //! Set on the thread of the first initialization of the process, taken as the main thread by the thread destructor. Kept
@@ -1820,6 +1899,40 @@ get_thread_id(void) {
 #endif
 	return tid;
 #endif
+}
+
+#if USE_FORK_HANDLER
+//! Keep the compiler from moving list stores across this point. The child of a fork on Linux gets the memory as it was
+//  at one point of the instructions of every other thread, so a list change ordered by these can be repaired from any
+//  point of it, see rpmalloc_fork_child
+#define fork_store_order()                          \
+	do {                                            \
+		atomic_signal_fence(memory_order_acq_rel);  \
+		test_yield_point();                         \
+	} while (0)
+#else
+#define fork_store_order() \
+	do {                   \
+	} while (0)
+#endif
+
+//! Acquire a spin lock, which holds the ID of the thread that has it for the fork handler
+static inline void
+spin_lock_acquire(atomic_uintptr_t* lock) {
+	uintptr_t this_lock = get_thread_id();
+	uintptr_t unlocked = 0;
+	uint32_t spin = 0;
+	while (!atomic_compare_exchange_weak_explicit(lock, &unlocked, this_lock, memory_order_acquire,
+	                                              memory_order_relaxed)) {
+		unlocked = 0;
+		wait_spin(&spin);
+	}
+	test_yield_point();
+}
+
+static inline void
+spin_lock_release(atomic_uintptr_t* lock) {
+	atomic_store_explicit(lock, 0, memory_order_release);
 }
 
 #if ENABLE_ASSERTS && RPMALLOC_FIRST_CLASS_HEAPS
@@ -2183,10 +2296,12 @@ memory_release_wait(const atomic_uint* count, uint64_t* start) {
 	return 0;
 }
 
-//! End the count of a thread giving memory back
+//! End the count of a thread giving memory back. It is zero after a fork by a signal handler that interrupted the
+//  thread, in the child
 static void
 memory_release_end(atomic_uint* count) {
-	atomic_fetch_sub_explicit(count, 1, memory_order_release);
+	if (EXPECTED(atomic_load_explicit(count, memory_order_relaxed) != 0))
+		atomic_fetch_sub_explicit(count, 1, memory_order_release);
 }
 
 //! Set if a decommit gives back what the system charged for a commit, which can then make room for another commit.
@@ -3624,18 +3739,12 @@ typedef struct huge_cache_trim_t {
 
 static inline void
 huge_cache_lock_acquire(void) {
-	uintptr_t lock = 0;
-	uint32_t spin = 0;
-	while (!atomic_compare_exchange_weak_explicit(&global_huge_cache.lock, &lock, 1, memory_order_acquire,
-	                                              memory_order_relaxed)) {
-		lock = 0;
-		wait_spin(&spin);
-	}
+	spin_lock_acquire(&global_huge_cache.lock);
 }
 
 static inline void
 huge_cache_lock_release(void) {
-	atomic_store_explicit(&global_huge_cache.lock, 0, memory_order_release);
+	spin_lock_release(&global_huge_cache.lock);
 }
 
 static inline size_t
@@ -4113,29 +4222,26 @@ static RPMALLOC_CACHE_ALIGNED span_huge_global_t global_span_huge_line;
 
 static void
 span_huge_global_lock_acquire(void) {
-	uintptr_t lock = 0;
-	uint32_t spin = 0;
-	while (!atomic_compare_exchange_weak_explicit(&global_span_huge_lock, &lock, 1, memory_order_acquire,
-	                                              memory_order_relaxed)) {
-		lock = 0;
-		wait_spin(&spin);
-	}
+	spin_lock_acquire(&global_span_huge_lock);
 }
 
 static void
 span_huge_global_lock_release(void) {
-	atomic_store_explicit(&global_span_huge_lock, 0, memory_order_release);
+	spin_lock_release(&global_span_huge_lock);
 }
 
 //! Add a chain of huge block spans flagged as globally tracked, linked both ways from first to last as the list is,
 //  to the global huge span list
 static void
 span_huge_global_link(span_t* first, span_t* last) {
+	if (UNEXPECTED(fork_heap_dropped(first->heap)))
+		return;
 	span_huge_global_lock_acquire();
 	span_t* head = global_span_huge;
 	last->next = head;
 	if (head)
 		span_get_huge_page(head)->prev = span_get_huge_page(last);
+	fork_store_order();
 	global_span_huge = first;
 	span_huge_global_lock_release();
 }
@@ -4152,6 +4258,8 @@ span_huge_global_add(span_t* span) {
 static void
 span_huge_global_remove(span_t* span) {
 	page_t* page = span_get_huge_page(span);
+	if (UNEXPECTED(fork_heap_dropped(span->heap)))
+		return;
 	span_huge_global_lock_acquire();
 	page_t* prev = page->prev;
 	span_t* next = span->next;
@@ -4159,6 +4267,7 @@ span_huge_global_remove(span_t* span) {
 		page_get_span(prev)->next = next;
 	else
 		global_span_huge = next;
+	fork_store_order();
 	if (next)
 		span_get_huge_page(next)->prev = prev;
 	span_huge_global_lock_release();
@@ -4456,6 +4565,7 @@ heap_used_link(heap_t* heap) {
 	heap->prev = 0;
 	if (global_heap_used)
 		global_heap_used->prev = heap;
+	fork_store_order();
 	global_heap_used = heap;
 }
 
@@ -4494,6 +4604,7 @@ heap_config_entry_allocate(void) {
 		first[ientry].next = (ientry + 1 < count) ? (first + ientry + 1) : 0;
 	heap_lock_acquire();
 	block->next = global_heap_config_block;
+	fork_store_order();
 	global_heap_config_block = block;
 	if (count > 1) {
 		first[count - 1].next = global_heap_config_free;
@@ -4680,6 +4791,9 @@ static heap_t*
 heap_allocate(int first_class) {
 	heap_t* heap = heap_allocate_new(first_class);
 	if (heap) {
+		// Released or never used at the fork, in the child of a fork it is not one of the heaps in use then
+		if (UNEXPECTED(heap->id <= global_fork_used_id))
+			heap->id = 1 + atomic_fetch_add_explicit(&global_heap_id, 1, memory_order_relaxed);
 		heap->policy = 0;
 		heap->owner_thread = get_thread_id();
 #if ENABLE_STATISTICS
@@ -5160,6 +5274,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 		heap->next->prev = heap->prev;
 	if (global_heap_used == heap)
 		global_heap_used = heap->next;
+	fork_store_order();
 	if (global_heap_release_ms > now)
 		now = global_heap_release_ms;
 	global_heap_release_ms = now;
@@ -5171,6 +5286,7 @@ heap_release(heap_t* heap, uint64_t now, int empty) {
 		heap_config_entry_t* config_entry = *link;
 		if (config_entry) {
 			*link = config_entry->next;
+			fork_store_order();
 			config_entry->next = global_heap_config_free;
 			global_heap_config_free = config_entry;
 		}
@@ -5558,50 +5674,49 @@ static atomic_uintptr_t global_page_orphan_lock;
 
 static void
 page_orphan_lock_acquire(void) {
-	uintptr_t lock = 0;
-	uint32_t spin = 0;
-	while (!atomic_compare_exchange_weak_explicit(&global_page_orphan_lock, &lock, 1, memory_order_acquire,
-	                                              memory_order_relaxed)) {
-		lock = 0;
-		wait_spin(&spin);
-	}
+	spin_lock_acquire(&global_page_orphan_lock);
 }
 
 static void
 page_orphan_lock_release(void) {
-	atomic_store_explicit(&global_page_orphan_lock, 0, memory_order_release);
+	spin_lock_release(&global_page_orphan_lock);
 }
 
-//! Push a chain of pages, linked through the page next pointer, to the front of an orphan list. Orphan lock held
+//! Push a chain of pages, linked through the page next pointer, to the front of an orphan list. Orphan lock held. The
+//  list kind of a page is set only while the page can be reached from the list, for the fork handler
 static void
 page_orphan_list_push(atomic_uintptr_t* list, page_t* chain, uint8_t list_kind) {
 	page_t* tail = chain;
 	chain->prev = 0;
-	tail->orphan_list = list_kind;
 	while (tail->next) {
 		tail->next->prev = tail;
 		tail = tail->next;
-		tail->orphan_list = list_kind;
 	}
 	page_t* head = (page_t*)atomic_load_explicit(list, memory_order_relaxed);
 	tail->next = head;
 	if (head)
 		head->prev = tail;
+	fork_store_order();
 	atomic_store_explicit(list, (uintptr_t)chain, memory_order_relaxed);
+	fork_store_order();
+	for (page_t* page = chain; page != head; page = page->next)
+		page->orphan_list = list_kind;
 }
 
 //! Unlink a page from an orphan list. Orphan lock held
 static void
 page_orphan_list_unlink(atomic_uintptr_t* list, page_t* page) {
+	page->orphan_list = 0;
+	fork_store_order();
 	if (page->prev)
 		page->prev->next = page->next;
 	else
 		atomic_store_explicit(list, (uintptr_t)page->next, memory_order_relaxed);
+	fork_store_order();
 	if (page->next)
 		page->next->prev = page->prev;
 	page->next = 0;
 	page->prev = 0;
-	page->orphan_list = 0;
 }
 
 //! Pop the first page of an orphan list, returns 0 if the list is empty. Orphan lock held
@@ -5788,17 +5903,12 @@ heap_can_share(const heap_t* heap) {
 
 static void
 page_shared_lock(page_shared_list_t* list) {
-	uintptr_t lock = 0;
-	uint32_t spin = 0;
-	while (!atomic_compare_exchange_weak_explicit(&list->lock, &lock, 1, memory_order_acquire, memory_order_relaxed)) {
-		lock = 0;
-		wait_spin(&spin);
-	}
+	spin_lock_acquire(&list->lock);
 }
 
 static void
 page_shared_unlock(page_shared_list_t* list) {
-	atomic_store_explicit(&list->lock, 0, memory_order_release);
+	spin_lock_release(&list->lock);
 }
 
 static inline uint32_t
@@ -6196,7 +6306,7 @@ _Static_assert((ORPHAN_REGION_SIZE / SMALL_PAGE_SIZE) * (1 << SPAN_SLOT_ENTRY_SH
 static void
 page_orphan_take_region(page_t* page, page_t** partial, page_t** empty) {
 	uint32_t region_pages = (uint32_t)(ORPHAN_REGION_SIZE / page_get_size(page));
-	if (region_pages < 2)
+	if ((region_pages < 2) || UNEXPECTED(fork_lists_dropped()))
 		return;
 	span_t* span = page_get_span(page);
 	uint32_t page_index = (uint32_t)((pointer_diff(page, span) - SPAN_PAGE_ARRAY_OFFSET) / PAGE_HEADER_SIZE);
@@ -6658,6 +6768,8 @@ heap_release_trim(heap_t* heap) {
 #if PAGE_SHARE_DELAY_MS
 	page_shared_sweep(now, SIZE_MAX);
 #endif
+	if (UNEXPECTED(fork_heap_dropped(heap)))
+		return;
 	HEAP_USE_ENTER(heap);
 	if (atomic_load_explicit(&heap->page_pending, memory_order_relaxed))
 		heap_collect_pending_pages(heap);
@@ -8298,9 +8410,12 @@ rpmalloc_linker_reference(void) {
 #define HEAP_STATE_ACTIVE 0
 #define HEAP_STATE_IDLE 1
 #define HEAP_STATE_REAPING 2
+//! Given up in the child of a fork, another thread was reaping the heap at the fork
+#define HEAP_STATE_LOST 3
 
-//! Take an idle heap back, waiting while a reap holds it. The acquire pairs with the release ending the reap
-static NOINLINE void
+//! Take an idle heap back, waiting while a reap holds it. The acquire pairs with the release ending the reap. Returns
+//  zero if the heap was given up, see rpmalloc_fork_child
+static NOINLINE int
 heap_idle_acquire(heap_t* heap) {
 	unsigned int state = HEAP_STATE_IDLE;
 	uint32_t spin = 0;
@@ -8308,20 +8423,24 @@ heap_idle_acquire(heap_t* heap) {
 	                                              memory_order_relaxed)) {
 		rpmalloc_assert(state != HEAP_STATE_ACTIVE, "Idle heap taken back twice");
 		if (state == HEAP_STATE_ACTIVE)
-			return;
+			return 1;
+		if (UNEXPECTED(state == HEAP_STATE_LOST))
+			return 0;
 		if (state == HEAP_STATE_REAPING)
 			wait_spin(&spin);
 		state = HEAP_STATE_IDLE;
 	}
+	return 1;
 }
 
 //! Make the heap the calling thread left idle its thread heap again. Going idle cleared only the thread local
-//  pointer, the platform key and owner thread still name the heap
+//  pointer, the platform key and owner thread still name the heap. The thread is left without a heap if it was given up
 static NOINLINE void
 heap_idle_attach(heap_t* heap) {
-	heap_idle_acquire(heap);
+	int acquired = heap_idle_acquire(heap);
 	global_thread.idle_heap = 0;
-	global_thread.heap = heap;
+	if (EXPECTED(acquired))
+		global_thread.heap = heap;
 }
 
 //! Release the heap of an exiting thread. Windows also runs this for the thread exiting the process, after it
@@ -8341,7 +8460,8 @@ rpmalloc_thread_destructor(void* value) {
 #if defined(__APPLE__)
 	if (value && (value != global_heap_default)) {
 		if (atomic_load_explicit(&((heap_t*)value)->idle_state, memory_order_relaxed) != HEAP_STATE_ACTIVE) {
-			heap_idle_acquire(value);
+			if (UNEXPECTED(!heap_idle_acquire(value)))
+				return;
 			if (global_thread.idle_heap == value)
 				global_thread.idle_heap = 0;
 		}
@@ -8416,6 +8536,380 @@ rpmalloc_module_detach(void) {
 }
 #endif
 
+#if USE_FORK_HANDLER
+#if defined(__has_include)
+#if __has_include(<sys/single_threaded.h>)
+#include <sys/single_threaded.h>
+#define FORK_SINGLE_THREADED __libc_single_threaded
+#endif
+#endif
+#if defined(__FreeBSD__) || defined(__DragonFly__)
+extern int __isthreaded;
+#endif
+
+//! Check if the program has other threads, or had some, called before a fork. A thread that only frees blocks takes no
+//  heap, and another can take its first heap during the fork, so the heaps do not tell. Assumes there are some where
+//  the system does not tell
+static inline int
+fork_is_threaded(void) {
+#if defined(__APPLE__)
+	return pthread_is_threaded_np() != 0;
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+	return __isthreaded != 0;
+#elif defined(FORK_SINGLE_THREADED)
+	return !FORK_SINGLE_THREADED;
+#else
+	return 1;
+#endif
+}
+
+#if FORK_DROP_LISTS
+#define fork_dropping() global_fork_dropping
+#else
+#define fork_dropping() 0
+#endif
+
+//! Check if the calling thread holds a lock: it is in a lock section waiting for another lock, or a signal handler that
+//  interrupted the section forked, and the thread can return to the section in the child
+static inline int
+fork_lock_held(atomic_uintptr_t* lock) {
+	return (atomic_load_explicit(lock, memory_order_relaxed) == get_thread_id());
+}
+
+#if FORK_DROP_LISTS
+static int
+fork_any_lock_held(void) {
+	int held = heap_lock_is_held() || fork_lock_held(&global_page_orphan_lock);
+#if PAGE_SHARE_DELAY_MS
+	for (uint32_t itype = 0; itype < 4; ++itype)
+		held |= fork_lock_held(&global_page_shared[itype].lock);
+#endif
+#if HUGE_CACHE_SLOT_COUNT
+	held |= fork_lock_held(&global_huge_cache.lock);
+#endif
+#if !ENABLE_OVERRIDE
+	held |= fork_lock_held(&global_span_huge_lock);
+#endif
+	return held;
+}
+#endif
+
+//! Release a lock in the child of a fork, unless the calling thread holds it. Returns non-zero if what it guards cannot
+//  be used as it is: another thread held the lock at the fork, or the lists are dropped
+static int
+fork_lock_lost(atomic_uintptr_t* lock) {
+	if (fork_lock_held(lock))
+		return 0;
+	int lost = (atomic_load_explicit(lock, memory_order_relaxed) != 0) || fork_dropping();
+#if RPMALLOC_TEST_YIELD_POINTS
+	if (atomic_load_explicit(&rpmalloc_test_fork_locks_lost, memory_order_relaxed))
+		lost = 1;
+#endif
+	atomic_store_explicit(lock, 0, memory_order_relaxed);
+	return lost;
+}
+
+#if RPMALLOC_TEST_YIELD_POINTS
+static void
+test_fork_cut_page_list(atomic_uintptr_t* list, int drop) {
+	page_t* cut = (page_t*)(uintptr_t)64;
+	page_t* page = (page_t*)atomic_load_explicit(list, memory_order_relaxed);
+	while (page) {
+		page_t* next = page->next;
+		page->prev = cut;
+		if (drop)
+			page->next = cut;
+		else
+			page->orphan_list = 0;
+		page = next;
+	}
+	if (drop)
+		atomic_store_explicit(list, (uintptr_t)cut, memory_order_relaxed);
+}
+
+//! Leave the lists as threads cut short in changing them can, for the tests: an invalid address in every link the fork
+//  handler sets again and in every list it drops, with drop set in all of them
+static void
+test_fork_cut_lists(int drop) {
+	uintptr_t cut = 64;
+	for (heap_t* heap = global_heap_used; heap;) {
+		heap_t* next = heap->next;
+		heap->prev = (heap_t*)cut;
+		if (drop)
+			heap->next = (heap_t*)cut;
+		heap = next;
+	}
+	if (drop)
+		global_heap_used = (heap_t*)cut;
+	global_heap_queue = (heap_t*)cut;
+	global_heap_orphan_next = (heap_t*)cut;
+	global_heap_orphan_linked = (heap_t*)cut;
+	global_heap_queue_first_class = (heap_t*)cut;
+	global_heap_queue_first_class_empty = (heap_t*)cut;
+	global_heap_pristine = (heap_t*)cut;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+	global_heap_configured = (heap_t*)cut;
+	global_heap_configured_sweep = (heap_t*)cut;
+	global_heap_config_free = (heap_config_entry_t*)cut;
+#endif
+	for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
+		test_fork_cut_page_list(&global_page_orphan[iclass], drop);
+	for (uint32_t itype = 0; itype < 4; ++itype)
+		test_fork_cut_page_list(&global_page_orphan_empty[itype], drop);
+#if PAGE_SHARE_DELAY_MS
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		global_page_shared[itype].head = (page_t*)cut;
+		global_page_shared[itype].tail = (page_t*)cut;
+		page_shared_hint_set(itype, 1);
+	}
+#endif
+#if HUGE_CACHE_SLOT_COUNT
+	for (uint32_t islot = 0; islot < global_huge_cache.count; ++islot)
+		global_huge_cache.slot[islot].span = (span_t*)cut;
+#endif
+#if !ENABLE_OVERRIDE
+	for (span_t* span = global_span_huge; span;) {
+		span_t* next = span->next;
+		span_get_huge_page(span)->prev = (page_t*)cut;
+		if (drop)
+			span->next = (span_t*)cut;
+		span = next;
+	}
+	if (drop)
+		global_span_huge = (span_t*)cut;
+#endif
+}
+#endif
+
+//! Repair the lists of heaps in the child of a fork. A thread that held the heap lock was cut short in changing them:
+//  the heaps in use are linked both ways, and any of them can be released later, so their prev pointers are set again
+//  from the next pointers, which every change keeps valid. The lists of released heaps are dropped, a thread starting
+//  in the child maps new ones. An orphan pass uses the queued heaps it took without the lock, those are dropped always
+static void
+fork_child_heaps(void) {
+	if (fork_lock_lost(&global_heap_lock)) {
+		if (fork_dropping()) {
+			global_heap_used = 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+			global_heap_config = 0;
+			global_heap_config_block = 0;
+#endif
+		}
+		heap_t* prev = 0;
+		for (heap_t* heap = global_heap_used; heap; heap = heap->next) {
+			heap->prev = prev;
+			prev = heap;
+		}
+		global_heap_queue = 0;
+		global_heap_orphan_next = 0;
+		global_heap_orphan_linked = 0;
+		global_heap_queue_first_class = 0;
+		global_heap_queue_first_class_empty = 0;
+		global_heap_pristine = 0;
+#if RPMALLOC_FIRST_CLASS_HEAPS
+		global_heap_configured = 0;
+		global_heap_configured_sweep = 0;
+		global_heap_config_free = 0;
+#endif
+		atomic_store_explicit(&global_heap_queued, 0, memory_order_relaxed);
+	} else if (!heap_lock_is_held()) {
+		heap_t** queued = &global_heap_queue;
+		while (*queued) {
+			if (atomic_load_explicit(&(*queued)->orphaned, memory_order_relaxed) == HEAP_ORPHANING) {
+				*queued = (*queued)->next;
+#if RPMALLOC_TEST_YIELD_POINTS
+				atomic_fetch_add_explicit(&rpmalloc_test_fork_heaps_dropped, 1, memory_order_relaxed);
+#endif
+			} else {
+				queued = &(*queued)->next;
+			}
+		}
+		heap_queued_update(1U, global_heap_queue != 0);
+		// Another thread could have been freeing the blocks left in the heaps again
+		if (global_heap_queue)
+			heap_blocks_left_set();
+	}
+	global_heap_creating = 0;
+}
+
+//! Set the prev pointers and list kinds of the pages of an orphan list again from the next pointers, which every change
+//  of the list keeps valid. A page another thread was taking is back in the list, a page it was adding or had taken is
+//  in none and of no list kind
+static void
+fork_child_orphan_list(atomic_uintptr_t* list, uint8_t list_kind) {
+	if (fork_dropping())
+		atomic_store_explicit(list, 0, memory_order_relaxed);
+	page_t* prev = 0;
+	for (page_t* page = (page_t*)atomic_load_explicit(list, memory_order_relaxed); page; page = page->next) {
+		page->prev = prev;
+		page->orphan_list = list_kind;
+		prev = page;
+	}
+}
+
+//! Repair the lists of orphan pages and shared free pages in the child of a fork. A shared list cut short in a change
+//  is dropped, its pages are unused. The bytes in the shared lists are counted again: other threads were sharing or
+//  taking pages, which they count without the list lock, and so was a thread waiting for a lost one in the child
+static void
+fork_child_pages(void) {
+	if (fork_lock_lost(&global_page_orphan_lock)) {
+		for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass)
+			fork_child_orphan_list(&global_page_orphan[iclass], PAGE_ORPHAN_LIST_PARTIAL);
+		for (uint32_t itype = 0; itype < 4; ++itype)
+			fork_child_orphan_list(&global_page_orphan_empty[itype], PAGE_ORPHAN_LIST_EMPTY);
+	}
+#if PAGE_SHARE_DELAY_MS
+	size_t shared = 0;
+	for (uint32_t itype = 0; itype < 4; ++itype) {
+		if (fork_lock_lost(&global_page_shared[itype].lock))
+			page_shared_set_tail(itype, 0);
+		for (page_t* page = global_page_shared[itype].head; page; page = page->next)
+			shared += page->commit_size;
+	}
+	atomic_store_explicit(&global_page_memory.shared, shared, memory_order_relaxed);
+#endif
+#if OS_DECOMMIT_UNCHARGES
+	atomic_store_explicit(&global_shared_decommitting, 0, memory_order_relaxed);
+#endif
+}
+
+//! Repair the huge block cache and the global huge span list in the child of a fork. A cache cut short in a change is
+//  emptied, its mappings stay mapped. The prev pointers of the list are set again from the next pointers
+static void
+fork_child_huge(void) {
+#if HUGE_CACHE_SLOT_COUNT
+	// The unmaps in progress never end here, a thread out of memory would wait for them
+	atomic_store_explicit(&global_huge_cache.unmapping, 0, memory_order_relaxed);
+	if (fork_lock_lost(&global_huge_cache.lock)) {
+		global_huge_cache.count = 0;
+		global_huge_cache.cached = 0;
+		atomic_store_explicit(&global_huge_cache.idle_ms, 0, memory_order_relaxed);
+	}
+#endif
+#if !ENABLE_OVERRIDE
+	if (fork_lock_lost(&global_span_huge_lock)) {
+		if (fork_dropping())
+			global_span_huge = 0;
+		page_t* prev = 0;
+		for (span_t* span = global_span_huge; span; span = span->next) {
+			page_t* page = span_get_huge_page(span);
+			page->prev = prev;
+			prev = page;
+		}
+	}
+#endif
+}
+
+//! Repair what the other threads were changing at the fork, see rpmalloc_fork_child. Can run twice in a
+//  child, see fork_wait_check
+static void
+fork_child_repair(void) {
+	const int threaded = (global_thread.fork_threaded != 0);
+#if ENABLE_ASSERTS
+	global_fork_counters_off |= threaded;
+#endif
+	heap_t* idle = global_thread.idle_heap;
+	heap_t* heap = idle ? idle : get_thread_heap();
+	int other_used = global_heap_used && ((global_heap_used != heap) || heap->next);
+	if (other_used && threaded)
+		global_fork_used_id = atomic_load_explicit(&global_heap_id, memory_order_relaxed);
+#if FORK_DROP_LISTS
+#if defined(__linux__) || defined(__ANDROID__)
+	int drop = 0;
+#else
+	int drop = threaded;
+#endif
+#if RPMALLOC_TEST_YIELD_POINTS
+	unsigned int locks_lost = atomic_load_explicit(&rpmalloc_test_fork_locks_lost, memory_order_relaxed);
+	if (locks_lost)
+		drop = (locks_lost == 2);
+#endif
+	global_fork_dropping = drop && !fork_any_lock_held();
+	if (global_fork_dropping)
+		global_fork_heap_id = atomic_load_explicit(&global_heap_id, memory_order_relaxed);
+#endif
+#if RPMALLOC_TEST_YIELD_POINTS
+	if (locks_lost)
+		test_fork_cut_lists(drop);
+#endif
+	if (fork_dropping()) {
+		// The page of the blocks can be one of an exited thread that another thread was taking over. The page stays set
+		// for a free that a signal handler forking here interrupted
+		global_thread.chain_count = 0;
+	}
+	fork_child_heaps();
+	fork_child_pages();
+	fork_child_huge();
+	if (idle && (atomic_load_explicit(&idle->idle_state, memory_order_relaxed) == HEAP_STATE_REAPING))
+		atomic_store_explicit(&idle->idle_state, HEAP_STATE_LOST, memory_order_relaxed);
+	if (fork_heap_dropped(heap)) {
+		global_thread.idle_heap = 0;
+		set_thread_heap(global_heap_default);
+	}
+	int running = RPMALLOC_INIT_RUNNING;
+	atomic_compare_exchange_strong_explicit(&global_rpmalloc_init_state, &running, RPMALLOC_INIT_UNINIT,
+	                                        memory_order_relaxed, memory_order_relaxed);
+}
+
+//! Called once by a thread that waits long. The handlers of a child run in the order they were registered, and one of
+//  another library running before the handler here can allocate and wait for a lock no thread in the child holds. The
+//  thread is then in a fork that began in another process. A child of vfork is in none, whether it runs in the memory
+//  of the parent or in a copy, as on macOS, and must not use the allocator
+static NOINLINE void
+fork_wait_check(void) {
+	if (global_thread.fork_pid && (global_thread.fork_pid != (int)getpid()))
+		fork_child_repair();
+}
+
+//! Takes no lock, see rpmalloc_fork_child
+static void
+rpmalloc_fork_prepare(void) {
+	fork_wait_check();
+	global_thread.fork_threaded = (uint32_t)fork_is_threaded();
+	global_thread.fork_pid = (int)getpid();
+	++global_thread.fork_depth;
+}
+
+//! Leave a fork, in the parent or the child. The thread stays in the one whose handler forked, if any
+static void
+fork_leave(void) {
+	--global_thread.fork_depth;
+	global_thread.fork_pid = global_thread.fork_depth ? (int)getpid() : 0;
+}
+
+static void
+rpmalloc_fork_parent(void) {
+	fork_leave();
+}
+
+//! Make the allocator usable in the child of a fork, which has only the forking thread: a lock another thread held is
+//  never released there, and the next allocation or thread start would wait for it forever. The locks are not taken
+//  before the fork, which can deadlock the parent, with the lock of another library whose handler runs later, held by a
+//  thread waiting for a lock of the allocator, or a lock a memory interface callback takes. What the other threads
+//  held, their heaps and what they had taken off the lists, stays allocated in the child. On Linux the memory of the
+//  child is a copy of one moment, as page faults and mappings wait for the fork: a lock no thread held guards
+//  consistent lists, and the lists of a lost lock are repaired or dropped. Memory pinned for a device, as an io_uring
+//  registered buffer, is the exception, copied while other threads write it, and a huge page is pinned whole: with
+//  blocks of rpmalloc in it the child must not use the allocator. Other systems copy the memory while the threads run,
+//  macOS from the lowest address up, and a list can be of a later or earlier moment than the pages it links. Every list
+//  is dropped then, and the thread takes a new heap, as the lists of blocks other threads freed into its own can be cut
+//  short. None of that is needed if the program never had another thread, see fork_is_threaded. A heap this thread left
+//  idle that another thread was reaping is given up too, and an initialization another thread was running starts over.
+//  Threads must not use the allocator in the child before this ran, the locks they hold would be taken for lost
+static void
+rpmalloc_fork_child(void) {
+	fork_child_repair();
+	fork_leave();
+}
+
+//! Registered when the module is loaded, not by the initialization, as pthread_atfork can allocate or be the call whose
+//  allocation runs the initialization. The C library drops the handlers of a module it unloads
+__attribute__((constructor)) static void
+rpmalloc_fork_register(void) {
+	(void)pthread_atfork(rpmalloc_fork_prepare, rpmalloc_fork_parent, rpmalloc_fork_child);
+}
+#endif
+
 #if defined(__linux__) || defined(__ANDROID__)
 //! Read a small (pseudo) file such as /proc/meminfo into a buffer, null terminated. Returns the bytes read, or 0.
 //  Avoids stdio, which allocates through malloc: with the malloc override an allocation during initialization
@@ -8486,8 +8980,9 @@ rpmalloc_initialize_with(const rpmalloc_interface_t* memory_interface, const rpm
 			return RPMALLOC_ALREADY_INITIALIZED;
 		}
 		if (state == RPMALLOC_INIT_RUNNING) {
+			uint32_t spin = 0;
 			while (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) == RPMALLOC_INIT_RUNNING)
-				thread_yield();
+				wait_spin(&spin);
 			continue;
 		}
 		int expected = RPMALLOC_INIT_UNINIT;
@@ -8939,14 +9434,17 @@ rpmalloc_finalize(void) {
 #endif
 
 #if ENABLE_LEAK_DETECTION && ENABLE_ASSERTS
-	rpmalloc_assert(statistics_outstanding_blocks() <= statistics_pending_deferred_blocks(), "Memory leak detected");
-	rpmalloc_assert(atomic_load_explicit(&global_statistics.huge_alloc, memory_order_relaxed) == 0,
-	                "Memory leak detected");
+	if (!global_fork_counters_off) {
+		rpmalloc_assert(statistics_outstanding_blocks() <= statistics_pending_deferred_blocks(),
+		                "Memory leak detected");
+		rpmalloc_assert(atomic_load_explicit(&global_statistics.huge_alloc, memory_order_relaxed) == 0,
+		                "Memory leak detected");
 #if PAGE_SHARE_DELAY_MS
-	rpmalloc_assert(page_memory_counted_size() ==
-	                    atomic_load_explicit(&global_page_memory.committed, memory_order_relaxed),
-	                "Committed page memory out of sync");
+		rpmalloc_assert(page_memory_counted_size() ==
+		                    atomic_load_explicit(&global_page_memory.committed, memory_order_relaxed),
+		                "Committed page memory out of sync");
 #endif
+	}
 #endif
 
 	if (global_config.unmap_on_finalize) {
@@ -8964,7 +9462,8 @@ rpmalloc_finalize(void) {
 			for (page_t* page = global_page_shared[itype].head; page; page = page->next)
 				shared += page->commit_size;
 		}
-		rpmalloc_assert(shared == atomic_load_explicit(&global_page_memory.shared, memory_order_relaxed),
+		rpmalloc_assert(global_fork_counters_off ||
+		                    (shared == atomic_load_explicit(&global_page_memory.shared, memory_order_relaxed)),
 		                "Shared page memory out of sync");
 #endif
 		for (uint32_t itype = 0; itype < 4; ++itype) {
@@ -9034,10 +9533,13 @@ rpmalloc_finalize(void) {
 		global_heap_used = 0;
 		while (heap) {
 			heap_t* heap_next = heap->next;
-			heap_free_all(heap);
-			if (heap->mapped_size) {
-				heap->next = owners;
-				owners = heap;
+			// The heaps in use at a fork stay mapped in the child, see global_fork_used_id
+			if (heap->id > global_fork_used_id) {
+				heap_free_all(heap);
+				if (heap->mapped_size) {
+					heap->next = owners;
+					owners = heap;
+				}
 			}
 			heap = heap_next;
 		}
@@ -9046,6 +9548,16 @@ rpmalloc_finalize(void) {
 			heap_unmap(owners);
 			owners = owner_next;
 		}
+#if USE_FORK_HANDLER
+		// No block and no list from before a fork is left to use
+#if FORK_DROP_LISTS
+		global_fork_heap_id = 0;
+#endif
+		global_fork_used_id = 0;
+#if ENABLE_ASSERTS
+		global_fork_counters_off = 0;
+#endif
+#endif
 #if ENABLE_STATISTICS
 		memset(&global_statistics, 0, sizeof(global_statistics));
 #endif
@@ -9078,7 +9590,8 @@ rpmalloc_thread_initialize(void) {
 			rpmalloc_initialize(0);
 		else if (global_thread.idle_heap)
 			heap_idle_attach(global_thread.idle_heap);
-		else
+		if ((get_thread_heap() == global_heap_default) &&
+		    (atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) == RPMALLOC_INIT_DONE))
 			get_thread_heap_allocate();
 	}
 }
@@ -9738,7 +10251,9 @@ rpmalloc_dump_statistics(void* file) {
 	memset(span_map_calls, 0, sizeof(span_map_calls));
 	heap_lock_acquire();
 #if ENABLE_LEAK_DETECTION
-	long long outstanding = statistics_outstanding_blocks() - statistics_pending_deferred_blocks();
+	long long outstanding = 0;
+	if (!global_fork_used_id)
+		outstanding = statistics_outstanding_blocks() - statistics_pending_deferred_blocks();
 #endif
 	for (heap_t* heap = global_heap_used; heap; heap = heap->next) {
 		for (uint32_t iclass = 0; iclass < SIZE_CLASS_COUNT; ++iclass) {
@@ -9843,6 +10358,7 @@ rpmalloc_heap_acquire_ex(const rpmalloc_heap_config_t* config) {
 	heap_lock_acquire();
 	span_t* unmap = heap_has_spans(heap) ? heap_free_all_take_spans(heap) : 0;
 	entry->next = global_heap_config;
+	fork_store_order();
 	global_heap_config = entry;
 	heap_lock_release();
 	span_chain_unmap(unmap);

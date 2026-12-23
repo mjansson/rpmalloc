@@ -116,6 +116,11 @@ rpmalloc_heap_thread_set_current releases the previous heap as rpmalloc_heap_rel
 null heap leaves the thread as one that has not allocated yet. Builds with ENABLE_ASSERTS assert
 when a first class heap is used by two threads at once.
 
+Fork. On POSIX platforms the child of a fork of a multithreaded program can allocate and start
+threads: a lock another thread held at the fork was never released in the child, whose next
+allocation or thread start waited forever. Handlers registered with pthread_atfork, which take no
+lock, repair or drop the lists the other threads were changing. Disabled with ENABLE_FORK_HANDLER=0.
+
 Reserve-only spans. Added the reserve_only configuration option, which on Linux maps spans and huge
 blocks without access and commits their pages with mprotect, keeping the unused part of spans out of
 the commit charge under strict overcommit. ABI change: rpmalloc_config_t has the new reserve_only
