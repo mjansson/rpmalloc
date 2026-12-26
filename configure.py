@@ -45,6 +45,10 @@ if not generator.target.is_android() and not generator.target.is_ios():
 	# First call test, the test binary makes valloc, pvalloc and malloc_good_size the first call of a process
 	generator.bin(module = 'test', sources = ['valloc.c'], binname = 'rpmalloc-test-valloc', implicit_deps = [rpmalloc_test_lib], libs = ['rpmalloc-test'], includepaths = ['rpmalloc', 'test'])
 
+	# CreateThread test, the first allocation of a thread the C runtime has no data for
+	if generator.target.is_windows():
+		generator.bin(module = 'test', sources = ['createthread.c'], binname = 'rpmalloc-test-createthread', implicit_deps = [rpmalloc_test_lib], libs = ['rpmalloc-test'], includepaths = ['rpmalloc'])
+
 	# Module unload test, the test binary loads the library built next to it
 	rpmalloc_test_unload_module = generator.sharedlib(module = 'test', libname = 'rpmalloc-test-unload-module', sources = ['unload-module.c'], includepaths = ['rpmalloc'])
 	generator.bin(module = 'test', sources = ['thread.c', 'unload.c'], binname = 'rpmalloc-test-unload', implicit_deps = [rpmalloc_test_unload_module], includepaths = ['test'])
