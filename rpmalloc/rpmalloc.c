@@ -2109,7 +2109,11 @@ huge_cache_release(uint64_t* start);
 //  their address range, can be what the system or a resource limit has no room for. Keeps errno if it then succeeds
 static void*
 os_mmap_release(size_t size, size_t alignment, size_t* offset, size_t* mapped_size, int report_fail, int reserve) {
+#if !PLATFORM_WINDOWS
+	// On Windows, reading errno can call malloc, which is rpmalloc itself.
+	// VirtualAlloc does not set errno anyway
 	int error = errno;
+#endif
 	void* ptr;
 	// A loop, as the callback can ask for another try until some other thread or process has freed memory
 	do {
@@ -2122,8 +2126,10 @@ os_mmap_release(size_t size, size_t alignment, size_t* offset, size_t* mapped_si
 		if (!ptr && report_fail)
 			ptr = os_mmap_report(size, alignment, offset, mapped_size, 1, reserve);
 	} while (ptr == OS_MMAP_RETRY);
+#if !PLATFORM_WINDOWS
 	if (ptr)
 		errno = error;
+#endif
 	return ptr;
 }
 
@@ -2256,13 +2262,17 @@ static int
 os_mcommit_flags(void* address, size_t size, int flags) {
 	(void)sizeof(flags);
 #if ENABLE_DECOMMIT
-	// Before the first try, which sets it
+#if !PLATFORM_WINDOWS
+	// Before the first try, which sets it. Not on Windows, see os_mmap_release
 	int error = errno;
+#endif
 	if (UNEXPECTED(os_commit(address, size) != 0)) {
 		// A loop, as for a map
 		while (!(flags & OS_COMMIT_RELEASE) || os_commit_release(address, size)) {
 			if (!(flags & OS_COMMIT_REPORT)) {
+#if !PLATFORM_WINDOWS
 				errno = error;
+#endif
 				return 1;
 			}
 			if (!global_memory_interface->map_fail_callback) {
@@ -2274,7 +2284,9 @@ os_mcommit_flags(void* address, size_t size, int flags) {
 			if (!global_memory_interface->map_fail_callback(size))
 				return 1;
 		}
+#if !PLATFORM_WINDOWS
 		errno = error;
+#endif
 	}
 #if defined(MADV_FREE_REUSE)
 	while ((madvise(address, size, MADV_FREE_REUSE) == -1) && (errno == EAGAIN))
